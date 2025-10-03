@@ -1,0 +1,30 @@
+Volume Information
+==================
+
+Checkpoint: ./S03_001/launch_sigt0_1_sigs0_3/ckpt_latest.pth
+Config: S03_001/config_parallel_S03_001.yaml
+Timestep: 0
+Dimensions (Z,Y,X): (512, 512, 512)
+Data type: float32
+Value range: [-0.111705, 0.207458]
+Mean value: 0.008555
+Std deviation: 0.031475
+File size: 512.00 MB
+Generated on: 2025-10-02 21:50:39
+
+Additional Information:
+extraction_method: vectorized
+extraction_time_seconds: 172.20
+batch_size: 100000
+
+Model Information:
+checkpoint_path: ./S03_001/launch_sigt0_1_sigs0_3/ckpt_latest.pth
+config_path: S03_001/config_parallel_S03_001.yaml
+iteration: 311125
+device: cuda
+model_parameters: 329729
+n_feat: 128
+n_layers: 5
+sigma_t: 0.01
+sigma_s: 0.1
+scale_lac: 0.1

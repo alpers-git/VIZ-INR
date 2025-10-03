@@ -1,0 +1,31 @@
+# Core scientific computing
+numpy>=1.21.0
+scipy>=1.7.0
+
+# Deep learning framework
+torch>=1.12.0
+torchvision>=0.13.0
+
+# Data handling
+h5py>=3.6.0
+pyyaml>=6.0
+
+# 3D visualization (for eval_recon_vis.ipynb)
+napari>=0.4.15
+imageio>=2.19.0
+qtpy>=2.0.0
+
+# GUI backend for napari (choose one)
+PyQt5>=5.15.0  # OR PyQt6>=6.2.0 OR PySide2>=5.15.0
+
+# Jupyter notebook support
+jupyter>=1.0.0
+ipykernel>=6.0.0
+
+# Optional: For better performance
+matplotlib>=3.5.0
+pillow>=8.3.0
+
+# Development tools (optional)
+pytest>=6.2.0
+black>=21.0.0
