@@ -39,14 +39,14 @@ public:
     virtual bool isReady() const = 0;
 
     /**
-     * Evaluate the INR at given 4D coordinates (t, x, y, z)
-     * @param t Time coordinate
+     * Evaluate the INR at given 4D coordinates (x, y, z, t)
      * @param x X spatial coordinate  
      * @param y Y spatial coordinate
      * @param z Z spatial coordinate
+     * @param t Time coordinate
      * @return Evaluated value at the given coordinates
      */
-    virtual float evaluate(float t, float x, float y, float z) const = 0;
+    virtual float evaluate(float x, float y, float z, float t) const = 0;
 
     /**
      * Evaluate the INR at given 3D coordinates (x, y, z) with t=0
@@ -56,12 +56,12 @@ public:
      * @return Evaluated value at the given coordinates
      */
     virtual float evaluate(float x, float y, float z) const {
-        return evaluate(0.0f, x, y, z);
+        return evaluate(x, y, z, 0.0f);
     }
 
     /**
      * Batch evaluation for multiple coordinates
-     * @param coordinates Vector of coordinate vectors [t, x, y, z]
+     * @param coordinates Vector of coordinate vectors [x, y, z, t]
      * @return Vector of evaluated values
      */
     virtual std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const = 0;
@@ -94,7 +94,7 @@ public:
     bool initialize(ExecutionMode mode = ExecutionMode::CUDA) override;
     bool isReady() const override;
     
-    float evaluate(float t, float x, float y, float z) const override;
+    float evaluate(float x, float y, float z, float t) const override;
     std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const override;
     
     ExecutionMode getExecutionMode() const override { return execution_mode_; }

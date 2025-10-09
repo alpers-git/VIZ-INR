@@ -153,13 +153,13 @@ bool TensorRTModel::isReady() const {
     return ready_ && pimpl_->engine && pimpl_->context;
 }
 
-float TensorRTModel::evaluate(float t, float x, float y, float z) const {
+float TensorRTModel::evaluate(float x, float y, float z, float t) const {
     if (!isReady()) {
         std::cerr << "Model not ready for inference" << std::endl;
         return 0.0f;
     }
     
-    // Normalize coordinates
+    // Normalize coordinates (note: internal model expects t, x, y, z order)
     auto normalized = pimpl_->normalizeCoordinates(t, x, y, z);
     
     // Allocate GPU memory
@@ -201,9 +201,11 @@ std::vector<float> TensorRTModel::evaluateBatch(const std::vector<std::vector<fl
     
     for (const auto& coord : coordinates) {
         if (coord.size() >= 4) {
+            // Coordinates are in [x, y, z, t] order
             results.push_back(evaluate(coord[0], coord[1], coord[2], coord[3]));
         } else if (coord.size() >= 3) {
-            results.push_back(evaluate(0.0f, coord[0], coord[1], coord[2]));
+            // 3D coordinates [x, y, z] with t=0
+            results.push_back(evaluate(coord[0], coord[1], coord[2], 0.0f));
         } else {
             std::cerr << "Invalid coordinate size: " << coord.size() << std::endl;
             results.push_back(0.0f);

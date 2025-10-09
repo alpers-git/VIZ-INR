@@ -49,15 +49,15 @@ int main(int argc, char* argv[]) {
 
     // Test coordinates
     std::vector<std::vector<float>> test_coords = {
-        {100.0f, 100.0f, 100.0f, 100.0f},
-        {0.0f, 250.0f, 210.0f, 200.0f} // t, x, y, z
+        {100.0f, 100.0f, 100.0f, 100.0f}, // x, y, z, t
+        {250.0f, 210.0f, 200.0f, 0.0f}    // x, y, z, t
     };
 
     std::cout << "\nTesting individual coordinate evaluation:" << std::endl;
     for (const auto& coords : test_coords) {
         float result = model->evaluate(coords[0], coords[1], coords[2], coords[3]);
-        std::cout << "Coords [" << coords[0] << ", " << coords[1] 
-                  << ", " << coords[2] << ", " << coords[3] << "] -> " 
+        std::cout << "Coords [x=" << coords[0] << ", y=" << coords[1] 
+                  << ", z=" << coords[2] << ", t=" << coords[3] << "] -> " 
                   << result << std::endl;
     }
 
@@ -65,8 +65,8 @@ int main(int argc, char* argv[]) {
     std::vector<float> batch_results = model->evaluateBatch(test_coords);
     for (size_t i = 0; i < test_coords.size(); ++i) {
         const auto& coords = test_coords[i];
-        std::cout << "Coords [" << coords[0] << ", " << coords[1] 
-                  << ", " << coords[2] << ", " << coords[3] << "] -> " 
+        std::cout << "Coords [x=" << coords[0] << ", y=" << coords[1] 
+                  << ", z=" << coords[2] << ", t=" << coords[3] << "] -> " 
                   << batch_results[i] << std::endl;
     }
     
