@@ -5,6 +5,7 @@
 #include <argparse/argparse.hpp>
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
+#include <cuda_runtime.h>
 
 using namespace nvinfer1;
 
@@ -39,7 +40,7 @@ int main(int argc, char* argv[]) {
     class Logger : public ILogger {
         void log(Severity severity, const char* msg) noexcept override {
             if (severity <= Severity::kWARNING) {
-                std::cout << msg << std::endl;
+                std::cout << "[TensorRT] " << msg << std::endl;
             }
         }
     } logger;
@@ -82,6 +83,126 @@ int main(int argc, char* argv[]) {
     for (int i = 0; i < network->getNbOutputs(); ++i) {
         auto output = network->getOutput(i);
         std::cout << "Output " << i << ": " << output->getName() << std::endl;
+    }
+    
+    // Build the engine
+    std::cout << "Building TensorRT engine..." << std::endl;
+    auto config = std::unique_ptr<IBuilderConfig>(builder->createBuilderConfig());
+    if (!config) {
+        std::cerr << "Error creating builder config" << std::endl;
+        return 1;
+    }
+    
+    // Get input tensor information
+    auto input = network->getInput(0);
+    auto dims = input->getDimensions();
+    std::cout << "Input dimensions: ";
+    for (int i = 0; i < dims.nbDims; i++) {
+        std::cout << dims.d[i] << " ";
+    }
+    std::cout << std::endl;
+    
+    // Create optimization profile for dynamic shapes
+    auto profile = builder->createOptimizationProfile();
+    if (!profile) {
+        std::cerr << "Error creating optimization profile" << std::endl;
+        return 1;
+    }
+    
+    // Set up the profile for the input tensor
+    // Input dimensions are (-1, -1, 4) - dynamic batch size and sequence length, fixed 4 coordinates
+    Dims minDims = dims;
+    Dims optDims = dims;
+    Dims maxDims = dims;
+    
+    // Set dimensions for dynamic axes
+    minDims.d[0] = 1;     // min batch size
+    minDims.d[1] = 1;     // min sequence length
+    
+    optDims.d[0] = 1;     // optimal batch size
+    optDims.d[1] = 1;     // optimal sequence length
+    
+    maxDims.d[0] = 1;     // max batch size
+    maxDims.d[1] = 1;     // max sequence length
+    
+    profile->setDimensions(input->getName(), OptProfileSelector::kMIN, minDims);
+    profile->setDimensions(input->getName(), OptProfileSelector::kOPT, optDims);
+    profile->setDimensions(input->getName(), OptProfileSelector::kMAX, maxDims);
+    
+    config->addOptimizationProfile(profile);
+    
+    auto serializedEngine = std::unique_ptr<IHostMemory>(builder->buildSerializedNetwork(*network, *config));
+    if (!serializedEngine) {
+        std::cerr << "Error building serialized engine" << std::endl;
+        return 1;
+    }
+    
+    auto runtime = std::unique_ptr<IRuntime>(createInferRuntime(logger));
+    if (!runtime) {
+        std::cerr << "Error creating runtime" << std::endl;
+        return 1;
+    }
+    
+    auto engine = std::unique_ptr<ICudaEngine>(runtime->deserializeCudaEngine(
+        serializedEngine->data(), serializedEngine->size()));
+    if (!engine) {
+        std::cerr << "Error deserializing engine" << std::endl;
+        return 1;
+    }
+    
+    // Create execution context
+    auto context = std::unique_ptr<IExecutionContext>(engine->createExecutionContext());
+    if (!context) {
+        std::cerr << "Error creating execution context" << std::endl;
+        return 1;
+    }
+    
+    std::cout << "Engine built successfully!" << std::endl;
+    
+    // Query coordinates
+    std::vector<std::vector<float>> test_coordinates = {
+        {100.0f, 100.0f, 100.0f, 100.0f},
+        {0.0f, 250.0f, 260.0f, 180.0f}
+    };
+    
+    for (size_t batch = 0; batch < test_coordinates.size(); ++batch) {
+        std::cout << "\nQuerying coordinates [" << test_coordinates[batch][0] << ", " 
+                  << test_coordinates[batch][1] << ", " << test_coordinates[batch][2] 
+                  << ", " << test_coordinates[batch][3] << "]:" << std::endl;
+        
+        // Allocate GPU memory
+        void* d_input;
+        void* d_output;
+        size_t input_size = 4 * sizeof(float);  // 4 coordinates
+        size_t output_size = 1 * sizeof(float); // Assuming 1 output value
+        
+        cudaMalloc(&d_input, input_size);
+        cudaMalloc(&d_output, output_size);
+        
+        // Copy input data to GPU
+        cudaMemcpy(d_input, test_coordinates[batch].data(), input_size, cudaMemcpyHostToDevice);
+        
+        // Set input/output bindings
+        void* bindings[] = {d_input, d_output};
+        
+        // Execute inference
+        bool success = context->executeV2(bindings);
+        if (!success) {
+            std::cerr << "Inference failed" << std::endl;
+            cudaFree(d_input);
+            cudaFree(d_output);
+            continue;
+        }
+        
+        // Copy output back to host
+        float output_value;
+        cudaMemcpy(&output_value, d_output, output_size, cudaMemcpyDeviceToHost);
+        
+        std::cout << "Output value: " << output_value << std::endl;
+        
+        // Cleanup
+        cudaFree(d_input);
+        cudaFree(d_output);
     }
     
     return 0;
