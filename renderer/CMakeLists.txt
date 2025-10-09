@@ -2,12 +2,19 @@ cmake_minimum_required(VERSION 3.5)
 
 project(viewer LANGUAGES CXX)
 
-# Use a reasonable modern C++ standard
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Build only this single source file
 add_executable(viewer viewer.cpp)
+
+# Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
+set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")
+
+target_include_directories(viewer PRIVATE ${TENSORRT_RTX_ROOT}/include)
+target_link_libraries(viewer PRIVATE 
+    ${TENSORRT_RTX_ROOT}/lib/tensorrt_rtx_1_1.lib
+    ${TENSORRT_RTX_ROOT}/lib/tensorrt_onnxparser_rtx_1_1.lib
+)
 
 # Place runtime binary inside the build directory's bin folder
 foreach(OUTPUTCONFIG IN LISTS CMAKE_CONFIGURATION_TYPES)

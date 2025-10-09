@@ -3,11 +3,14 @@
 Checkpoint Query Tool for VIZ-INR
 
 This script allows you to load pre-trained INR model checkpoints and query them
-with specific (t,z,y,x) coordinates to get the reconstructed values.
+with specific (t,z,y,x) coordinates to get the reconstructed values. It also 
+supports ONNX model comparison for validation.
 
 Usage:
     python checkpoint_query.py --checkpoint path/to/checkpoint.pth --coords t z y x
     python checkpoint_query.py --checkpoint path/to/checkpoint.pth --interactive
+    python checkpoint_query.py --checkpoint path/to/checkpoint.pth --onnx path/to/model.onnx --compare
+    python checkpoint_query.py --checkpoint path/to/checkpoint.pth --onnx path/to/model.onnx --coords t z y x
 """
 
 import torch
@@ -15,10 +18,22 @@ import numpy as np
 import argparse
 import yaml
 import os
+import sys
 from pathlib import Path
+
+# Add the parent directory to path to import meinr_lite
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Import the model from the local module
 from meinr_lite.model import NNModel
+
+# Import ONNX runtime (optional, for comparison functionality)
+try:
+    import onnxruntime as ort
+    ONNX_AVAILABLE = True
+except ImportError:
+    ONNX_AVAILABLE = False
+    print("Warning: ONNX Runtime not available. ONNX comparison features will be disabled.")
 
 
 class CheckpointQueryTool:
@@ -253,13 +268,152 @@ class CheckpointQueryTool:
         return info
 
 
-def interactive_mode(query_tool):
+class ONNXInferenceEngine:
+    """ONNX inference engine for comparing with PyTorch model."""
+    
+    def __init__(self, onnx_path):
+        """
+        Initialize ONNX inference engine.
+        
+        Args:
+            onnx_path (str): Path to the ONNX model file
+        """
+        if not ONNX_AVAILABLE:
+            raise ImportError("ONNX Runtime is not available. Please install onnxruntime.")
+        
+        if not os.path.exists(onnx_path):
+            raise FileNotFoundError(f"ONNX model file not found: {onnx_path}")
+        
+        self.onnx_path = onnx_path
+        
+        # Create inference session
+        self.session = ort.InferenceSession(onnx_path)
+        
+        # Get input and output names
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+        
+        print(f"ONNX model loaded: {onnx_path}")
+        print(f"Input name: {self.input_name}")
+        print(f"Output name: {self.output_name}")
+    
+    def query_coordinates(self, t, z, y, x, normalize=True):
+        """
+        Query the ONNX model at specific coordinates.
+        
+        Args:
+            t, z, y, x (float): Coordinates
+            normalize (bool): Whether coordinates are normalized (not used here, 
+                            assuming they're already in the right format)
+            
+        Returns:
+            float: Predicted value
+        """
+        # Prepare input (batch_size=1, seq_len=1, coord_dim=4)
+        coords = np.array([[[t, z, y, x]]], dtype=np.float32)
+        
+        # Run inference
+        outputs = self.session.run([self.output_name], {self.input_name: coords})
+        
+        # Extract result
+        result = outputs[0][0, 0, 0]  # Remove batch and sequence dimensions
+        
+        return float(result)
+    
+    def query_batch_coordinates(self, coordinates, normalize=True):
+        """
+        Query the ONNX model at multiple coordinates simultaneously.
+        
+        Args:
+            coordinates (list): List of [t, z, y, x] coordinate tuples
+            normalize (bool): Whether to normalize coordinates (not used here)
+            
+        Returns:
+            list: List of predicted values for each coordinate set
+        """
+        # Prepare batch input
+        coords_array = np.array(coordinates, dtype=np.float32)
+        coords_batch = coords_array.reshape(1, len(coordinates), 4)  # (1, batch_size, 4)
+        
+        # Run inference
+        outputs = self.session.run([self.output_name], {self.input_name: coords_batch})
+        
+        # Extract results
+        results = outputs[0][0, :, 0]  # Remove outer dimensions
+        
+        return results.tolist()
+
+
+def compare_models(pytorch_tool, onnx_engine, test_coordinates, tolerance=1e-5):
+    """
+    Compare outputs between PyTorch and ONNX models.
+    
+    Args:
+        pytorch_tool: CheckpointQueryTool instance
+        onnx_engine: ONNXInferenceEngine instance
+        test_coordinates: List of [t, z, y, x] coordinates to test
+        tolerance: Acceptable difference threshold
+        
+    Returns:
+        tuple: (all_passed, max_difference, results_list)
+    """
+    print(f"\nComparing PyTorch and ONNX models...")
+    print(f"Test coordinates: {len(test_coordinates)}")
+    print(f"Tolerance: {tolerance}")
+    print("-" * 70)
+    
+    all_passed = True
+    max_diff = 0.0
+    results = []
+    
+    for i, coords in enumerate(test_coordinates):
+        t, z, y, x = coords
+        
+        # Get PyTorch prediction
+        pytorch_value = pytorch_tool.query_coordinates(t, z, y, x, normalize=False)
+        
+        # Get ONNX prediction
+        onnx_value = onnx_engine.query_coordinates(t, z, y, x, normalize=False)
+        
+        # Calculate difference
+        diff = abs(pytorch_value - onnx_value)
+        max_diff = max(max_diff, diff)
+        
+        # Check if within tolerance
+        passed = diff <= tolerance
+        if not passed:
+            all_passed = False
+        
+        status = "PASS" if passed else "FAIL"
+        result_info = {
+            'coordinates': coords,
+            'pytorch_value': pytorch_value,
+            'onnx_value': onnx_value,
+            'difference': diff,
+            'passed': passed
+        }
+        results.append(result_info)
+        
+        print(f"Test {i+1:2d}: ({t:6.3f}, {z:6.1f}, {y:6.1f}, {x:6.1f}) -> "
+              f"PyTorch: {pytorch_value:10.7f}, ONNX: {onnx_value:10.7f}, "
+              f"Diff: {diff:10.8f} [{status}]")
+    
+    print("-" * 70)
+    print(f"Maximum difference: {max_diff:.10f}")
+    print(f"Overall result: {'PASS' if all_passed else 'FAIL'}")
+    
+    return all_passed, max_diff, results
+
+
+def interactive_mode(query_tool, onnx_engine=None):
     """Run interactive mode for querying coordinates."""
     print("\n" + "="*60)
     print("Interactive Query Mode")
     print("="*60)
     print("Enter coordinates as: t z y x")
     print("Type 'info' to see model information")
+    if onnx_engine:
+        print("Type 'compare' to compare PyTorch and ONNX models")
     print("Type 'quit' or 'exit' to quit")
     print("Type 'help' for more options")
     print("-"*60)
@@ -283,9 +437,47 @@ def interactive_mode(query_tool):
                 print("\nCommands:")
                 print("  t z y x     - Query coordinates (e.g., '0.5 100 200 150')")
                 print("  info        - Show model information")
+                if onnx_engine:
+                    print("  compare     - Compare PyTorch and ONNX models on test coordinates")
+                    print("  onnx t z y x- Query ONNX model with coordinates")
                 print("  help        - Show this help message")
                 print("  quit/exit   - Exit the program")
                 continue
+                
+            elif user_input.lower() == 'compare' and onnx_engine:
+                print("\nRunning model comparison...")
+                # Generate some test coordinates
+                test_coords = [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0, 1.0],
+                    [-1.0, -1.0, -1.0, -1.0],
+                    [0.5, -0.5, 0.0, 0.25],
+                    [-0.25, 0.75, -0.5, 0.8]
+                ]
+                compare_models(query_tool, onnx_engine, test_coords, tolerance=1e-6)
+                continue
+                
+            elif user_input.lower().startswith('onnx ') and onnx_engine:
+                try:
+                    coords_str = user_input[5:].strip()  # Remove 'onnx ' prefix
+                    coords = list(map(float, coords_str.split()))
+                    if len(coords) != 4:
+                        print("Error: Please provide exactly 4 coordinates after 'onnx' (t z y x)")
+                        continue
+                    
+                    t, z, y, x = coords
+                    print(f"Querying ONNX model at coordinates: t={t}, z={z}, y={y}, x={x}")
+                    onnx_value = onnx_engine.query_coordinates(t, z, y, x)
+                    pytorch_value = query_tool.query_coordinates(t, z, y, x)
+                    diff = abs(pytorch_value - onnx_value)
+                    
+                    print(f"PyTorch value: {pytorch_value:.8f}")
+                    print(f"ONNX value:    {onnx_value:.8f}")
+                    print(f"Difference:    {diff:.8f}")
+                    continue
+                except ValueError:
+                    print("Error: Invalid coordinates for ONNX query.")
+                    continue
                 
             # Parse coordinates
             coords = list(map(float, user_input.split()))
@@ -315,12 +507,18 @@ def main():
                        help='Path to the checkpoint .pth file')
     parser.add_argument('--config', 
                        help='Path to the config YAML file (optional)')
+    parser.add_argument('--onnx', 
+                       help='Path to the ONNX model file for comparison')
     parser.add_argument('--coords', nargs=4, type=float, metavar=('t', 'z', 'y', 'x'),
                        help='Coordinates to query: t z y x')
     parser.add_argument('--interactive', '-i', action='store_true',
                        help='Run in interactive mode')
     parser.add_argument('--no-normalize', action='store_true',
                        help='Do not normalize coordinates (assume they are already in [0,1] range)')
+    parser.add_argument('--compare', action='store_true',
+                       help='Compare PyTorch and ONNX models (requires --onnx)')
+    parser.add_argument('--tolerance', type=float, default=1e-6,
+                       help='Tolerance for model comparison (default: 1e-6)')
     
     args = parser.parse_args()
     
@@ -331,9 +529,21 @@ def main():
         print(f"Error initializing query tool: {e}")
         return
     
+    # Initialize ONNX engine if specified
+    onnx_engine = None
+    if args.onnx:
+        if not ONNX_AVAILABLE:
+            print("Error: ONNX Runtime is not available. Please install onnxruntime.")
+            return
+        try:
+            onnx_engine = ONNXInferenceEngine(args.onnx)
+        except Exception as e:
+            print(f"Error loading ONNX model: {e}")
+            return
+    
     # Show model info
     print("\nModel loaded successfully!")
-    if args.coords is None and not args.interactive:
+    if args.coords is None and not args.interactive and not args.compare:
         info = query_tool.get_model_info()
         print("\nModel Information:")
         for key, value in info.items():
@@ -343,12 +553,45 @@ def main():
     if args.coords:
         t, z, y, x = args.coords
         print(f"\nQuerying coordinates: t={t}, z={z}, y={y}, x={x}")
-        value = query_tool.query_coordinates(t, z, y, x, normalize=not args.no_normalize)
-        print(f"Predicted value: {value:.6f}")
+        pytorch_value = query_tool.query_coordinates(t, z, y, x, normalize=not args.no_normalize)
+        print(f"PyTorch predicted value: {pytorch_value:.8f}")
+        
+        # Also query ONNX if available
+        if onnx_engine:
+            onnx_value = onnx_engine.query_coordinates(t, z, y, x, normalize=not args.no_normalize)
+            diff = abs(pytorch_value - onnx_value)
+            print(f"ONNX predicted value:    {onnx_value:.8f}")
+            print(f"Difference:              {diff:.8f}")
+    
+    # Model comparison
+    if args.compare:
+        if not onnx_engine:
+            print("Error: --compare requires --onnx argument")
+            return
+        
+        print(f"\nRunning model comparison with tolerance: {args.tolerance}")
+        test_coords = [
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [-1.0, -1.0, -1.0, -1.0],
+            [0.5, -0.5, 0.0, 0.25],
+            [-0.25, 0.75, -0.5, 0.8],
+            [0.1, 0.2, 0.3, 0.4],
+            [-0.1, -0.2, -0.3, -0.4],
+        ]
+        
+        passed, max_diff, results = compare_models(query_tool, onnx_engine, test_coords, args.tolerance)
+        
+        if passed:
+            print(f"\n✅ Model comparison PASSED!")
+            print(f"Maximum difference: {max_diff:.10f} (within tolerance: {args.tolerance})")
+        else:
+            print(f"\n❌ Model comparison FAILED!")
+            print(f"Maximum difference: {max_diff:.10f} (exceeds tolerance: {args.tolerance})")
     
     # Interactive mode
     if args.interactive:
-        interactive_mode(query_tool)
+        interactive_mode(query_tool, onnx_engine)
 
 
 if __name__ == "__main__":
