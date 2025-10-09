@@ -271,12 +271,13 @@ class CheckpointQueryTool:
 class ONNXInferenceEngine:
     """ONNX inference engine for comparing with PyTorch model."""
     
-    def __init__(self, onnx_path):
+    def __init__(self, onnx_path, config=None):
         """
         Initialize ONNX inference engine.
         
         Args:
             onnx_path (str): Path to the ONNX model file
+            config (dict): Configuration dict for normalization (optional)
         """
         if not ONNX_AVAILABLE:
             raise ImportError("ONNX Runtime is not available. Please install onnxruntime.")
@@ -285,6 +286,7 @@ class ONNXInferenceEngine:
             raise FileNotFoundError(f"ONNX model file not found: {onnx_path}")
         
         self.onnx_path = onnx_path
+        self.config = config
         
         # Create inference session
         self.session = ort.InferenceSession(onnx_path)
@@ -297,20 +299,53 @@ class ONNXInferenceEngine:
         print(f"Input name: {self.input_name}")
         print(f"Output name: {self.output_name}")
     
+    def _normalize_coordinates(self, coords_array, normalize=True):
+        """
+        Apply the same normalization as the PyTorch model.
+        
+        Args:
+            coords_array (np.ndarray): Coordinate array with shape (..., 4)
+            normalize (bool): Whether to apply normalization
+            
+        Returns:
+            np.ndarray: Normalized coordinates
+        """
+        if not normalize or self.config is None:
+            return coords_array
+            
+        coords_normalized = coords_array.copy()
+        
+        if 'geom' in self.config:
+            geom = self.config['geom']
+            # Normalize based on geometry if available
+            if 'nrows' in geom and 'ncols' in geom:
+                # For spatial coordinates: coord = -1 + (index / max_index) * 2
+                coords_normalized[..., 1] = -1 + coords_normalized[..., 1] / geom['nrows'] * 2  # z
+                coords_normalized[..., 2] = -1 + coords_normalized[..., 2] / geom['ncols'] * 2  # y
+                coords_normalized[..., 3] = -1 + coords_normalized[..., 3] / geom['ncols'] * 2  # x
+                
+            if 'nangles' in geom:
+                # For time coordinate: t = -1 + (timestep / max_timesteps) * 2
+                coords_normalized[..., 0] = -1 + coords_normalized[..., 0] / geom['nangles'] * 2
+                
+        return coords_normalized
+    
     def query_coordinates(self, t, z, y, x, normalize=True):
         """
         Query the ONNX model at specific coordinates.
         
         Args:
             t, z, y, x (float): Coordinates
-            normalize (bool): Whether coordinates are normalized (not used here, 
-                            assuming they're already in the right format)
+            normalize (bool): Whether to apply coordinate normalization
             
         Returns:
             float: Predicted value
         """
         # Prepare input (batch_size=1, seq_len=1, coord_dim=4)
         coords = np.array([[[t, z, y, x]]], dtype=np.float32)
+        
+        # Apply normalization if needed
+        coords = self._normalize_coordinates(coords, normalize)
         
         # Run inference
         outputs = self.session.run([self.output_name], {self.input_name: coords})
@@ -326,7 +361,7 @@ class ONNXInferenceEngine:
         
         Args:
             coordinates (list): List of [t, z, y, x] coordinate tuples
-            normalize (bool): Whether to normalize coordinates (not used here)
+            normalize (bool): Whether to apply coordinate normalization
             
         Returns:
             list: List of predicted values for each coordinate set
@@ -334,6 +369,9 @@ class ONNXInferenceEngine:
         # Prepare batch input
         coords_array = np.array(coordinates, dtype=np.float32)
         coords_batch = coords_array.reshape(1, len(coordinates), 4)  # (1, batch_size, 4)
+        
+        # Apply normalization if needed
+        coords_batch = self._normalize_coordinates(coords_batch, normalize)
         
         # Run inference
         outputs = self.session.run([self.output_name], {self.input_name: coords_batch})
@@ -536,7 +574,7 @@ def main():
             print("Error: ONNX Runtime is not available. Please install onnxruntime.")
             return
         try:
-            onnx_engine = ONNXInferenceEngine(args.onnx)
+            onnx_engine = ONNXInferenceEngine(args.onnx, query_tool.config)
         except Exception as e:
             print(f"Error loading ONNX model: {e}")
             return

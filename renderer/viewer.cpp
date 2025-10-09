@@ -159,7 +159,23 @@ int main(int argc, char* argv[]) {
     
     std::cout << "Engine built successfully!" << std::endl;
     
-    // Query coordinates
+    // Geometry configuration for coordinate normalization
+    // These values should match the config from S03_001/config_parallel_S03_001.yaml
+    // For S03_001: nangles=180, nrows=512, ncols=512
+    const int nangles = 180;  // time steps
+    const int nrows = 512;    // z dimension
+    const int ncols = 512;    // y and x dimensions
+    
+    // Function to normalize coordinates from original space to [-1, +1] range
+    auto normalize_coordinates = [&](float t, float z, float y, float x) -> std::vector<float> {
+        float norm_t = -1.0f + (t / nangles) * 2.0f;     // time coordinate
+        float norm_z = -1.0f + (z / nrows) * 2.0f;       // z coordinate  
+        float norm_y = -1.0f + (y / ncols) * 2.0f;       // y coordinate
+        float norm_x = -1.0f + (x / ncols) * 2.0f;       // x coordinate
+        return {norm_t, norm_z, norm_y, norm_x};
+    };
+    
+    // Query coordinates (raw coordinates)
     std::vector<std::vector<float>> test_coordinates = {
         {100.0f, 100.0f, 100.0f, 100.0f},
         {0.0f, 250.0f, 260.0f, 180.0f}
@@ -170,6 +186,18 @@ int main(int argc, char* argv[]) {
                   << test_coordinates[batch][1] << ", " << test_coordinates[batch][2] 
                   << ", " << test_coordinates[batch][3] << "]:" << std::endl;
         
+        // Normalize coordinates
+        auto normalized = normalize_coordinates(
+            test_coordinates[batch][0],  // t
+            test_coordinates[batch][1],  // z
+            test_coordinates[batch][2],  // y
+            test_coordinates[batch][3]   // x
+        );
+        
+        std::cout << "Normalized to [" << normalized[0] << ", " 
+                  << normalized[1] << ", " << normalized[2] 
+                  << ", " << normalized[3] << "]" << std::endl;
+        
         // Allocate GPU memory
         void* d_input;
         void* d_output;
@@ -179,8 +207,8 @@ int main(int argc, char* argv[]) {
         cudaMalloc(&d_input, input_size);
         cudaMalloc(&d_output, output_size);
         
-        // Copy input data to GPU
-        cudaMemcpy(d_input, test_coordinates[batch].data(), input_size, cudaMemcpyHostToDevice);
+        // Copy normalized input data to GPU
+        cudaMemcpy(d_input, normalized.data(), input_size, cudaMemcpyHostToDevice);
         
         // Set input/output bindings
         void* bindings[] = {d_input, d_output};

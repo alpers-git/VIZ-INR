@@ -44,6 +44,7 @@ class ONNXConverter:
         self.query_tool = CheckpointQueryTool(checkpoint_path, config_path)
         self.model = self.query_tool.model
         self.device = self.query_tool.device
+        self.config = self.query_tool.config
         
     def convert_to_onnx(self, output_path, input_shape=(1, 1, 4), opset_version=11):
         """
@@ -114,16 +115,18 @@ class ONNXConverter:
 class ONNXInferenceEngine:
     """ONNX inference engine for comparing with PyTorch model."""
     
-    def __init__(self, onnx_path):
+    def __init__(self, onnx_path, config=None):
         """
         Initialize ONNX inference engine.
         
         Args:
             onnx_path (str): Path to the ONNX model file
+            config (dict): Configuration dict for normalization (optional)
         """
         import onnxruntime as ort
         
         self.onnx_path = onnx_path
+        self.config = config
         
         # Create inference session
         self.session = ort.InferenceSession(onnx_path)
@@ -136,20 +139,53 @@ class ONNXInferenceEngine:
         print(f"Input name: {self.input_name}")
         print(f"Output name: {self.output_name}")
     
+    def _normalize_coordinates(self, coords_array, normalize=True):
+        """
+        Apply the same normalization as the PyTorch model.
+        
+        Args:
+            coords_array (np.ndarray): Coordinate array with shape (..., 4)
+            normalize (bool): Whether to apply normalization
+            
+        Returns:
+            np.ndarray: Normalized coordinates
+        """
+        if not normalize or self.config is None:
+            return coords_array
+            
+        coords_normalized = coords_array.copy()
+        
+        if 'geom' in self.config:
+            geom = self.config['geom']
+            # Normalize based on geometry if available
+            if 'nrows' in geom and 'ncols' in geom:
+                # For spatial coordinates: coord = -1 + (index / max_index) * 2
+                coords_normalized[..., 1] = -1 + coords_normalized[..., 1] / geom['nrows'] * 2  # z
+                coords_normalized[..., 2] = -1 + coords_normalized[..., 2] / geom['ncols'] * 2  # y
+                coords_normalized[..., 3] = -1 + coords_normalized[..., 3] / geom['ncols'] * 2  # x
+                
+            if 'nangles' in geom:
+                # For time coordinate: t = -1 + (timestep / max_timesteps) * 2
+                coords_normalized[..., 0] = -1 + coords_normalized[..., 0] / geom['nangles'] * 2
+                
+        return coords_normalized
+    
     def query_coordinates(self, t, z, y, x, normalize=True):
         """
         Query the ONNX model at specific coordinates.
         
         Args:
             t, z, y, x (float): Coordinates
-            normalize (bool): Whether coordinates are normalized (not used here, 
-                            assuming they're already in the right format)
+            normalize (bool): Whether to apply coordinate normalization
             
         Returns:
             float: Predicted value
         """
         # Prepare input
         coords = np.array([[[t, z, y, x]]], dtype=np.float32)
+        
+        # Apply normalization if needed
+        coords = self._normalize_coordinates(coords, normalize)
         
         # Run inference
         outputs = self.session.run([self.output_name], {self.input_name: coords})
@@ -244,7 +280,7 @@ def main():
             print(f"{'='*60}")
             
             # Load ONNX model for comparison
-            onnx_engine = ONNXInferenceEngine(args.output)
+            onnx_engine = ONNXInferenceEngine(args.output, converter.config)
             
             # Generate test coordinates
             # Use normalized coordinates in [-1, 1] range as expected by the model
