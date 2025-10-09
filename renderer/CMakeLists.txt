@@ -5,25 +5,24 @@ project(viewer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# CUDA configuration
+set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6" CACHE PATH "CUDA installation path")
+
+# Add argparse header-only library
+add_subdirectory(submodules/argparse)
+
 add_executable(viewer viewer.cpp)
 
 # Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
 set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")
 
-target_include_directories(viewer PRIVATE ${TENSORRT_RTX_ROOT}/include)
+target_include_directories(viewer PRIVATE 
+    ${TENSORRT_RTX_ROOT}/include
+    ${CUDA_TOOLKIT_ROOT_DIR}/include
+)
 target_link_libraries(viewer PRIVATE 
     ${TENSORRT_RTX_ROOT}/lib/tensorrt_rtx_1_1.lib
     ${TENSORRT_RTX_ROOT}/lib/tensorrt_onnxparser_rtx_1_1.lib
+    ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
+    argparse
 )
-
-# Place runtime binary inside the build directory's bin folder
-foreach(OUTPUTCONFIG IN LISTS CMAKE_CONFIGURATION_TYPES)
-  string(TOUPPER "${OUTPUTCONFIG}" OUTPUTCONFIG)
-  set_target_properties(viewer PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_${OUTPUTCONFIG} "${CMAKE_BINARY_DIR}/bin/${OUTPUTCONFIG}"
-    OUTPUT_NAME viewer
-  )
-endforeach()
-
-# Install rule (optional)
-install(TARGETS viewer RUNTIME DESTINATION bin)
