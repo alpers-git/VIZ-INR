@@ -11,7 +11,10 @@ set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v1
 # Add argparse header-only library
 add_subdirectory(submodules/argparse)
 
-add_executable(viewer viewer.cpp)
+add_executable(viewer
+    inr.h
+    inr.cpp
+    viewer.cpp)
 
 # Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
 set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")
