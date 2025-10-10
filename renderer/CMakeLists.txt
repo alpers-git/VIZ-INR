@@ -11,9 +11,19 @@ set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v1
 # Add argparse header-only library
 add_subdirectory(submodules/argparse)
 
+#--------------------GLFW---------------------#
+set(GLFW_BUILD_DOCS OFF CACHE STRING "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE STRING "" FORCE)
+set(GLFW_BUILD_TESTS    OFF CACHE STRING "" FORCE)
+set(GLFW_INSTALL        OFF CACHE STRING "" FORCE)
+add_subdirectory(submodules/glfw)
+set_property(TARGET glfw PROPERTY FOLDER "submodules/glfw" )
+#----------------------------------------------#
+
 add_executable(viewer
     inr.h
     inr.cpp
+    glfwHandler.cpp
     viewer.cpp)
 
 # Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
@@ -27,5 +37,7 @@ target_link_libraries(viewer PRIVATE
     ${TENSORRT_RTX_ROOT}/lib/tensorrt_rtx_1_1.lib
     ${TENSORRT_RTX_ROOT}/lib/tensorrt_onnxparser_rtx_1_1.lib
     ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
+    glfw
     argparse
+    opengl32
 )

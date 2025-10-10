@@ -1,3 +1,6 @@
 [submodule "renderer/submodules/argparse"]
 	path = renderer/submodules/argparse
 	url = https://github.com/p-ranav/argparse.git
+[submodule "renderer/submodules/glfw"]
+	path = renderer/submodules/glfw
+	url = git@github.com:glfw/glfw.git

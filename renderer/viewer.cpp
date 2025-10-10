@@ -1,8 +1,10 @@
-﻿#include <iostream>
-#include <string>
+﻿#include <argparse/argparse.hpp>
 #include <fstream>
+#include <iostream>
+#include <string>
 #include <vector>
-#include <argparse/argparse.hpp>
+
+#include "glfwHandler.h"
 #include "inr.h"
 
 int main(int argc, char* argv[]) {
@@ -71,5 +73,7 @@ int main(int argc, char* argv[]) {
     }
     
     std::cout << "\nINR evaluation completed successfully!" << std::endl;
+
+
     return 0;
 }
