@@ -232,4 +232,44 @@ std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath) {
     return std::make_unique<TensorRTModel>(modelPath);
 }
 
+std::string TensorRTModel::getModelInfo() const {
+    if (!isReady()) {
+        return "Model not initialized";
+    }
+    
+    std::string info = "TensorRT Model Info:\n";
+    info += "Engine: Initialized and ready for inference\n";
+    info += "Execution Mode: " + std::string(execution_mode_ == ExecutionMode::CUDA ? "CUDA" : "CPU") + "\n";
+    info += "Model Path: " + getModelPath() + "\n";
+    
+    // Calculate total model size
+    size_t totalSize = 0;
+    
+    // Get the serialized engine size (approximate memory footprint)
+    if (pimpl_->engine) {
+        // Calculate approximate size based on the serialized engine
+        std::unique_ptr<IHostMemory> serializedEngine(pimpl_->engine->serialize());
+        if (serializedEngine) {
+            totalSize = serializedEngine->size();
+        }
+    }
+    
+    // Convert size to human-readable format
+    if (totalSize > 0) {
+        if (totalSize < 1024) {
+            info += "Model Size: " + std::to_string(totalSize) + " bytes\n";
+        } else if (totalSize < 1024 * 1024) {
+            info += "Model Size: " + std::to_string(totalSize / 1024.0) + " KB\n";
+        } else if (totalSize < 1024 * 1024 * 1024) {
+            info += "Model Size: " + std::to_string(totalSize / (1024.0 * 1024.0)) + " MB\n";
+        } else {
+            info += "Model Size: " + std::to_string(totalSize / (1024.0 * 1024.0 * 1024.0)) + " GB\n";
+        }
+    } else {
+        info += "Model Size: Unable to determine\n";
+    }
+    
+    return info;
+}
+
 } // namespace INR

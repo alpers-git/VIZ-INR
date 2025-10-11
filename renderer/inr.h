@@ -78,6 +78,12 @@ public:
      */
     const std::string& getModelPath() const { return model_path_; }
 
+    /**
+     * Prints model information
+     * Override in derived classes to provide specific details
+     */
+    virtual std::string getModelInfo() const = 0;
+
 protected:
     std::string model_path_;
 };
@@ -96,6 +102,8 @@ public:
     
     float evaluate(float x, float y, float z, float t) const override;
     std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const override;
+
+    std::string getModelInfo() const override;
     
     ExecutionMode getExecutionMode() const override { return execution_mode_; }
 
