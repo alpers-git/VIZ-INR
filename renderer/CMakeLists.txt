@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(viewer LANGUAGES CXX)
+project(viewer LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # CUDA configuration
 set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6" CACHE PATH "CUDA installation path")
@@ -24,7 +26,10 @@ add_executable(viewer
     inr.h
     inr.cpp
     glfwHandler.cpp
-    viewer.cpp)
+    viewer.cpp
+    renderer.h
+    renderer.cpp
+    renderer.cu)
 
 # Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
 set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")

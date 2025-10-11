@@ -9,6 +9,7 @@
 
 #include "glfwHandler.h"
 #include "inr.h"
+#include "renderer.h"
 
 // Utility function for safe file operations with lambda
 template<typename Lambda>
@@ -146,9 +147,17 @@ void Viewer::Run()
     auto res = program->get<std::vector<int>>("--resolution");
     glfw->initWindow(res[0], res[1], "INR Viewer");
 
+    // Create renderer
+    Renderer renderer(res[0], res[1]);
+
     while (!glfw->windowShouldClose())
     {
         glfw->pollEvents();
+        
+        // Render the checkerboard pattern
+        renderer.render();
+        glfw->draw(renderer.getFramebuffer());
+        
         glfw->swapBuffers();
     }
 
