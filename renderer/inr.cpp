@@ -5,6 +5,7 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <fstream>
 
 using namespace nvinfer1;
 
@@ -238,12 +239,18 @@ std::string TensorRTModel::getModelInfo() const {
     }
     
     std::string info = "TensorRT Model Info:\n";
-    info += "Engine: Initialized and ready for inference\n";
     info += "Execution Mode: " + std::string(execution_mode_ == ExecutionMode::CUDA ? "CUDA" : "CPU") + "\n";
     info += "Model Path: " + getModelPath() + "\n";
     
     // Calculate total model size
     size_t totalSize = 0;
+    size_t originalFileSize = 0;
+    
+    // Get original ONNX file size
+    std::ifstream file(getModelPath(), std::ios::binary | std::ios::ate);
+    if (file.good()) {
+        originalFileSize = file.tellg();
+    }
     
     // Get the serialized engine size (approximate memory footprint)
     if (pimpl_->engine) {
@@ -254,19 +261,32 @@ std::string TensorRTModel::getModelInfo() const {
         }
     }
     
-    // Convert size to human-readable format
-    if (totalSize > 0) {
-        if (totalSize < 1024) {
-            info += "Model Size: " + std::to_string(totalSize) + " bytes\n";
-        } else if (totalSize < 1024 * 1024) {
-            info += "Model Size: " + std::to_string(totalSize / 1024.0) + " KB\n";
-        } else if (totalSize < 1024 * 1024 * 1024) {
-            info += "Model Size: " + std::to_string(totalSize / (1024.0 * 1024.0)) + " MB\n";
+    // Helper function to format size
+    auto formatSize = [](size_t size) -> std::string {
+        if (size < 1024) {
+            return std::to_string(size) + " bytes";
+        } else if (size < 1024 * 1024) {
+            return std::to_string(static_cast<int>(size / 1024.0 * 100) / 100.0) + " KB";
+        } else if (size < 1024 * 1024 * 1024) {
+            return std::to_string(static_cast<int>(size / (1024.0 * 1024.0) * 100) / 100.0) + " MB";
         } else {
-            info += "Model Size: " + std::to_string(totalSize / (1024.0 * 1024.0 * 1024.0)) + " GB\n";
+            return std::to_string(static_cast<int>(size / (1024.0 * 1024.0 * 1024.0) * 100) / 100.0) + " GB";
+        }
+    };
+    
+    // Add size information
+    if (originalFileSize > 0) {
+        info += "Original ONNX Size: " + formatSize(originalFileSize) + "\n";
+    }
+    
+    if (totalSize > 0) {
+        info += "TensorRT Engine Size: " + formatSize(totalSize) + "\n";
+        if (originalFileSize > 0) {
+            double ratio = static_cast<double>(totalSize) / originalFileSize;
+            info += "Size Ratio (Engine/ONNX): " + std::to_string(static_cast<int>(ratio * 100) / 100.0) + "x\n";
         }
     } else {
-        info += "Model Size: Unable to determine\n";
+        info += "TensorRT Engine Size: Unable to determine\n";
     }
     
     return info;
