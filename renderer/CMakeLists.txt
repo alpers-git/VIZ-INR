@@ -40,6 +40,20 @@ target_include_directories(imgui PUBLIC
 target_link_libraries(imgui PUBLIC glfw)
 #----------------------------------------------#
 
+#--------------------ImTFN--------------------#
+set(IMTFN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/submodules/ImTFN")
+add_library(imtfn STATIC
+    ${IMTFN_DIR}/transfer_function_widget.cpp
+    ${IMTFN_DIR}/gl_core_4_5.c
+)
+target_include_directories(imtfn PUBLIC 
+    ${IMTFN_DIR}
+)
+target_link_libraries(imtfn PUBLIC imgui opengl32)
+target_compile_definitions(imtfn PUBLIC
+    -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
+#----------------------------------------------#
+
 add_executable(viewer
     inr.h
     inr.cpp
@@ -62,6 +76,10 @@ target_link_libraries(viewer PRIVATE
     ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
     glfw
     imgui
+    imtfn
     argparse
     opengl32
 )
+
+target_compile_definitions(viewer PRIVATE
+    -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)

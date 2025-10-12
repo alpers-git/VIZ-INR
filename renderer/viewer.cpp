@@ -1,4 +1,7 @@
-﻿#include <argparse/argparse.hpp>
+﻿// Transfer function widget - must be included first to avoid OpenGL conflicts
+#include "transfer_function_widget.h"
+
+#include <argparse/argparse.hpp>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -89,6 +92,9 @@ private:
     // This will be passed to renderer
     bool mirrorFramebuffer = false;
     argparse::ArgumentParser* program;
+    
+    // Transfer function widget
+    std::unique_ptr<ImTF::TransferFunctionWidget> transferFunction;
 };
 
 void Viewer::AddArguments()
@@ -157,6 +163,9 @@ void Viewer::Run()
     
     // Initialize ImGui
     InitImGui();
+    
+    // Initialize transfer function widget after OpenGL context is ready
+    transferFunction = std::make_unique<ImTF::TransferFunctionWidget>();
     
     // Calculate scaled resolution for internal rendering
     auto scaledRes = res;
@@ -251,7 +260,13 @@ void Viewer::DrawGUI() {
     // Create floating windows that can be moved around
     //Controls window
     ImGui::Begin("Controls");
-    //Display colormap and transfer function here
+    
+    // Display colormap and transfer function
+    if (ImGui::CollapsingHeader("Transfer Function", ImGuiTreeNodeFlags_DefaultOpen)) {
+        transferFunction->DrawColorMap();
+        transferFunction->DrawOpacityScale();
+        transferFunction->DrawRanges();
+    }
 
     if (ImGui::CollapsingHeader("Renderer")) {
         ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
