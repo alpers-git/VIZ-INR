@@ -7,3 +7,6 @@
 [submodule "renderer/submodules/imgui"]
 	path = renderer/submodules/imgui
 	url = git@github.com:ocornut/imgui.git
+[submodule "renderer/submodules/ImTFN"]
+	path = renderer/submodules/ImTFN
+	url = git@github.com:alpers-git/imgui-transfer-function-ext.git
