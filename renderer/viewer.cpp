@@ -64,6 +64,7 @@ public:
     void LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
     void RightMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
     void CenterMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
+    void DrawGUI();
     void printCameraParameters();
     void printLightParameters();
 
@@ -172,7 +173,7 @@ void Viewer::Run()
         glfw->pollEvents();
         
         // Start ImGui frame
-        RequestImGuiFrame();
+        DrawGUI();
         
         // Render the checkerboard pattern
         renderer.render();
@@ -224,34 +225,6 @@ void Viewer::RequestImGuiFrame()
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-    
-    // Create floating windows that can be moved around
-    // INR Viewer Controls window
-    ImGui::Begin("INR Viewer Controls");
-    ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
-                1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
-    
-    static bool show_demo = false;
-    ImGui::Checkbox("Show ImGui Demo", &show_demo);
-    if (show_demo)
-        ImGui::ShowDemoWindow(&show_demo);
-        
-    // Exit button
-    if (ImGui::Button("Exit Application"))
-    {
-        auto glfw = GLFWHandler::getInstance();
-        glfwSetWindowShouldClose(glfw->getWindow(), true);
-    }
-        
-    ImGui::End();
-    
-    // Renderer Settings window
-    ImGui::Begin("Renderer Settings");
-    ImGui::Text("Renderer Configuration");
-    ImGui::Separator();
-    static float scale = 1.0f;
-    ImGui::SliderFloat("Render Scale", &scale, 0.1f, 2.0f);
-    ImGui::End();
 }
 
 void Viewer::RenderImGuiFrame()
@@ -269,6 +242,25 @@ void Viewer::RenderImGuiFrame()
         ImGui::RenderPlatformWindowsDefault();
         glfwMakeContextCurrent(backup_current_context);
     }
+}
+
+void Viewer::DrawGUI() {
+    // Start ImGui frame
+    RequestImGuiFrame();
+    
+    // Create floating windows that can be moved around
+    //Controls window
+    ImGui::Begin("Controls");
+    //Display colormap and transfer function here
+
+    if (ImGui::CollapsingHeader("Renderer")) {
+        ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
+                    1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);//TODO:USE RENDERER FPS
+        static float scale = 1.0f;
+        ImGui::SliderFloat("Render Scale", &scale, 0.1f, 2.0f);
+    }
+
+    ImGui::End();
 }
 
 
