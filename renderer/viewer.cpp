@@ -94,9 +94,9 @@ void Viewer::AddArguments()
         .help("Path to the INR model file to load (ONNX)");
     program->add_argument("-r", "--resolution")
         .nargs(2)
-        .default_value(std::vector<int>{1024, 1024})
+        .default_value(std::vector<unsigned int>{1024, 1024})
         .scan<'u', unsigned int>()
-        .help("Resolution for rendering (default: 1024x1024)");
+        .help("Resolution of the window (default: 1024x1024)");
     program->add_argument("-rs", "--renscale")
         .default_value(100.0f)
         .scan<'g', float>()
@@ -144,11 +144,20 @@ Viewer::Viewer(int argc, char *argv[])
 void Viewer::Run()
 {
     auto glfw = GLFWHandler::getInstance();
-    auto res = program->get<std::vector<int>>("--resolution");
+    auto res = program->get<std::vector<unsigned int>>("--resolution");
+    //apply rendering scale
+    float renscale = program->get<float>("--renscale");
     glfw->initWindow(res[0], res[1], "INR Viewer");
+    
+    // Calculate scaled resolution for internal rendering
+    auto scaledRes = res;
+    scaledRes[0] = static_cast<unsigned int>(scaledRes[0] * (renscale / 100.0f));
+    scaledRes[1] = static_cast<unsigned int>(scaledRes[1] * (renscale / 100.0f));
 
-    // Create renderer
-    Renderer renderer(res[0], res[1]);
+    // Create renderer with window resolution and internal framebuffer resolution
+    uint2 windowRes = {res[0], res[1]};
+    uint2 framebufferRes = {scaledRes[0], scaledRes[1]};
+    Renderer renderer(windowRes, framebufferRes);
 
     while (!glfw->windowShouldClose())
     {

@@ -1,21 +1,23 @@
 #pragma once
 
 #include <memory>
+#include <vector_types.h>
+#include <vector_functions.h>
 
 class Renderer {
 public:
-    Renderer(int width, int height);
+    Renderer(uint2 windowResolution, uint2 framebufferResolution);
     ~Renderer();
 
     void render();
     void* getFramebuffer() const;
 
-    int getWidth() const { return width_; }
-    int getHeight() const { return height_; }
+    uint2 getWindowResolution() const { return windowResolution; }
+    uint2 getFramebufferResolution() const { return framebufferResolution; }
 
 private:
-    int width_;
-    int height_;
+    uint2 windowResolution;
+    uint2 framebufferResolution;
     
     // Forward declaration for CUDA implementation
     struct Impl;
