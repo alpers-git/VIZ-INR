@@ -4,3 +4,6 @@
 [submodule "renderer/submodules/glfw"]
 	path = renderer/submodules/glfw
 	url = git@github.com:glfw/glfw.git
+[submodule "renderer/submodules/imgui"]
+	path = renderer/submodules/imgui
+	url = git@github.com:ocornut/imgui.git

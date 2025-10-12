@@ -11,6 +11,11 @@
 #include "inr.h"
 #include "renderer.h"
 
+// ImGui includes
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+
 // Utility function for safe file operations with lambda
 template<typename Lambda>
 bool withFile(const std::string& filePath, Lambda&& operation) {
@@ -149,11 +154,14 @@ void Viewer::Run()
     float renscale = program->get<float>("--renscale");
     glfw->initWindow(res[0], res[1], "INR Viewer");
     
+    // Initialize ImGui
+    InitImGui();
+    
     // Calculate scaled resolution for internal rendering
     auto scaledRes = res;
     scaledRes[0] = static_cast<unsigned int>(scaledRes[0] * (renscale / 100.0f));
     scaledRes[1] = static_cast<unsigned int>(scaledRes[1] * (renscale / 100.0f));
-
+    
     // Create renderer with window resolution and internal framebuffer resolution
     uint2 windowRes = {res[0], res[1]};
     uint2 framebufferRes = {scaledRes[0], scaledRes[1]};
@@ -163,14 +171,104 @@ void Viewer::Run()
     {
         glfw->pollEvents();
         
+        // Start ImGui frame
+        RequestImGuiFrame();
+        
         // Render the checkerboard pattern
         renderer.render();
         glfw->draw(renderer.getFramebuffer());
         
+        // Render ImGui
+        RenderImGuiFrame();
+        
         glfw->swapBuffers();
     }
 
+    // Cleanup ImGui
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+
     glfw->destroyWindow();
+}void Viewer::InitImGui()
+{
+    // Setup Dear ImGui context
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO(); (void)io;
+    
+    // Enable docking
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    
+    // Setup Dear ImGui style
+    ImGui::StyleColorsDark();
+    
+    // When viewports are enabled we tweak WindowRounding/WindowBg so platform windows can look identical to regular ones.
+    ImGuiStyle& style = ImGui::GetStyle();
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    {
+        style.WindowRounding = 0.0f;
+        style.Colors[ImGuiCol_WindowBg].w = 1.0f;
+    }
+    
+    // Setup Platform/Renderer backends
+    auto glfw = GLFWHandler::getInstance();
+    ImGui_ImplGlfw_InitForOpenGL(glfw->getWindow(), true);
+    ImGui_ImplOpenGL3_Init("#version 130");
+}
+
+void Viewer::RequestImGuiFrame()
+{
+    // Start the Dear ImGui frame
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+    
+    // Create floating windows that can be moved around
+    // INR Viewer Controls window
+    ImGui::Begin("INR Viewer Controls");
+    ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
+                1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
+    
+    static bool show_demo = false;
+    ImGui::Checkbox("Show ImGui Demo", &show_demo);
+    if (show_demo)
+        ImGui::ShowDemoWindow(&show_demo);
+        
+    // Exit button
+    if (ImGui::Button("Exit Application"))
+    {
+        auto glfw = GLFWHandler::getInstance();
+        glfwSetWindowShouldClose(glfw->getWindow(), true);
+    }
+        
+    ImGui::End();
+    
+    // Renderer Settings window
+    ImGui::Begin("Renderer Settings");
+    ImGui::Text("Renderer Configuration");
+    ImGui::Separator();
+    static float scale = 1.0f;
+    ImGui::SliderFloat("Render Scale", &scale, 0.1f, 2.0f);
+    ImGui::End();
+}
+
+void Viewer::RenderImGuiFrame()
+{
+    // Rendering
+    ImGui::Render();
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    
+    // Update and Render additional Platform Windows
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    {
+        GLFWwindow* backup_current_context = glfwGetCurrentContext();
+        ImGui::UpdatePlatformWindows();
+        ImGui::RenderPlatformWindowsDefault();
+        glfwMakeContextCurrent(backup_current_context);
+    }
 }
 
 

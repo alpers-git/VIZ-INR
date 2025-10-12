@@ -22,6 +22,24 @@ add_subdirectory(submodules/glfw)
 set_property(TARGET glfw PROPERTY FOLDER "submodules/glfw" )
 #----------------------------------------------#
 
+#--------------------ImGui--------------------#
+set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/submodules/imgui")
+add_library(imgui STATIC
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_demo.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
+)
+target_include_directories(imgui PUBLIC 
+    ${IMGUI_DIR}
+    ${IMGUI_DIR}/backends
+)
+target_link_libraries(imgui PUBLIC glfw)
+#----------------------------------------------#
+
 add_executable(viewer
     inr.h
     inr.cpp
@@ -43,6 +61,7 @@ target_link_libraries(viewer PRIVATE
     ${TENSORRT_RTX_ROOT}/lib/tensorrt_onnxparser_rtx_1_1.lib
     ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
     glfw
+    imgui
     argparse
     opengl32
 )
