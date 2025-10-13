@@ -61,6 +61,7 @@ struct Viewer
 public:
     /* data */
     Viewer(int argc, char *argv[]);
+    ~Viewer();
     void Run();
 
     void TakeSnapshot(std::string filename = "frame.png", bool overlayColormap = false);
@@ -77,6 +78,7 @@ private:
     void InitImGui();
     void RequestImGuiFrame();
     void RenderImGuiFrame();
+    void DestroyImGuiFrame();
 
     void AddArguments();
     
@@ -92,9 +94,12 @@ private:
     // This will be passed to renderer
     bool mirrorFramebuffer = false;
     argparse::ArgumentParser* program;
-    
     // Transfer function widget
     std::unique_ptr<ImTF::TransferFunctionWidget> transferFunction;
+    // Renderer instance
+    std::unique_ptr<Renderer> renderer;
+    // Current render scale (0.0 to 1.0)
+    float currentRenderScale = 1.0f;
 };
 
 void Viewer::AddArguments()
@@ -113,7 +118,6 @@ void Viewer::AddArguments()
         .default_value(100.0f)
         .scan<'g', float>()
         .help("Rendering scale factor (default: 100.0)");
-
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -149,16 +153,22 @@ Viewer::Viewer(int argc, char *argv[])
         std::cerr << "Failed to create or initialize INR model" << std::endl;
         exit(1);
     }
-    
     std::cout << "INR model loaded and initialized successfully!" << std::endl;
+}
+
+Viewer::~Viewer()
+{
+    DestroyImGuiFrame();
+    auto glfw = GLFWHandler::getInstance();
+    glfw->destroyWindow();
 }
 
 void Viewer::Run()
 {
-    auto glfw = GLFWHandler::getInstance();
     auto res = program->get<std::vector<unsigned int>>("--resolution");
-    //apply rendering scale
-    float renscale = program->get<float>("--renscale");
+    float renderScale = program->get<float>("--renscale");
+
+    auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
     
     // Initialize ImGui
@@ -167,42 +177,44 @@ void Viewer::Run()
     // Initialize transfer function widget after OpenGL context is ready
     transferFunction = std::make_unique<ImTF::TransferFunctionWidget>();
     
-    // Calculate scaled resolution for internal rendering
-    auto scaledRes = res;
-    scaledRes[0] = static_cast<unsigned int>(scaledRes[0] * (renscale / 100.0f));
-    scaledRes[1] = static_cast<unsigned int>(scaledRes[1] * (renscale / 100.0f));
+    // Store the initial render scale
+    currentRenderScale = renderScale / 100.f;
     
     // Create renderer with window resolution and internal framebuffer resolution
-    uint2 windowRes = {res[0], res[1]};
-    uint2 framebufferRes = {scaledRes[0], scaledRes[1]};
-    Renderer renderer(windowRes, framebufferRes);
+    uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
+    renderer = std::make_unique<Renderer>(windowRes, currentRenderScale);
 
     while (!glfw->windowShouldClose())
     {
         glfw->pollEvents();
-        
-        // Start ImGui frame
+        uint2 glfwWindowRes = {static_cast<unsigned int>(glfw->getWindowSize().x), static_cast<unsigned int>(glfw->getWindowSize().y)};
+        uint2 currentWindowRes = renderer->getWindowResolution();
+        if(glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
+        {
+            renderer->setWindowResolution(glfwWindowRes);
+            //Preserve render scale by recalculating framebuffer resolution
+            uint2 newFrameRes = {
+                static_cast<unsigned int>(glfwWindowRes.x * currentRenderScale),
+                static_cast<unsigned int>(glfwWindowRes.y * currentRenderScale)
+            };
+            renderer->setFrameResolution(newFrameRes);
+        }        // Start ImGui frame
         DrawGUI();
         
         // Render the checkerboard pattern
-        renderer.render();
-        glfw->draw(renderer.getFramebuffer());
+        renderer->render();
+        glfw->draw(renderer->getFramebuffer());
         
         // Render ImGui
         RenderImGuiFrame();
         
         glfw->swapBuffers();
     }
+}
 
-    // Cleanup ImGui
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
-
-    glfw->destroyWindow();
-}void Viewer::InitImGui()
+void Viewer::InitImGui()
 {
-    // Setup Dear ImGui context
+    // Setup ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -253,6 +265,14 @@ void Viewer::RenderImGuiFrame()
     }
 }
 
+void Viewer::DestroyImGuiFrame()
+{
+    // Cleanup ImGui
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+}
+
 void Viewer::DrawGUI() {
     // Start ImGui frame
     RequestImGuiFrame();
@@ -271,8 +291,22 @@ void Viewer::DrawGUI() {
     if (ImGui::CollapsingHeader("Renderer")) {
         ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
                     1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);//TODO:USE RENDERER FPS
-        static float scale = 1.0f;
-        ImGui::SliderFloat("Render Scale", &scale, 0.1f, 2.0f);
+        
+        // Convert render scale to percentage for UI display
+        float scalePercent = currentRenderScale * 100.0f;
+        if(ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
+        {
+            // Update the stored render scale
+            currentRenderScale = scalePercent / 100.0f;
+            
+            // Recalculate framebuffer resolution based on current window size and new scale
+            auto windowRes = renderer->getWindowResolution();
+            uint2 newFrameRes = {
+                static_cast<unsigned int>(windowRes.x * currentRenderScale), 
+                static_cast<unsigned int>(windowRes.y * currentRenderScale)
+            };
+            renderer->setFrameResolution(newFrameRes);
+        }
     }
 
     ImGui::End();
