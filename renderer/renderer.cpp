@@ -114,31 +114,19 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(uint2 viewPortResolution, float renderScale) 
-    : viewPortResolution(viewPortResolution),
-      frameResolution({0, 0}),
-      renderScale(std::clamp(renderScale, 1e-6f, 1.0f)),
+Renderer::Renderer(uint2 viewPortResolution, float renderScale):
+      viewPortResolution(viewPortResolution),
+      frameResolution({
+          static_cast<unsigned int>(viewPortResolution.x * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f),
+          static_cast<unsigned int>(viewPortResolution.y * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f)
+      }),
       pimpl_(std::make_unique<Impl>()) {
-    
-    // Calculate initial frame resolution based on render scale
-    updateFrameResolutionFromScale();
     
     // Allocate framebuffers
     resizeFramebuffers();
 }
 
 Renderer::~Renderer() = default;
-
-void Renderer::updateFrameResolutionFromScale() {
-    frameResolution = {
-        static_cast<unsigned>(viewPortResolution.x * renderScale),
-        static_cast<unsigned>(viewPortResolution.y * renderScale)
-    };
-    
-    // Ensure minimum resolution of 1x1
-    frameResolution.x = std::max(1u, frameResolution.x);
-    frameResolution.y = std::max(1u, frameResolution.y);
-}
 
 void Renderer::resizeFramebuffers() {
     pimpl_->ensureFramebuffers(frameResolution, viewPortResolution);
@@ -155,6 +143,7 @@ void Renderer::render() {
     launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y);
     
     // Check if scaling is needed
+    uint2 viewPortResolution = getViewPortResolution();
     if (frameResolution.x != viewPortResolution.x || 
         frameResolution.y != viewPortResolution.y) {
         // Scale the render framebuffer to the display framebuffer
@@ -183,13 +172,18 @@ void Renderer::setViewPortResolution(uint2 newRes) {
     if (newRes.x == viewPortResolution.x && newRes.y == viewPortResolution.y) {
         return; // No change needed
     }
+
+    // Calculate scale from current resolutions
+    float currentScale = static_cast<float>(frameResolution.x) / viewPortResolution.x;
     
     viewPortResolution = newRes;
     
-    // Preserve render scale: update frame resolution proportionally
-    updateFrameResolutionFromScale();
+    // Update frame resolution preserving render scale
+    frameResolution = {
+        static_cast<unsigned int>(viewPortResolution.x * currentScale + 0.5f), 
+        static_cast<unsigned int>(viewPortResolution.y * currentScale + 0.5f)
+    };
     
-    // Resize framebuffers (only reallocates if size actually changed)
     resizeFramebuffers();
 }
 
@@ -203,31 +197,6 @@ void Renderer::setFrameResolution(uint2 newRes) {
     }
     
     frameResolution = newRes;
-    
-    // Update render scale based on new frame resolution
-    if (viewPortResolution.x > 0 && viewPortResolution.y > 0) {
-        // Use average of x and y scale to maintain aspect ratio
-        float scaleX = static_cast<float>(frameResolution.x) / viewPortResolution.x;
-        float scaleY = static_cast<float>(frameResolution.y) / viewPortResolution.y;
-        renderScale = (scaleX + scaleY) * 0.5f;
-        renderScale = std::clamp(renderScale, 1e-6f, 1.0f);
-    }
-    
-    // Resize framebuffers (only reallocates if size actually changed)
-    resizeFramebuffers();
-}
-
-void Renderer::setRenderScale(float scale) {
-    scale = std::clamp(scale, 1e-6f, 1.0f);
-    
-    if (std::abs(scale - renderScale) < 1e-6f) {
-        return; // No significant change
-    }
-    
-    renderScale = scale;
-    
-    // Update frame resolution based on new scale
-    updateFrameResolutionFromScale();
     
     // Resize framebuffers (only reallocates if size actually changed)
     resizeFramebuffers();

@@ -191,6 +191,8 @@ void Viewer::Run()
         uint2 currentWindowRes = renderer->getViewPortResolution();
         if(glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
         {
+            printf("Window resized: %u x %u\n", glfwWindowRes.x, glfwWindowRes.y);
+            printf("Current render ViewPort Resolution: %u x %u\n", currentWindowRes.x, currentWindowRes.y);
             // setViewPortResolution automatically preserves render scale
             renderer->setViewPortResolution(glfwWindowRes);
         }
@@ -295,9 +297,12 @@ void Viewer::DrawGUI() {
         {
             // Update the stored render scale
             currentRenderScale = scalePercent / 100.0f;
+            auto viewPortResolution = renderer->getViewPortResolution();
             
-            // setRenderScale automatically recalculates framebuffer resolution
-            renderer->setRenderScale(currentRenderScale);
+            // setFrameResolution automatically recalculates framebuffer resolution
+            renderer->setFrameResolution(
+                {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f), 
+                static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
         }
     }
 
