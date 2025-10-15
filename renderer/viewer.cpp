@@ -191,14 +191,11 @@ void Viewer::Run()
         uint2 currentWindowRes = renderer->getViewPortResolution();
         if(glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
         {
+            // setViewPortResolution automatically preserves render scale
             renderer->setViewPortResolution(glfwWindowRes);
-            //Preserve render scale by recalculating framebuffer resolution
-            uint2 newFrameRes = {
-                static_cast<unsigned int>(glfwWindowRes.x * currentRenderScale),
-                static_cast<unsigned int>(glfwWindowRes.y * currentRenderScale)
-            };
-            renderer->setFrameResolution(newFrameRes);
-        }        // Start ImGui frame
+        }
+        
+        // Start ImGui frame
         DrawGUI();
         
         // Render the checkerboard pattern
@@ -299,13 +296,8 @@ void Viewer::DrawGUI() {
             // Update the stored render scale
             currentRenderScale = scalePercent / 100.0f;
             
-            // Recalculate framebuffer resolution based on current window size and new scale
-            auto windowRes = renderer->getViewPortResolution();
-            uint2 newFrameRes = {
-                static_cast<unsigned int>(windowRes.x * currentRenderScale), 
-                static_cast<unsigned int>(windowRes.y * currentRenderScale)
-            };
-            renderer->setFrameResolution(newFrameRes);
+            // setRenderScale automatically recalculates framebuffer resolution
+            renderer->setRenderScale(currentRenderScale);
         }
     }
 

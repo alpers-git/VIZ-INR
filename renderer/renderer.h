@@ -21,13 +21,19 @@ public:
 
     uint2 getViewPortResolution() const { return viewPortResolution; }
     uint2 getFrameResolution() const { return frameResolution; }
+    float getRenderScale() const { return renderScale; }
 
     void setViewPortResolution(uint2 newRes);
     void setFrameResolution(uint2 newRes);
+    void setRenderScale(float scale);
 
 private:
+    void updateFrameResolutionFromScale();
+    void resizeFramebuffers();
+    
     uint2 viewPortResolution;
     uint2 frameResolution;
+    float renderScale;
     
     // Forward declaration for CUDA implementation
     struct Impl;
