@@ -65,6 +65,7 @@ public:
     void Run();
 
     void TakeSnapshot(std::string filename = "frame.png", bool overlayColormap = false);
+    void ProcessInputs();
     void LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
     void RightMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
     void CenterMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
@@ -89,6 +90,10 @@ private:
         const float degrees_per_drag_fraction = 250;
         const float pixels_per_move = 90.f;
     }sensitivity;
+
+    // Mouse tracking for camera controls
+    glfw_math::vec2f lastMousePos;
+    bool isDragging = false;
 
     // Add framebuffer mirroring flag to Viewer
     // This will be passed to renderer
@@ -207,6 +212,9 @@ void Viewer::Run()
         // Start ImGui frame
         DrawGUI();
         
+        // Process inputs after ImGui (so we can check if ImGui wants input)
+        ProcessInputs();
+        
         // Render the checkerboard pattern
         renderer->render();
         glfw->draw(renderer->getFramebuffer());
@@ -277,6 +285,66 @@ void Viewer::DestroyImGuiFrame()
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
+}
+
+void Viewer::ProcessInputs() {
+    auto glfw = GLFWHandler::getInstance();
+    ImGuiIO& io = ImGui::GetIO();
+    
+    // Only process mouse input if ImGui is not using it
+    if (!io.WantCaptureMouse) {
+        auto& mouseState = glfw->mouseState;
+        
+        // Check if left mouse button is pressed
+        if (mouseState.leftButtonDown) {
+            glfw_math::vec2f currentMousePos = mouseState.position;
+            
+            if (!isDragging) {
+                // Start dragging
+                isDragging = true;
+                lastMousePos = currentMousePos;
+            } else {
+                // Calculate delta from last frame
+                glfw_math::vec2f delta = currentMousePos - lastMousePos;
+                
+                // Only process if there's actual movement
+                if (delta.x != 0.0f || delta.y != 0.0f) {
+                    glfw_math::vec2i deltaInt(static_cast<int>(delta.x), static_cast<int>(delta.y));
+                    glfw_math::vec2i posInt(static_cast<int>(currentMousePos.x), static_cast<int>(currentMousePos.y));
+                    LeftMouseDrag(posInt, deltaInt);
+                }
+                
+                lastMousePos = currentMousePos;
+            }
+        } else {
+            // Mouse button released
+            isDragging = false;
+        }
+    } else {
+        // ImGui is using the mouse, stop dragging
+        isDragging = false;
+    }
+}
+
+void Viewer::LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta) {
+    // Enable orbit mode on the camera if not already enabled
+    if (!renderer->camera.isOrbitMode()) {
+        renderer->camera.setOrbitMode(true);
+    }
+    
+    // Get window size for normalizing delta
+    auto glfw = GLFWHandler::getInstance();
+    glfw_math::vec2i windowSize = glfw->getWindowSize();
+    
+    // Convert pixel delta to rotation angles
+    // Normalize delta by window size and scale by sensitivity
+    float deltaTheta = -(delta.x / static_cast<float>(windowSize.x)) * sensitivity.degrees_per_drag_fraction * (3.14159f / 180.0f);
+    float deltaPhi = (delta.y / static_cast<float>(windowSize.y)) * sensitivity.degrees_per_drag_fraction * (3.14159f / 180.0f);
+    
+    // Apply rotation to camera
+    renderer->camera.orbitRotate(deltaTheta, deltaPhi);
+    
+    // Note: The camera will be automatically copied to GPU in the next render() call
 }
 
 void Viewer::DrawGUI() {
