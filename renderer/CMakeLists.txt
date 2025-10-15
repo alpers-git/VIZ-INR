@@ -55,13 +55,14 @@ target_compile_definitions(imtfn PUBLIC
 #----------------------------------------------#
 
 add_executable(viewer
+    camera.h
+    glfwHandler.cpp
     inr.h
     inr.cpp
-    glfwHandler.cpp
-    viewer.cpp
     renderer.h
     renderer.cpp
-    renderer.cu)
+    renderer.cu
+    viewer.cpp)
 
 # Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
 set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")

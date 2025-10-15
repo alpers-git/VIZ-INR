@@ -107,9 +107,6 @@ struct Renderer::Impl {
             
             current_display_resolution = displayRes;
             display_framebuffer_size = new_display_size;
-            
-            std::cout << "Allocated display framebuffer: " << displayRes.x << "x" << displayRes.y 
-                      << " (" << (new_display_size / 1024.0 / 1024.0) << " MB)" << std::endl;
         }
     }
 };

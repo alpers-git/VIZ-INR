@@ -1,0 +1,235 @@
+#pragma once
+
+#include <vector_types.h>
+#include <vector_functions.h>
+
+#ifndef __CUDACC__
+    #define __host__
+    #define __device__
+#endif
+
+class Camera {
+public:
+    // Constructor
+    __host__ Camera(float3 position = {0.0f, 0.0f, 5.0f},
+                    float3 gaze = {0.0f, 0.0f, 0.0f},
+                    float3 up = {0.0f, 1.0f, 0.0f})
+        : position(position), 
+          gaze(gaze), 
+          up(up),
+          orbitMode(false),
+          orbitRadius(0.0f),
+          orbitTheta(0.0f),
+          orbitPhi(0.0f) {
+        updateOrbitParameters();
+        updateBasis();
+    }
+
+    // Get camera basis vectors
+    __host__ __device__ float3 getPosition() const { return position; }
+    __host__ __device__ float3 getGaze() const { return gaze; }
+    __host__ __device__ float3 getUp() const { return up; }
+    __host__ __device__ float3 getForward() const { return forward; }
+    __host__ __device__ float3 getRight() const { return right; }
+    
+    // Get eye vector (from gaze to position)
+    __host__ __device__ float3 getEyeVector() const {
+        return make_float3(position.x - gaze.x, 
+                          position.y - gaze.y, 
+                          position.z - gaze.z);
+    }
+    
+    // Orbit mode control
+    __host__ void setOrbitMode(bool enabled) { 
+        orbitMode = enabled;
+        if (enabled) {
+            updateOrbitParameters();
+        }
+    }
+    __host__ bool isOrbitMode() const { return orbitMode; }
+    
+    // Direct camera control (for gaze mode)
+    __host__ void setPosition(float3 pos) {
+        position = pos;
+        if (orbitMode) {
+            updateOrbitParameters();
+        }
+        updateBasis();
+    }
+    
+    __host__ void setGaze(float3 g) {
+        gaze = g;
+        if (orbitMode) {
+            updateOrbitParameters();
+        }
+        updateBasis();
+    }
+    
+    __host__ void setUp(float3 u) {
+        up = normalize(u);
+        updateBasis();
+    }
+    
+    // Orbit camera controls
+    __host__ void orbitRotate(float deltaTheta, float deltaPhi) {
+        if (!orbitMode) return;
+        
+        orbitTheta += deltaTheta;
+        orbitPhi += deltaPhi;
+        
+        // Clamp phi to avoid gimbal lock
+        const float epsilon = 0.01f;
+        orbitPhi = fmaxf(epsilon, fminf(3.14159f - epsilon, orbitPhi));
+        
+        updatePositionFromOrbit();
+        updateBasis();
+    }
+    
+    __host__ void orbitZoom(float deltaRadius) {
+        if (!orbitMode) return;
+        
+        orbitRadius = fmaxf(0.1f, orbitRadius + deltaRadius);
+        updatePositionFromOrbit();
+        updateBasis();
+    }
+    
+    __host__ void orbitPan(float deltaX, float deltaY) {
+        if (!orbitMode) return;
+        
+        // Pan the gaze point using camera's right and up vectors
+        float3 panOffset = make_float3(
+            right.x * deltaX + up.x * deltaY,
+            right.y * deltaX + up.y * deltaY,
+            right.z * deltaX + up.z * deltaY
+        );
+        
+        gaze.x += panOffset.x;
+        gaze.y += panOffset.y;
+        gaze.z += panOffset.z;
+        
+        updatePositionFromOrbit();
+        updateBasis();
+    }
+    
+    // Gaze mode camera controls
+    __host__ void translate(float3 delta) {
+        position.x += delta.x;
+        position.y += delta.y;
+        position.z += delta.z;
+        
+        gaze.x += delta.x;
+        gaze.y += delta.y;
+        gaze.z += delta.z;
+        
+        if (orbitMode) {
+            updateOrbitParameters();
+        }
+        updateBasis();
+    }
+    
+    __host__ void rotate(float yaw, float pitch) {
+        if (orbitMode) return; // Use orbitRotate in orbit mode
+        
+        // Get direction vector
+        float3 dir = getEyeVector();
+        float radius = length(dir);
+        
+        // Convert to spherical coordinates
+        float theta = atan2f(dir.x, dir.z);
+        float phi = acosf(dir.y / radius);
+        
+        // Apply rotation
+        theta += yaw;
+        phi += pitch;
+        
+        // Clamp phi
+        const float epsilon = 0.01f;
+        phi = fmaxf(epsilon, fminf(3.14159f - epsilon, phi));
+        
+        // Convert back to Cartesian
+        float sinPhi = sinf(phi);
+        position.x = gaze.x + radius * sinPhi * sinf(theta);
+        position.y = gaze.y + radius * cosf(phi);
+        position.z = gaze.z + radius * sinPhi * cosf(theta);
+        
+        updateBasis();
+    }
+
+    // Get orbit parameters (useful for UI/debugging)
+    __host__ float getOrbitRadius() const { return orbitRadius; }
+    __host__ float getOrbitTheta() const { return orbitTheta; }
+    __host__ float getOrbitPhi() const { return orbitPhi; }
+
+private:
+    // Core camera state (always maintained)
+    float3 position;  // Camera position in world space
+    float3 gaze;      // Point the camera is looking at
+    float3 up;        // Up vector
+    
+    // Derived basis vectors
+    float3 forward;   // Normalized direction from position to gaze
+    float3 right;     // Right vector
+    
+    // Orbit mode state
+    bool orbitMode;
+    float orbitRadius;  // Distance from gaze point
+    float orbitTheta;   // Azimuthal angle
+    float orbitPhi;     // Polar angle
+    
+    // Helper functions
+    __host__ __device__ float3 normalize(float3 v) const {
+        float len = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+        if (len < 1e-6f) return make_float3(0.0f, 0.0f, 1.0f);
+        return make_float3(v.x / len, v.y / len, v.z / len);
+    }
+    
+    __host__ __device__ float length(float3 v) const {
+        return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+    }
+    
+    __host__ __device__ float3 cross(float3 a, float3 b) const {
+        return make_float3(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x
+        );
+    }
+    
+    __host__ void updateBasis() {
+        // Calculate forward vector (from position to gaze)
+        forward = normalize(make_float3(
+            gaze.x - position.x,
+            gaze.y - position.y,
+            gaze.z - position.z
+        ));
+        
+        // Calculate right vector
+        right = normalize(cross(forward, up));
+        
+        // Recalculate up to ensure orthogonality
+        up = normalize(cross(right, forward));
+    }
+    
+    __host__ void updateOrbitParameters() {
+        // Calculate orbit parameters from current position and gaze
+        float3 eyeVec = getEyeVector();
+        orbitRadius = length(eyeVec);
+        
+        if (orbitRadius > 1e-6f) {
+            orbitTheta = atan2f(eyeVec.x, eyeVec.z);
+            orbitPhi = acosf(eyeVec.y / orbitRadius);
+        } else {
+            orbitTheta = 0.0f;
+            orbitPhi = 1.5708f; // 90 degrees
+            orbitRadius = 0.1f;
+        }
+    }
+    
+    __host__ void updatePositionFromOrbit() {
+        // Calculate position from spherical coordinates
+        float sinPhi = sinf(orbitPhi);
+        position.x = gaze.x + orbitRadius * sinPhi * sinf(orbitTheta);
+        position.y = gaze.y + orbitRadius * cosf(orbitPhi);
+        position.z = gaze.z + orbitRadius * sinPhi * cosf(orbitTheta);
+    }
+};
