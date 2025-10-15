@@ -188,10 +188,10 @@ void Viewer::Run()
     {
         glfw->pollEvents();
         uint2 glfwWindowRes = {static_cast<unsigned int>(glfw->getWindowSize().x), static_cast<unsigned int>(glfw->getWindowSize().y)};
-        uint2 currentWindowRes = renderer->getWindowResolution();
+        uint2 currentWindowRes = renderer->getViewPortResolution();
         if(glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
         {
-            renderer->setWindowResolution(glfwWindowRes);
+            renderer->setViewPortResolution(glfwWindowRes);
             //Preserve render scale by recalculating framebuffer resolution
             uint2 newFrameRes = {
                 static_cast<unsigned int>(glfwWindowRes.x * currentRenderScale),
@@ -300,7 +300,7 @@ void Viewer::DrawGUI() {
             currentRenderScale = scalePercent / 100.0f;
             
             // Recalculate framebuffer resolution based on current window size and new scale
-            auto windowRes = renderer->getWindowResolution();
+            auto windowRes = renderer->getViewPortResolution();
             uint2 newFrameRes = {
                 static_cast<unsigned int>(windowRes.x * currentRenderScale), 
                 static_cast<unsigned int>(windowRes.y * currentRenderScale)

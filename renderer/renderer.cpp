@@ -16,9 +16,9 @@ struct Renderer::Impl {
     size_t render_framebuffer_size;
     size_t display_framebuffer_size;
     
-    Impl(uint2 windowResolution, uint2 frameResolution) {
+    Impl(uint2 viewPortResolution, uint2 frameResolution) {
         render_framebuffer_size = frameResolution.x * frameResolution.y * 4; // RGBA
-        display_framebuffer_size = windowResolution.x * windowResolution.y * 4; // RGBA
+        display_framebuffer_size = viewPortResolution.x * viewPortResolution.y * 4; // RGBA
 
         // Allocate device memory for both framebuffers
         cudaMalloc(&d_render_framebuffer, render_framebuffer_size);
@@ -39,12 +39,12 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(uint2 windowResolution, float renderScale) 
-    : windowResolution(windowResolution) {
+Renderer::Renderer(uint2 viewPortResolution, float renderScale) 
+    : viewPortResolution(viewPortResolution) {
         const float renScaClamp = std::clamp(renderScale, 1e-6f, 1.0f); 
-        frameResolution = {(unsigned)(windowResolution.x * renScaClamp), 
-                           (unsigned)(windowResolution.y * renScaClamp)};
-        pimpl_=std::make_unique<Impl>(windowResolution, frameResolution);
+        frameResolution = {(unsigned)(viewPortResolution.x * renScaClamp), 
+                           (unsigned)(viewPortResolution.y * renScaClamp)};
+        pimpl_=std::make_unique<Impl>(viewPortResolution, frameResolution);
 }
 
 Renderer::~Renderer() = default;
@@ -56,7 +56,7 @@ void Renderer::render() {
     // Scale the render framebuffer to the display framebuffer
     launch_scale_framebuffer(pimpl_->d_render_framebuffer, pimpl_->d_display_framebuffer,
                             frameResolution.x, frameResolution.y,
-                            windowResolution.x, windowResolution.y);
+                            viewPortResolution.x, viewPortResolution.y);
     
     // Copy result back to host
     cudaMemcpy(pimpl_->h_display_framebuffer, pimpl_->d_display_framebuffer, 
@@ -70,13 +70,13 @@ void* Renderer::getFramebuffer() const {
     return pimpl_->h_display_framebuffer;
 }
 
-void Renderer::setWindowResolution(uint2 newRes)
+void Renderer::setViewPortResolution(uint2 newRes)
 {
-    windowResolution = newRes;
-    pimpl_ = std::make_unique<Impl>(windowResolution, frameResolution);
+    viewPortResolution = newRes;
+    pimpl_ = std::make_unique<Impl>(viewPortResolution, frameResolution);
 }
 void Renderer::setFrameResolution(uint2 newRes)
 {
     frameResolution = newRes;
-    pimpl_ = std::make_unique<Impl>(windowResolution, frameResolution);
+    pimpl_ = std::make_unique<Impl>(viewPortResolution, frameResolution);
 }
