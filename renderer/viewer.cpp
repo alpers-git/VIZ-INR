@@ -118,6 +118,11 @@ void Viewer::AddArguments()
         .default_value(100.0f)
         .scan<'g', float>()
         .help("Rendering scale factor (default: 100.0)");
+    program->add_argument("--bounds")
+        .nargs(6)
+        .default_value(std::vector<float>{-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f})
+        .scan<'g', float>()
+        .help("Bounding box for the INR model in format: minX minY minZ maxX maxY maxZ (default: -1 -1 -1 1 1 1)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -135,13 +140,15 @@ Viewer::Viewer(int argc, char *argv[])
 
     std::string inr_path = program->get<std::string>("--inr");
     std::unique_ptr<INR::INRModelBase> model;
+    auto bounds = program->get<std::vector<float>>("--bounds");
 
     // Use the withFile utility function for safe file handling
     bool fileProcessed = withFile(inr_path, [&](std::ifstream& file) {
         // File is valid and open, we can proceed with model creation
         // The actual file reading will be done by the INR model loader
         std::cout << "Loading INR model: " << inr_path << std::endl;
-        model = INR::createINRModel(inr_path);
+        model = INR::createINRModel(inr_path, 
+            AABox<float3>{make_float3(bounds[0], bounds[1], bounds[2]), make_float3(bounds[3], bounds[4], bounds[5])});
         
         // Initialize the model
         if (model && model->initialize(INR::INRModelBase::ExecutionMode::CUDA)) {

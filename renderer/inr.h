@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include "math_helpers.h"
 
 namespace INR {
 
@@ -67,6 +68,13 @@ public:
     virtual std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const = 0;
 
     /**
+     * Returns the bounding box of the model in 3D space
+     * @return AABox<float3> representing min and max corners of the bounding box
+     */
+    virtual AABox<float3> getBoundingBox() const = 0;
+
+
+    /**
      * Get the current execution mode
      * @return Current execution mode
      */
@@ -86,6 +94,7 @@ public:
 
 protected:
     std::string model_path_;
+    AABox<float3> bounding_box_;
 };
 
 /**
@@ -94,7 +103,8 @@ protected:
  */
 class TensorRTModel : public INRModelBase {
 public:
-    explicit TensorRTModel(const std::string& onnxPath);
+    explicit TensorRTModel(const std::string& onnxPath, 
+        AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)});
     ~TensorRTModel() override;
 
     bool initialize(ExecutionMode mode = ExecutionMode::CUDA) override;
@@ -102,6 +112,8 @@ public:
     
     float evaluate(float x, float y, float z, float t) const override;
     std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const override;
+
+    AABox<float3> getBoundingBox() const override;
 
     std::string getModelInfo() const override;
     
@@ -118,8 +130,9 @@ private:
 /**
  * Factory function to create appropriate INR model based on file extension
  * @param modelPath Path to the model file
+ * @param bbox Bounding box for the model in 3D space
  * @return Unique pointer to INRModelBase implementation
  */
-std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath);
+std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath, AABox<float3> bbox);
 
 } // namespace INR

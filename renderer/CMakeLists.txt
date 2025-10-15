@@ -59,6 +59,7 @@ add_executable(viewer
     glfwHandler.cpp
     inr.h
     inr.cpp
+    math_helpers.h
     renderer.h
     renderer.cpp
     renderer.cu

@@ -132,8 +132,9 @@ public:
     }
 };
 
-TensorRTModel::TensorRTModel(const std::string& onnxPath) 
+TensorRTModel::TensorRTModel(const std::string& onnxPath, AABox<float3> bbox) 
     : INRModelBase(onnxPath), pimpl_(std::make_unique<Impl>()) {
+    bounding_box_ = bbox;
 }
 
 TensorRTModel::~TensorRTModel() = default;
@@ -216,7 +217,7 @@ std::vector<float> TensorRTModel::evaluateBatch(const std::vector<std::vector<fl
     return results;
 }
 
-std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath) {
+std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath, AABox<float3> bbox) {
     // Check file extension to determine model type
     size_t dot_pos = modelPath.find_last_of('.');
     if (dot_pos != std::string::npos) {
@@ -224,13 +225,13 @@ std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath) {
         std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
         
         if (extension == "onnx") {
-            return std::make_unique<TensorRTModel>(modelPath);
+            return std::make_unique<TensorRTModel>(modelPath, bbox);
         }
     }
     
     // Default to TensorRT for now
     std::cerr << "Unknown model format, defaulting to TensorRT" << std::endl;
-    return std::make_unique<TensorRTModel>(modelPath);
+    return std::make_unique<TensorRTModel>(modelPath, bbox);
 }
 
 std::string TensorRTModel::getModelInfo() const {
@@ -290,6 +291,12 @@ std::string TensorRTModel::getModelInfo() const {
     }
     
     return info;
+}
+
+AABox<float3> TensorRTModel::getBoundingBox() const {
+    // For simplicity, return a fixed bounding box
+    // In practice, this should be derived from the model's training data or metadata
+    return AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)};
 }
 
 } // namespace INR

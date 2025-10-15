@@ -16,7 +16,7 @@
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, const Camera* camera);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
@@ -26,6 +26,7 @@ struct Renderer::Impl {
     unsigned char* d_render_framebuffer;    // Internal rendering framebuffer (device)
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
     unsigned char* h_display_framebuffer;   // Host copy of display framebuffer (pinned for efficiency)
+    Camera* d_camera;                        // Device copy of camera
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -36,6 +37,7 @@ struct Renderer::Impl {
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
+             d_camera(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -58,6 +60,10 @@ struct Renderer::Impl {
         if (h_display_framebuffer) {
             CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
             h_display_framebuffer = nullptr;
+        }
+        if (d_camera) {
+            CUDA_CHECK(cudaFree(d_camera));
+            d_camera = nullptr;
         }
         
         current_render_resolution = {0, 0};
@@ -117,7 +123,13 @@ Renderer::Renderer(uint2 viewPortResolution, float renderScale):
           static_cast<unsigned int>(viewPortResolution.x * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f),
           static_cast<unsigned int>(viewPortResolution.y * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f)
       }),
+      camera(make_float3(0.0f, 0.0f, 50.0f),   // position
+             make_float3(0.0f, 0.0f, 0.0f),    // gaze target
+             make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
+    
+    // Allocate device memory for camera
+    CUDA_CHECK(cudaMalloc(&pimpl_->d_camera, sizeof(Camera)));
     
     // Allocate framebuffers
     resizeFramebuffers();
@@ -136,8 +148,11 @@ void Renderer::render() {
         return;
     }
     
-    // Launch CUDA kernel to generate blue and white tiles on the render framebuffer
-    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y);
+    // Copy camera to device memory
+    CUDA_CHECK(cudaMemcpy(pimpl_->d_camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    
+    // Launch CUDA kernel to render with camera
+    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, pimpl_->d_camera);
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
