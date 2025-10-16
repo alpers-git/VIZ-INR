@@ -376,7 +376,7 @@ void Viewer::DrawGUI() {
         transferFunction->DrawRanges();
     }
 
-    if (ImGui::CollapsingHeader("Renderer")) {
+    if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
                     1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);//TODO:USE RENDERER FPS
         

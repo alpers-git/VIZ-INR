@@ -58,10 +58,10 @@ add_executable(viewer
     camera.h
     glfwHandler.cpp
     gpuVariable.h
+    launchParameters.h
     inr.h
     inr.cpp
     mathHelpers.h
-    renderVariables.h
     renderer.h
     renderer.cpp
     renderer.cu

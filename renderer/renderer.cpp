@@ -1,5 +1,5 @@
 #include "renderer.h"
-#include "renderVariables.h"
+#include "launchParameters.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -29,8 +29,8 @@ struct Renderer::Impl {
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
     unsigned char* h_display_framebuffer;   // Host copy of display framebuffer (pinned for efficiency)
     
-    // Frequently updated render variables (camera, transfer function, etc.)
-    std::unique_ptr<RenderVariables> renderVars;
+    // Launch parameters (GPU global memory)
+    std::unique_ptr<LaunchParameters> launchParams;
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -45,8 +45,8 @@ struct Renderer::Impl {
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
              display_framebuffer_size(0) {
-        // Initialize render variables
-        renderVars = std::make_unique<RenderVariables>();
+        // Initialize launch parameters
+        launchParams = std::make_unique<LaunchParameters>();
     }
     
     ~Impl() {
@@ -67,8 +67,8 @@ struct Renderer::Impl {
             h_display_framebuffer = nullptr;
         }
         
-        // RenderVariables cleanup handled by unique_ptr
-        renderVars.reset();
+        // LaunchParameters cleanup handled by unique_ptr
+        launchParams.reset();
         
         current_render_resolution = {0, 0};
         current_display_resolution = {0, 0};
@@ -132,9 +132,9 @@ Renderer::Renderer(uint2 viewPortResolution, float renderScale):
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
     
-    // Initialize camera in render variables
-    pimpl_->renderVars->setCamera(camera);
-    pimpl_->renderVars->updateGPU();
+    // Initialize camera in launch parameters and upload to GPU
+    pimpl_->launchParams->h_camera = camera;
+    pimpl_->launchParams->uploadCamera();
     
     // Allocate framebuffers
     resizeFramebuffers();
@@ -153,14 +153,14 @@ void Renderer::render() {
         return;
     }
     
-    // Update camera to GPU (uses GPUVariable internally)
-    pimpl_->renderVars->setCamera(camera);
-    pimpl_->renderVars->updateGPU();
+    // Update camera to GPU
+    pimpl_->launchParams->h_camera = camera;
+    pimpl_->launchParams->uploadCamera();
     
     // Launch CUDA kernel to render with camera and INR bounds
     launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                     pimpl_->renderVars->getCameraDevicePtr(),
-                     pimpl_->renderVars->inrBounds->getDevicePtr());
+                     pimpl_->launchParams->d_camera,
+                     pimpl_->launchParams->d_inrBounds);
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -223,8 +223,9 @@ void Renderer::setFrameResolution(uint2 newRes) {
 }
 
 void Renderer::setINRBounds(const AABox<float3>& bounds) {
-    // Upload the bounding box to GPU using StaticGPUVariable
-    pimpl_->renderVars->inrBounds->upload(bounds);
+    // Upload the bounding box to GPU using LaunchParameters
+    pimpl_->launchParams->h_inrBounds = bounds;
+    pimpl_->launchParams->uploadINRBounds();
     
     std::cout << "INR bounds uploaded to GPU: min(" 
               << bounds.min.x << ", " << bounds.min.y << ", " << bounds.min.z << "), max("
