@@ -2,8 +2,27 @@
 #include "renderer.h"
 #include "camera.h"
 #include "mathHelpers.h"
+#include "transferFunction.h"
+#include "launchParameters.h"
 
-__device__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 resolution, float2 jitter) {
+// Constant memory for launch parameters (fast access from all threads)
+__constant__ LaunchParams launchParams;
+
+/**
+ * @brief Map a value to RGBA color using the transfer function
+ * @param val The value to map
+ * @return RGBA color as float4
+ */
+__device__ float4 applyTransferFunction(float val)
+{
+    // Access transfer function from constant memory
+    return launchParams.transferFunction->map(val);
+}
+
+__device__ Ray generate_camera_ray(uint2 pixelID, uint2 resolution, float2 jitter) {
+    // Access camera from constant memory
+    const Camera& camera = *launchParams.camera;
+    
     // Compute normalized device coordinates (NDC)
     float u = (pixelID.x + jitter.x) / resolution.x;
     float v = (pixelID.y + jitter.y) / resolution.y;
@@ -66,8 +85,7 @@ __device__ bool intersect_box(const Ray& ray, float3 box_min, float3 box_max, fl
     return t_near <= t_far && t_far >= 0.0f;
 }
 
-__global__ void render_kernel(unsigned char* framebuffer, int width, int height, 
-                             const Camera* camera, const AABox<float3>* inrBounds) {
+__global__ void render_kernel(unsigned char* framebuffer, int width, int height) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     
@@ -75,26 +93,40 @@ __global__ void render_kernel(unsigned char* framebuffer, int width, int height,
     
     int idx = (y * width + x) * 4; // RGBA
     
-    // Generate ray for this pixel using the camera
+    // Generate ray for this pixel using the camera from constant memory
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
     float2 jitter = make_float2(0.5f, 0.5f); // Center of pixel
     
-    Ray ray = generate_camera_ray(*camera, pixel_id, resolution, jitter);
+    Ray ray = generate_camera_ray(pixel_id, resolution, jitter);
     
-    // Use INR bounding box from device memory
-    float3 box_min = inrBounds->min;
-    float3 box_max = inrBounds->max;
+    // Use INR bounding box from constant memory
+    float3 box_min = launchParams.inrBounds->min;
+    float3 box_max = launchParams.inrBounds->max;
     
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
     
     if (hit) {
-        // Ray hits the box - render red
-        framebuffer[idx + 0] = 255; // R
-        framebuffer[idx + 1] = 0;   // G
-        framebuffer[idx + 2] = 0;   // B
-        framebuffer[idx + 3] = 255; // A
+        // Ray hits the box - use transfer function to map distance to color
+        // For demonstration, map the normalized distance (0=near, 1=far) to color
+        float box_diagonal = sqrtf(
+            (box_max.x - box_min.x) * (box_max.x - box_min.x) +
+            (box_max.y - box_min.y) * (box_max.y - box_min.y) +
+            (box_max.z - box_min.z) * (box_max.z - box_min.z)
+        );
+        
+        // Normalize t_near to [0, 1] based on diagonal distance
+        float normalized_value = t_near / box_diagonal;
+        
+        // Apply transfer function from constant memory to get RGBA color
+        float4 color = applyTransferFunction(normalized_value);
+        
+        // Convert from [0,1] float to [0,255] byte
+        framebuffer[idx + 0] = (unsigned char)(color.x * 255.0f); // R
+        framebuffer[idx + 1] = (unsigned char)(color.y * 255.0f); // G
+        framebuffer[idx + 2] = (unsigned char)(color.z * 255.0f); // B
+        framebuffer[idx + 3] = (unsigned char)(color.w * 255.0f); // A
     } else {
         // Ray misses the box - render checkerboard pattern
         int tile_size = 32;
@@ -148,13 +180,17 @@ __global__ void scale_framebuffer_kernel(unsigned char* src, unsigned char* dst,
     dst[dst_idx + 3] = src[src_idx + 3]; // A
 }
 
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, 
-                                 const Camera* camera, const AABox<float3>* inrBounds) {
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height) {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x, 
                    (height + block_size.y - 1) / block_size.y);
     
-    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height, camera, inrBounds);
+    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height);
+}
+
+extern "C" void upload_launch_params(const LaunchParams* params) {
+    // Upload to constant memory
+    cudaMemcpyToSymbol(launchParams, params, sizeof(LaunchParams));
 }
 
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 

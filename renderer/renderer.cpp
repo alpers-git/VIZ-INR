@@ -1,5 +1,6 @@
 #include "renderer.h"
 #include "launchParameters.h"
+#include "transferFunction.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -17,8 +18,8 @@
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, 
-                                 const Camera* camera, const AABox<float3>* inrBounds);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height);
+extern "C" void upload_launch_params(const LaunchParams* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
@@ -157,10 +158,12 @@ void Renderer::render() {
     pimpl_->launchParams->camera.set(camera);
     pimpl_->launchParams->uploadAll();
     
-    // Launch CUDA kernel to render with camera and INR bounds
-    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                     pimpl_->launchParams->camera.getDevicePtr(),
-                     pimpl_->launchParams->inrBounds.getDevicePtr());
+    // Build and upload launch parameters to constant memory
+    LaunchParams params = pimpl_->launchParams->buildParams();
+    upload_launch_params(&params);
+    
+    // Launch CUDA kernel (parameters accessed via constant memory)
+    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y);
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -230,4 +233,49 @@ void Renderer::setINRBounds(const AABox<float3>& bounds) {
     std::cout << "INR bounds uploaded to GPU: min(" 
               << bounds.min.x << ", " << bounds.min.y << ", " << bounds.min.z << "), max("
               << bounds.max.x << ", " << bounds.max.y << ", " << bounds.max.z << ")" << std::endl;
+}
+
+void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
+    // Get the current transfer function from launch parameters
+    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
+    
+    // Destroy old texture if it exists
+    if (tf.colormapTexture != 0) {
+        TransferFunctionManager::destroy(tf);
+    }
+    
+    // Create new transfer function with colormap
+    // Preserve the existing value range
+    float2 currentRange = tf.valueRange;
+    tf = TransferFunctionManager::create(colormap.data(), colormap.size(), 
+                                         currentRange.x, currentRange.y);
+    
+    // Mark as dirty and upload to GPU
+    pimpl_->launchParams->transferFunction.markDirty();
+    pimpl_->launchParams->transferFunction.forceUpdateGPU();
+    
+    // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
+}
+
+void Renderer::SetTFOpacityScale(float opacityScale) {
+    // Note: Opacity scaling is typically handled by modifying the colormap alpha values
+    // // If you need a separate opacity multiplier, you might want to add it to TransferFunction struct
+    // std::cout << "Transfer function opacity scale set to: " << opacityScale << std::endl;
+    
+    // For now, we'll just log it. You can extend TransferFunction to include an opacity scale
+    // member if needed for volume rendering
+}
+
+void Renderer::SetTFRange(float2 range) {
+    // Get the current transfer function from launch parameters
+    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
+    
+    // Update the value range
+    TransferFunctionManager::updateRange(tf, range.x, range.y);
+    
+    // Mark as dirty and upload to GPU
+    pimpl_->launchParams->transferFunction.markDirty();
+    pimpl_->launchParams->transferFunction.forceUpdateGPU();
+    
+    std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
 }

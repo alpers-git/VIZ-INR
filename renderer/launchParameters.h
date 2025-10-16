@@ -7,6 +7,21 @@
 #include "gpuVariable.h"
 
 /**
+ * @brief Lightweight struct for CUDA constant memory
+ * 
+ * This struct contains only device pointers and is uploaded to constant memory
+ * for fast access by all CUDA threads. Keep this small (< 64KB constant memory limit).
+ */
+struct LaunchParams {
+    Camera* camera;
+    AABox<float3>* inrBounds;
+    TransferFunction* transferFunction;
+    
+    // Can add more parameters here as needed
+    // Keep total size small for optimal constant memory performance
+};
+
+/**
  * @brief Container for GPU launch parameters using GPUVariable abstraction
  * 
  * This struct manages all render kernel parameters using GPUVariable template
@@ -52,5 +67,17 @@ struct LaunchParameters {
         camera.synchronize();
         inrBounds.synchronize();
         transferFunction.synchronize();
+    }
+    
+    /**
+     * @brief Build LaunchParams struct with current device pointers
+     * @return LaunchParams struct ready for constant memory upload
+     */
+    LaunchParams buildParams() {
+        LaunchParams params;
+        params.camera = camera.getDevicePtr();
+        params.inrBounds = inrBounds.getDevicePtr();
+        params.transferFunction = transferFunction.getDevicePtr();
+        return params;
     }
 };

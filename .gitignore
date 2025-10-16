@@ -85,3 +85,8 @@ output/
 results/
 checkpoints/
 logs/
+*.ini
+
+S03_001/launch_sigt0_1_sigs0_1/S03_001_model.onnx
+
+S03_001/launch_sigt0_1_sigs0_3/S03_001_model.onnx

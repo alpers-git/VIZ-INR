@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 #include "camera.h"
 #include "mathHelpers.h"
 #include <vector_types.h>
@@ -44,6 +45,11 @@ public:
     
     // Set the INR bounding box for rendering
     void setINRBounds(const AABox<float3>& bounds);
+    
+    // Transfer function methods
+    void SetTFColormap(const std::vector<float4>& colormap);
+    void SetTFOpacityScale(float opacityScale);
+    void SetTFRange(float2 range);
 
     Camera camera;
 

@@ -376,6 +376,26 @@ void Viewer::DrawGUI() {
         transferFunction->DrawRanges();
     }
 
+    if(transferFunction->ColorMapChanged())
+    {
+        auto cm = transferFunction->GetColormapf();
+
+        std::vector<float4> colorMapVec;
+        for (int i = 0; i < cm.size(); i += 4)
+        {
+            colorMapVec.push_back(make_float4(cm[i],
+                    cm[i + 1], cm[i + 2], cm[i + 3]));
+        }
+        renderer->SetTFColormap(colorMapVec);
+    }
+
+    if(transferFunction->OpacityScaleChanged())
+        renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
+
+    if(transferFunction->RangeChanged())
+        renderer->SetTFRange(make_float2(transferFunction->GetRange().x,
+                transferFunction->GetRange().y));
+
     if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
                     1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);//TODO:USE RENDERER FPS
