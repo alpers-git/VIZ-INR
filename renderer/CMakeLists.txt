@@ -57,9 +57,11 @@ target_compile_definitions(imtfn PUBLIC
 add_executable(viewer
     camera.h
     glfwHandler.cpp
+    gpuVariable.h
     inr.h
     inr.cpp
-    math_helpers.h
+    mathHelpers.h
+    renderVariables.h
     renderer.h
     renderer.cpp
     renderer.cu

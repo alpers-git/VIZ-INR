@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 #include <memory>
-#include "math_helpers.h"
+#include "mathHelpers.h"
 
 namespace INR {
 

@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "renderVariables.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -26,7 +27,9 @@ struct Renderer::Impl {
     unsigned char* d_render_framebuffer;    // Internal rendering framebuffer (device)
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
     unsigned char* h_display_framebuffer;   // Host copy of display framebuffer (pinned for efficiency)
-    Camera* d_camera;                        // Device copy of camera
+    
+    // Frequently updated render variables (camera, transfer function, etc.)
+    std::unique_ptr<RenderVariables> renderVars;
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -37,11 +40,12 @@ struct Renderer::Impl {
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
-             d_camera(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
              display_framebuffer_size(0) {
+        // Initialize render variables
+        renderVars = std::make_unique<RenderVariables>();
     }
     
     ~Impl() {
@@ -61,10 +65,9 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
             h_display_framebuffer = nullptr;
         }
-        if (d_camera) {
-            CUDA_CHECK(cudaFree(d_camera));
-            d_camera = nullptr;
-        }
+        
+        // RenderVariables cleanup handled by unique_ptr
+        renderVars.reset();
         
         current_render_resolution = {0, 0};
         current_display_resolution = {0, 0};
@@ -128,8 +131,9 @@ Renderer::Renderer(uint2 viewPortResolution, float renderScale):
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
     
-    // Allocate device memory for camera
-    CUDA_CHECK(cudaMalloc(&pimpl_->d_camera, sizeof(Camera)));
+    // Initialize camera in render variables
+    pimpl_->renderVars->setCamera(camera);
+    pimpl_->renderVars->updateGPU();
     
     // Allocate framebuffers
     resizeFramebuffers();
@@ -148,11 +152,13 @@ void Renderer::render() {
         return;
     }
     
-    // Copy camera to device memory
-    CUDA_CHECK(cudaMemcpy(pimpl_->d_camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    // Update camera to GPU (uses GPUVariable internally)
+    pimpl_->renderVars->setCamera(camera);
+    pimpl_->renderVars->updateGPU();
     
     // Launch CUDA kernel to render with camera
-    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, pimpl_->d_camera);
+    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
+                     pimpl_->renderVars->getCameraDevicePtr());
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
