@@ -66,9 +66,9 @@ public:
 
     void TakeSnapshot(std::string filename = "frame.png", bool overlayColormap = false);
     void ProcessInputs();
-    void LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
-    void RightMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
-    void CenterMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta);
+    void LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta);
+    void RightMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta);
+    void CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta);
     void DrawGUI();
     void printCameraParameters();
     void printLightParameters();
@@ -306,37 +306,16 @@ void Viewer::ProcessInputs() {
         auto& mouseState = glfw->mouseState;
         
         // Check if left mouse button is pressed
-        if (mouseState.leftButtonDown) {
-            glfw_math::vec2f currentMousePos = mouseState.position;
-            
-            if (!isDragging) {
-                // Start dragging
-                isDragging = true;
-                lastMousePos = currentMousePos;
-            } else {
-                // Calculate delta from last frame
-                glfw_math::vec2f delta = currentMousePos - lastMousePos;
-                
-                // Only process if there's actual movement
-                if (delta.x != 0.0f || delta.y != 0.0f) {
-                    glfw_math::vec2i deltaInt(static_cast<int>(delta.x), static_cast<int>(delta.y));
-                    glfw_math::vec2i posInt(static_cast<int>(currentMousePos.x), static_cast<int>(currentMousePos.y));
-                    LeftMouseDrag(posInt, deltaInt);
-                }
-                
-                lastMousePos = currentMousePos;
-            }
-        } else {
-            // Mouse button released
-            isDragging = false;
-        }
-    } else {
-        // ImGui is using the mouse, stop dragging
-        isDragging = false;
+        if (mouseState.leftButtonDown)
+            LeftMouseDrag(mouseState.position, mouseState.delta);
+        if (mouseState.middleButtonDown)
+            CenterMouseDrag(mouseState.position, mouseState.delta);
+        if (mouseState.rightButtonDown)
+            RightMouseDrag(mouseState.position, mouseState.delta);
     }
 }
 
-void Viewer::LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i &delta) {
+void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
     // Enable orbit mode on the camera if not already enabled
     if (!renderer->camera.isOrbitMode()) {
         renderer->camera.setOrbitMode(true);
@@ -353,8 +332,33 @@ void Viewer::LeftMouseDrag(const glfw_math::vec2i &where, const glfw_math::vec2i
     
     // Apply rotation to camera
     renderer->camera.orbitRotate(deltaTheta, deltaPhi);
+}
+
+void Viewer::CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
+    // Pan the camera based on mouse movement
+    // Get window size for normalizing delta
+    auto glfw = GLFWHandler::getInstance();
+    glfw_math::vec2i windowSize = glfw->getWindowSize();
     
-    // Note: The camera will be automatically copied to GPU in the next render() call
+    // Convert pixel delta to world movement
+    float moveX = -(delta.x / static_cast<float>(windowSize.x)) * sensitivity.pixels_per_move;
+    float moveY = -(delta.y / static_cast<float>(windowSize.y)) * sensitivity.pixels_per_move;
+    
+    // Pan the camera
+    renderer->camera.pan(moveX, moveY);
+}
+
+void Viewer::RightMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
+    // Zoom the camera based on vertical mouse movement
+    // Get window size for normalizing delta
+    auto glfw = GLFWHandler::getInstance();
+    glfw_math::vec2i windowSize = glfw->getWindowSize();
+    
+    // Convert pixel delta to zoom factor
+    float zoomAmount = -(delta.y / static_cast<float>(windowSize.y)) * sensitivity.pixels_per_move;
+    
+    // Zoom the camera
+    renderer->camera.zoom(zoomAmount);
 }
 
 void Viewer::DrawGUI() {

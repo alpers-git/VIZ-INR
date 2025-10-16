@@ -111,6 +111,44 @@ public:
         updateBasis();
     }
     
+    // Unified pan method (works in both orbit and gaze modes)
+    __host__ void pan(float deltaX, float deltaY) {
+        if (orbitMode) {
+            orbitPan(deltaX, deltaY);
+        } else {
+            // In gaze mode, pan both position and gaze point
+            float3 panOffset = make_float3(
+                right.x * deltaX + up.x * deltaY,
+                right.y * deltaX + up.y * deltaY,
+                right.z * deltaX + up.z * deltaY
+            );
+            
+            position.x += panOffset.x;
+            position.y += panOffset.y;
+            position.z += panOffset.z;
+            
+            gaze.x += panOffset.x;
+            gaze.y += panOffset.y;
+            gaze.z += panOffset.z;
+            
+            updateBasis();
+        }
+    }
+    
+    // Unified zoom method (works in both orbit and gaze modes)
+    __host__ void zoom(float deltaDistance) {
+        if (orbitMode) {
+            orbitZoom(deltaDistance);
+        } else {
+            // In gaze mode, move camera along forward direction
+            position.x += forward.x * deltaDistance;
+            position.y += forward.y * deltaDistance;
+            position.z += forward.z * deltaDistance;
+            
+            updateBasis();
+        }
+    }
+    
     // Gaze mode camera controls
     __host__ void translate(float3 delta) {
         position.x += delta.x;
