@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "renderer.h"
 #include "camera.h"
+#include "mathHelpers.h"
 
 __device__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 resolution, float2 jitter) {
     // Compute normalized device coordinates (NDC)
@@ -65,7 +66,8 @@ __device__ bool intersect_box(const Ray& ray, float3 box_min, float3 box_max, fl
     return t_near <= t_far && t_far >= 0.0f;
 }
 
-__global__ void render_kernel(unsigned char* framebuffer, int width, int height, const Camera* camera) {
+__global__ void render_kernel(unsigned char* framebuffer, int width, int height, 
+                             const Camera* camera, const AABox<float3>* inrBounds) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     
@@ -80,9 +82,9 @@ __global__ void render_kernel(unsigned char* framebuffer, int width, int height,
     
     Ray ray = generate_camera_ray(*camera, pixel_id, resolution, jitter);
     
-    // Define test box extents
-    float3 box_min = make_float3(-10.0f, -10.0f, -10.0f);
-    float3 box_max = make_float3(10.0f, 10.0f, 10.0f);
+    // Use INR bounding box from device memory
+    float3 box_min = inrBounds->min;
+    float3 box_max = inrBounds->max;
     
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
@@ -146,12 +148,13 @@ __global__ void scale_framebuffer_kernel(unsigned char* src, unsigned char* dst,
     dst[dst_idx + 3] = src[src_idx + 3]; // A
 }
 
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, const Camera* camera) {
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, 
+                                 const Camera* camera, const AABox<float3>* inrBounds) {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x, 
                    (height + block_size.y - 1) / block_size.y);
     
-    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height, camera);
+    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height, camera, inrBounds);
 }
 
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 

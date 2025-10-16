@@ -105,6 +105,8 @@ private:
     std::unique_ptr<Renderer> renderer;
     // Current render scale (0.0 to 1.0)
     float currentRenderScale = 1.0f;
+    // INR model bounding box
+    AABox<float3> inrBoundingBox;
 };
 
 void Viewer::AddArguments()
@@ -146,14 +148,19 @@ Viewer::Viewer(int argc, char *argv[])
     std::string inr_path = program->get<std::string>("--inr");
     std::unique_ptr<INR::INRModelBase> model;
     auto bounds = program->get<std::vector<float>>("--bounds");
+    
+    // Create bounding box from command line arguments
+    inrBoundingBox = AABox<float3>{
+        make_float3(bounds[0], bounds[1], bounds[2]), 
+        make_float3(bounds[3], bounds[4], bounds[5])
+    };
 
     // Use the withFile utility function for safe file handling
     bool fileProcessed = withFile(inr_path, [&](std::ifstream& file) {
         // File is valid and open, we can proceed with model creation
         // The actual file reading will be done by the INR model loader
         std::cout << "Loading INR model: " << inr_path << std::endl;
-        model = INR::createINRModel(inr_path, 
-            AABox<float3>{make_float3(bounds[0], bounds[1], bounds[2]), make_float3(bounds[3], bounds[4], bounds[5])});
+        model = INR::createINRModel(inr_path, inrBoundingBox);
         
         // Initialize the model
         if (model && model->initialize(INR::INRModelBase::ExecutionMode::CUDA)) {
@@ -195,6 +202,9 @@ void Viewer::Run()
     // Create renderer with window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
     renderer = std::make_unique<Renderer>(windowRes, currentRenderScale);
+    
+    // Set the INR bounding box in the renderer
+    renderer->setINRBounds(inrBoundingBox);
 
     while (!glfw->windowShouldClose())
     {

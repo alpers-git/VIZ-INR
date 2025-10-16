@@ -2,6 +2,7 @@
 
 #include <memory>
 #include "camera.h"
+#include "mathHelpers.h"
 #include <vector_types.h>
 #include <vector_functions.h>
 
@@ -40,6 +41,9 @@ public:
 
     void setViewPortResolution(uint2 newRes);
     void setFrameResolution(uint2 newRes);
+    
+    // Set the INR bounding box for rendering
+    void setINRBounds(const AABox<float3>& bounds);
 
     Camera camera;
 

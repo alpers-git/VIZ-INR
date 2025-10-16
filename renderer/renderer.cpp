@@ -17,7 +17,8 @@
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, const Camera* camera);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, 
+                                 const Camera* camera, const AABox<float3>* inrBounds);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
@@ -156,9 +157,10 @@ void Renderer::render() {
     pimpl_->renderVars->setCamera(camera);
     pimpl_->renderVars->updateGPU();
     
-    // Launch CUDA kernel to render with camera
+    // Launch CUDA kernel to render with camera and INR bounds
     launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                     pimpl_->renderVars->getCameraDevicePtr());
+                     pimpl_->renderVars->getCameraDevicePtr(),
+                     pimpl_->renderVars->inrBounds->getDevicePtr());
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -218,4 +220,13 @@ void Renderer::setFrameResolution(uint2 newRes) {
     
     // Resize framebuffers (only reallocates if size actually changed)
     resizeFramebuffers();
+}
+
+void Renderer::setINRBounds(const AABox<float3>& bounds) {
+    // Upload the bounding box to GPU using StaticGPUVariable
+    pimpl_->renderVars->inrBounds->upload(bounds);
+    
+    std::cout << "INR bounds uploaded to GPU: min(" 
+              << bounds.min.x << ", " << bounds.min.y << ", " << bounds.min.z << "), max("
+              << bounds.max.x << ", " << bounds.max.y << ", " << bounds.max.z << ")" << std::endl;
 }
