@@ -62,6 +62,8 @@ add_executable(viewer
     inr.h
     inr.cpp
     mathHelpers.h
+    transferFunction.h
+    transferFunction.cpp
     renderer.h
     renderer.cpp
     renderer.cu
