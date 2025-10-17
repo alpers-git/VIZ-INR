@@ -236,3 +236,210 @@ using AABox1D = AABox<float>;
 using AABox2D = AABox<float2>;
 using AABox3D = AABox<float3>;
 using AABox4D = AABox<float4>;
+
+// =============================================================================
+// Convenient Math Functions and Converting Constructors
+// =============================================================================
+
+// Converting constructors for float3 from float4 (drops w component)
+__host__ __device__ inline float3 make_float3(const float4& v) {
+    return make_float3(v.x, v.y, v.z);
+}
+
+// Converting constructors for float4 from float3 (adds w component)
+__host__ __device__ inline float4 make_float4(const float3& v, float w = 0.0f) {
+    return make_float4(v.x, v.y, v.z, w);
+}
+
+// Converting constructor for float2 from float3 (drops z component)
+__host__ __device__ inline float2 make_float2(const float3& v) {
+    return make_float2(v.x, v.y);
+}
+
+// Converting constructor for float3 from float2 (adds z component)
+__host__ __device__ inline float3 make_float3(const float2& v, float z = 0.0f) {
+    return make_float3(v.x, v.y, z);
+}
+
+// =============================================================================
+// Vector Arithmetic Operations
+// =============================================================================
+
+// float3 operators
+__host__ __device__ inline float3 operator+(const float3& a, const float3& b) {
+    return make_float3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+__host__ __device__ inline float3 operator-(const float3& a, const float3& b) {
+    return make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+__host__ __device__ inline float3 operator*(const float3& a, float s) {
+    return make_float3(a.x * s, a.y * s, a.z * s);
+}
+
+__host__ __device__ inline float3 operator*(float s, const float3& a) {
+    return make_float3(a.x * s, a.y * s, a.z * s);
+}
+
+__host__ __device__ inline float3 operator*(const float3& a, const float3& b) {
+    return make_float3(a.x * b.x, a.y * b.y, a.z * b.z);
+}
+
+__host__ __device__ inline float3 operator/(const float3& a, float s) {
+    float inv = 1.0f / s;
+    return make_float3(a.x * inv, a.y * inv, a.z * inv);
+}
+
+// float4 operators
+__host__ __device__ inline float4 operator+(const float4& a, const float4& b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+__host__ __device__ inline float4 operator-(const float4& a, const float4& b) {
+    return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+}
+
+__host__ __device__ inline float4 operator*(const float4& a, float s) {
+    return make_float4(a.x * s, a.y * s, a.z * s, a.w * s);
+}
+
+__host__ __device__ inline float4 operator*(float s, const float4& a) {
+    return make_float4(a.x * s, a.y * s, a.z * s, a.w * s);
+}
+
+__host__ __device__ inline float4 operator*(const float4& a, const float4& b) {
+    return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+}
+
+__host__ __device__ inline float4 operator/(const float4& a, float s) {
+    float inv = 1.0f / s;
+    return make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
+}
+
+// float2 operators
+__host__ __device__ inline float2 operator+(const float2& a, const float2& b) {
+    return make_float2(a.x + b.x, a.y + b.y);
+}
+
+__host__ __device__ inline float2 operator-(const float2& a, const float2& b) {
+    return make_float2(a.x - b.x, a.y - b.y);
+}
+
+__host__ __device__ inline float2 operator*(const float2& a, float s) {
+    return make_float2(a.x * s, a.y * s);
+}
+
+__host__ __device__ inline float2 operator*(float s, const float2& a) {
+    return make_float2(a.x * s, a.y * s);
+}
+
+__host__ __device__ inline float2 operator*(const float2& a, const float2& b) {
+    return make_float2(a.x * b.x, a.y * b.y);
+}
+
+__host__ __device__ inline float2 operator/(const float2& a, float s) {
+    float inv = 1.0f / s;
+    return make_float2(a.x * inv, a.y * inv);
+}
+
+// =============================================================================
+// Vector Utility Functions
+// =============================================================================
+
+// Dot product
+__host__ __device__ inline float dot(const float3& a, const float3& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+__host__ __device__ inline float dot(const float4& a, const float4& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+__host__ __device__ inline float dot(const float2& a, const float2& b) {
+    return a.x * b.x + a.y * b.y;
+}
+
+// Cross product (3D only)
+__host__ __device__ inline float3 cross(const float3& a, const float3& b) {
+    return make_float3(a.y * b.z - a.z * b.y,
+                       a.z * b.x - a.x * b.z,
+                       a.x * b.y - a.y * b.x);
+}
+
+// Length/magnitude
+__host__ __device__ inline float length(const float3& v) {
+    return sqrtf(dot(v, v));
+}
+
+__host__ __device__ inline float length(const float4& v) {
+    return sqrtf(dot(v, v));
+}
+
+__host__ __device__ inline float length(const float2& v) {
+    return sqrtf(dot(v, v));
+}
+
+// Normalize
+__host__ __device__ inline float3 normalize(const float3& v) {
+    float len = length(v);
+    return (len > 0.0f) ? v / len : make_float3(0.0f, 0.0f, 0.0f);
+}
+
+__host__ __device__ inline float4 normalize(const float4& v) {
+    float len = length(v);
+    return (len > 0.0f) ? v / len : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+__host__ __device__ inline float2 normalize(const float2& v) {
+    float len = length(v);
+    return (len > 0.0f) ? v / len : make_float2(0.0f, 0.0f);
+}
+
+// Clamp
+__host__ __device__ inline float clamp(float x, float min_val, float max_val) {
+    return fmaxf(min_val, fminf(max_val, x));
+}
+
+__host__ __device__ inline float3 clamp(const float3& v, float min_val, float max_val) {
+    return make_float3(clamp(v.x, min_val, max_val),
+                       clamp(v.y, min_val, max_val),
+                       clamp(v.z, min_val, max_val));
+}
+
+__host__ __device__ inline float4 clamp(const float4& v, float min_val, float max_val) {
+    return make_float4(clamp(v.x, min_val, max_val),
+                       clamp(v.y, min_val, max_val),
+                       clamp(v.z, min_val, max_val),
+                       clamp(v.w, min_val, max_val));
+}
+
+// Lerp (linear interpolation)
+__host__ __device__ inline float lerp(float a, float b, float t) {
+    return a + t * (b - a);
+}
+
+__host__ __device__ inline float3 lerp(const float3& a, const float3& b, float t) {
+    return a + (b - a) * t;
+}
+
+__host__ __device__ inline float4 lerp(const float4& a, const float4& b, float t) {
+    return a + (b - a) * t;
+}
+
+// Min/Max for vectors
+__host__ __device__ inline float3 fminf(const float3& a, const float3& b) {
+    return make_float3(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z));
+}
+
+__host__ __device__ inline float3 fmaxf(const float3& a, const float3& b) {
+    return make_float3(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z));
+}
+
+__host__ __device__ inline float4 fminf(const float4& a, const float4& b) {
+    return make_float4(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), fminf(a.w, b.w));
+}
+
+__host__ __device__ inline float4 fmaxf(const float4& a, const float4& b) {
+    return make_float4(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w));
+}

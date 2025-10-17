@@ -277,5 +277,5 @@ void Renderer::SetTFRange(float2 range) {
     pimpl_->launchParams->transferFunction.markDirty();
     pimpl_->launchParams->transferFunction.forceUpdateGPU();
     
-    std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
+    // std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
 }

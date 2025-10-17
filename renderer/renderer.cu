@@ -4,9 +4,33 @@
 #include "mathHelpers.h"
 #include "transferFunction.h"
 #include "launchParameters.h"
+#include "inr_device.h"
 
 // Constant memory for launch parameters (fast access from all threads)
 __constant__ LaunchParams launchParams;
+
+/**
+ * @brief Over operator for compositing two RGBA colors
+ * @param src Source color (foreground)
+ * @param dst Destination color (background)
+ * @return Composited color (float4)
+ */
+inline __device__ float3 over(float3 Cin, float3 Cx, float Ain, float Ax)
+{
+  return Cin + Cx * Ax * (1.f - Ain);
+}
+
+inline __device__ float over(const float Ain, const float Ax)
+{
+  return Ain + (1.f - Ain) * Ax;
+}
+
+inline __device__ float4 over(const float4 &in, const float4 &x)
+{
+  auto c = over(make_float3(in), make_float3(x), in.w, x.w);
+  auto a = over(in.w, x.w);
+  return make_float4(c, a);
+}
 
 /**
  * @brief Map a value to RGBA color using the transfer function
@@ -57,6 +81,7 @@ __device__ Ray generate_camera_ray(uint2 pixelID, uint2 resolution, float2 jitte
     return Ray(position, ray_direction);
 }
 
+
 // Ray-box intersection test using slab method
 __device__ bool intersect_box(const Ray& ray, float3 box_min, float3 box_max, float& t_near, float& t_far) {
     float3 inv_dir = make_float3(1.0f / ray.direction.x, 1.0f / ray.direction.y, 1.0f / ray.direction.z);
@@ -85,6 +110,38 @@ __device__ bool intersect_box(const Ray& ray, float3 box_min, float3 box_max, fl
     return t_near <= t_far && t_far >= 0.0f;
 }
 
+__device__ float4 ray_march(const Ray& ray, float dt, float2 range){
+    // Loop over the ray from range.x to range.y with step dt sample the values from the INR
+    // convert value to aRGBA via transfer function and composite using "over" operator
+    // Return final accumulated color. terminate early if alpha reaches 0.95
+    float t = range.x;
+    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // RGBA
+    
+    while (t < range.y) {
+        // Sample the INR at the current ray position
+        float3 sample_pos = ray.origin + t * ray.direction;
+        
+        // Evaluate the INR at this position (time = 0.0 for static volumes)
+        float value = evaluateINR(launchParams.inrData, sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
+        printf("Sampled INR value at t=%.3f: %.3f\n", t, value);
+        
+        // Map the scalar value to RGBA using the transfer function
+        float4 sample_color = applyTransferFunction(value);
+        
+        // Composite using "over" operator
+        accumulated_color = over(accumulated_color, sample_color);
+        
+        // Early termination if alpha reaches threshold
+        if (accumulated_color.w >= 0.95f) {
+            break;
+        }
+        
+        t += dt;
+    }
+    
+    return accumulated_color;
+}
+
 __global__ void render_kernel(unsigned char* framebuffer, int width, int height) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -106,21 +163,13 @@ __global__ void render_kernel(unsigned char* framebuffer, int width, int height)
     
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
+
+    printf("Hit test for pixel (%d, %d): %s, t_near=%.3f, t_far=%.3f\n", x, y, hit ? "HIT" : "MISS", t_near, t_far);
     
     if (hit) {
         // Ray hits the box - use transfer function to map distance to color
         // For demonstration, map the normalized distance (0=near, 1=far) to color
-        float box_diagonal = sqrtf(
-            (box_max.x - box_min.x) * (box_max.x - box_min.x) +
-            (box_max.y - box_min.y) * (box_max.y - box_min.y) +
-            (box_max.z - box_min.z) * (box_max.z - box_min.z)
-        );
-        
-        // Normalize t_near to [0, 1] based on diagonal distance
-        float normalized_value = t_near / box_diagonal;
-        
-        // Apply transfer function from constant memory to get RGBA color
-        float4 color = applyTransferFunction(normalized_value);
+       float4 color = ray_march(ray, 0.01f, make_float2(t_near, t_far));
         
         // Convert from [0,1] float to [0,255] byte
         framebuffer[idx + 0] = (unsigned char)(color.x * 255.0f); // R
@@ -186,6 +235,12 @@ extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int heig
                    (height + block_size.y - 1) / block_size.y);
     
     render_kernel<<<grid_size, block_size>>>(framebuffer, width, height);
+    
+    // Synchronize to flush printf buffer and check for errors
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        printf("CUDA Error after render_kernel: %s\n", cudaGetErrorString(err));
+    }
 }
 
 extern "C" void upload_launch_params(const LaunchParams* params) {

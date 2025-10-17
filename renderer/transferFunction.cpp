@@ -61,8 +61,8 @@ TransferFunction TransferFunctionManager::create(const float4* colormapData, int
     tf.colormapTexture = createTextureObject(colormapData, width);
     tf.valueRange = make_float2(minValue, maxValue);
     
-    std::cout << "TransferFunction: Created texture with " << width 
-              << " entries, range [" << minValue << ", " << maxValue << "]" << std::endl;
+    // std::cout << "TransferFunction: Created texture with " << width 
+    //           << " entries, range [" << minValue << ", " << maxValue << "]" << std::endl;
     
     return tf;
 }
@@ -95,13 +95,13 @@ void TransferFunctionManager::update(TransferFunction& tf, const float4* colorma
     // Create new texture
     tf.colormapTexture = createTextureObject(colormapData, width);
     
-    std::cout << "TransferFunction: Updated texture with " << width << " entries" << std::endl;
+    // std::cout << "TransferFunction: Updated texture with " << width << " entries" << std::endl;
 }
 
 void TransferFunctionManager::updateRange(TransferFunction& tf, float minValue, float maxValue) {
     tf.valueRange = make_float2(minValue, maxValue);
     
-    std::cout << "TransferFunction: Updated range to [" << minValue << ", " << maxValue << "]" << std::endl;
+    // std::cout << "TransferFunction: Updated range to [" << minValue << ", " << maxValue << "]" << std::endl;
 }
 
 void TransferFunctionManager::destroy(TransferFunction& tf) {
