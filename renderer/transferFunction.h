@@ -22,20 +22,23 @@ struct TransferFunction {
     
     // Value range that the colormap is mapped to
     float2 valueRange;  // x = min value, y = max value
+    float opacityScale; // Scale factor for opacity
     
     /**
      * @brief Default constructor
      */
     __host__ __device__ TransferFunction() 
         : colormapTexture(0),
-          valueRange({0.0f, 1.0f}) {}
+          valueRange({0.0f, 1.0f}),
+          opacityScale(1.0f) {}  // Default to 1.0 instead of uninitialized
     
     /**
      * @brief Constructor with value range
      */
     __host__ __device__ TransferFunction(float minVal, float maxVal)
         : colormapTexture(0),
-          valueRange({minVal, maxVal}) {}
+          valueRange({minVal, maxVal}),
+          opacityScale(1.0f) {}  // Default to 1.0 instead of uninitialized
     
     /**
      * @brief Sample the transfer function at a normalized position [0,1]
@@ -147,6 +150,8 @@ __device__ inline float4 TransferFunction::map(float value) const {
     float t = (value - valueRange.x) / (valueRange.y - valueRange.x);
     // Clamp to [0,1]
     t = fmaxf(0.0f, fminf(1.0f, t));
-    return sample(t);
+    float4 sam = sample(t);
+    sam.w = sam.w * opacityScale;
+    return sam;
 }
 #endif // __CUDACC__

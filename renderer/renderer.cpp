@@ -258,12 +258,16 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
 }
 
 void Renderer::SetTFOpacityScale(float opacityScale) {
-    // Note: Opacity scaling is typically handled by modifying the colormap alpha values
-    // // If you need a separate opacity multiplier, you might want to add it to TransferFunction struct
-    // std::cout << "Transfer function opacity scale set to: " << opacityScale << std::endl;
+    // Get the current transfer function from launch parameters
+    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
     
-    // For now, we'll just log it. You can extend TransferFunction to include an opacity scale
-    // member if needed for volume rendering
+    // Update the opacity scale
+    tf.opacityScale = opacityScale;
+    
+    // Mark as dirty so it gets uploaded to GPU
+    pimpl_->launchParams->transferFunction.markDirty();
+    
+    // std::cout << "Transfer function opacity scale set to: " << opacityScale << std::endl;
 }
 
 void Renderer::SetTFRange(float2 range) {
