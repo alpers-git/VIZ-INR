@@ -33,11 +33,14 @@ inline __device__ float4 over(const float4 &in, const float4 &x)
 
 inline __device__ void set_pixel(unsigned char *framebuffer, int x, int y, int width, float4 color)
 {
-    int idx = (y * width + x) * 4;                                                                 // RGBA
-    framebuffer[idx + 0] = static_cast<unsigned char>(fminf(fmaxf(color.x, 0.0f), 1.0f) * 255.0f); // R
-    framebuffer[idx + 1] = static_cast<unsigned char>(fminf(fmaxf(color.y, 0.0f), 1.0f) * 255.0f); // G
-    framebuffer[idx + 2] = static_cast<unsigned char>(fminf(fmaxf(color.z, 0.0f), 1.0f) * 255.0f); // B
-    framebuffer[idx + 3] = static_cast<unsigned char>(fminf(fmaxf(color.w, 0.0f), 1.0f) * 255.0f); // A
+    int idx = (y * width + x) * 4;  // RGBA
+    
+    // Clamp and convert to unsigned char in one operation per channel
+    // Using saturate for hardware-accelerated clamping [0,1]
+    framebuffer[idx + 0] = static_cast<unsigned char>(__saturatef(color.x) * 255.0f); // R
+    framebuffer[idx + 1] = static_cast<unsigned char>(__saturatef(color.y) * 255.0f); // G
+    framebuffer[idx + 2] = static_cast<unsigned char>(__saturatef(color.z) * 255.0f); // B
+    framebuffer[idx + 3] = static_cast<unsigned char>(__saturatef(color.w) * 255.0f); // A
 }
 
 /**
@@ -89,70 +92,63 @@ __device__ Ray generate_camera_ray(uint2 pixelID, uint2 resolution, float2 jitte
     return Ray(position, ray_direction);
 }
 
-// Ray-box intersection test using slab method
+// Ray-box intersection test using slab method (optimized)
 __device__ bool intersect_box(const Ray &ray, float3 box_min, float3 box_max, float &t_near, float &t_far)
 {
-    float3 inv_dir = make_float3(1.0f / ray.direction.x, 1.0f / ray.direction.y, 1.0f / ray.direction.z);
+    // Precompute inverse direction (avoid division in loop)
+    float3 inv_dir = make_float3(
+        1.0f / ray.direction.x, 
+        1.0f / ray.direction.y, 
+        1.0f / ray.direction.z
+    );
 
+    // Compute intersection distances for all three slabs
     float3 t0 = make_float3(
         (box_min.x - ray.origin.x) * inv_dir.x,
         (box_min.y - ray.origin.y) * inv_dir.y,
-        (box_min.z - ray.origin.z) * inv_dir.z);
+        (box_min.z - ray.origin.z) * inv_dir.z
+    );
 
     float3 t1 = make_float3(
         (box_max.x - ray.origin.x) * inv_dir.x,
         (box_max.y - ray.origin.y) * inv_dir.y,
-        (box_max.z - ray.origin.z) * inv_dir.z);
+        (box_max.z - ray.origin.z) * inv_dir.z
+    );
 
-    // Ensure t0 is the near plane and t1 is the far plane for each axis
+    // Find min and max for each axis (handles negative directions)
     float3 t_min = make_float3(fminf(t0.x, t1.x), fminf(t0.y, t1.y), fminf(t0.z, t1.z));
     float3 t_max = make_float3(fmaxf(t0.x, t1.x), fmaxf(t0.y, t1.y), fmaxf(t0.z, t1.z));
 
-    // Find the largest t_min and smallest t_max
+    // Find the largest t_min and smallest t_max across all axes
     t_near = fmaxf(fmaxf(t_min.x, t_min.y), t_min.z);
     t_far = fminf(fminf(t_max.x, t_max.y), t_max.z);
 
     // Ray intersects box if t_near <= t_far and t_far >= 0
-    return t_near <= t_far && t_far >= 0.0f;
+    return (t_near <= t_far) & (t_far >= 0.0f);
 }
 
 __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
 {
-    // Loop over the ray from range.x to range.y with step dt
-    // Sample different regions of the volume with test values
-    // convert value to RGBA via transfer function and composite using "over" operator
-    // Return final accumulated color. terminate early if alpha reaches 0.95
-    float t = range.x;
-    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // RGBA
-
-    // Get bounding box dimensions from constant memory
-    float3 box_min = launchParams.inrBounds->min;
-    float3 box_max = launchParams.inrBounds->max;
-    float3 box_size = make_float3(box_max.x - box_min.x, 
-                                   box_max.y - box_min.y, 
-                                   box_max.z - box_min.z);
-
-    // Calculate center of bounding box (do this once outside the loop)
-    float3 center = make_float3(
-        (box_min.x + box_max.x) * 0.5f,
-        (box_min.y + box_max.y) * 0.5f,
-        (box_min.z + box_max.z) * 0.5f
-    );
+    // Cache model pointer (done once per ray)
+    neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
     
-    float sphere_radius = fminf(fminf(box_size.x, box_size.y), box_size.z) * 0.3f;
-
-    int sample_count = 0;
+    float t = range.x;
+    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    
+    // Adaptive step size parameters
+    constexpr float MIN_DENSITY_THRESHOLD = 0.01f;  // Skip near-empty regions
+    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;  // More aggressive termination
+    
     while (t < range.y)
     {
         // Get the sample position in world space
         float3 sample_pos = ray.origin + t * ray.direction;
 
         // Evaluate INR model at this position (using t=0 for now, can be animated later)
-        neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
         float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
         
         // Clamp value to [0, 1] for transfer function
-        value = fminf(fmaxf(value, 0.0f), 1.0f);
+        // value = fminf(fmaxf(value, 0.0f), 1.0f);
 
         // Map the scalar value to RGBA using the transfer function
         float4 sample_color = applyTransferFunction(value);
@@ -164,8 +160,9 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         accumulated_color = over(accumulated_color, sample_color);
 
         // Early termination if alpha reaches threshold
-        if (accumulated_color.w >= 0.95f)
+        if (accumulated_color.w >= EARLY_TERMINATION_ALPHA)
         {
+            accumulated_color.w = 1.0f;  // Clamp to fully opaque
             break;
         }
 
@@ -183,8 +180,6 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     if (x >= width || y >= height)
         return;
 
-    int idx = (y * width + x) * 4; // RGBA
-
     // Generate ray for this pixel using the camera from constant memory
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
@@ -192,15 +187,15 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 
     Ray ray = generate_camera_ray(pixel_id, resolution, jitter);
 
-    // Use INR bounding box from constant memory
+    // Cache constant memory reads (single access per thread)
     float3 box_min = launchParams.inrBounds->min;
     float3 box_max = launchParams.inrBounds->max;
+    float3 bgColor = *launchParams.backgroundColor;
+    float dt = *launchParams.dt;
 
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
     
-    // Get background color from constant memory (normalized RGB 0-1)
-    float3 bgColor = *launchParams.backgroundColor;
     float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
 
     if (hit)
@@ -209,15 +204,13 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
         t_near = fmaxf(t_near, 0.0f);
         
         // Ray hits the box - ray march through the volume
-        // Get dt from constant memory
-        float dt = *launchParams.dt;
         float4 volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
         
         // Composite volume over background
         finalColor = over(volume_color, finalColor);
     }
 
-    set_pixel(framebuffer, x, y, width, finalColor); // Example usage
+    set_pixel(framebuffer, x, y, width, finalColor);
 }
 
 __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,

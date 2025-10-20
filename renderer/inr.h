@@ -121,6 +121,36 @@ public:
     static constexpr int kEncodedDim = GaussCols * 2; // cos + sin
     static constexpr int kTotalLayers = NumHiddenLayers + 1; // hidden + output layer
     
+    // Calculate sizes for weight and bias arrays at compile time
+    static constexpr int kLayer0WeightSize = kEncodedDim * HiddenDim;
+    static constexpr int kLayer0BiasSize = HiddenDim;
+    static constexpr int kHiddenWeightSize = HiddenDim * HiddenDim;
+    static constexpr int kHiddenBiasSize = HiddenDim;
+    static constexpr int kOutputWeightSize = HiddenDim * OutputDim;
+    static constexpr int kOutputBiasSize = OutputDim;
+    
+    // Total sizes
+    static constexpr int kTotalWeightSize = kLayer0WeightSize + 
+                                            (NumHiddenLayers - 1) * kHiddenWeightSize + 
+                                            kOutputWeightSize;
+    static constexpr int kTotalBiasSize = kLayer0BiasSize + 
+                                          (NumHiddenLayers - 1) * kHiddenBiasSize + 
+                                          kOutputBiasSize;
+    
+    // Offsets into the weight array for each layer
+    static constexpr int kLayer0WeightOffset = 0;
+    static constexpr int kLayer0BiasOffset = 0;
+    
+    // Helper to compute hidden layer offsets at compile time
+    static constexpr int getHiddenWeightOffset(int layer_idx) {
+        return kLayer0WeightSize + layer_idx * kHiddenWeightSize;
+    }
+    static constexpr int getHiddenBiasOffset(int layer_idx) {
+        return kLayer0BiasSize + layer_idx * kHiddenBiasSize;
+    }
+    static constexpr int kOutputWeightOffset = kLayer0WeightSize + (NumHiddenLayers - 1) * kHiddenWeightSize;
+    static constexpr int kOutputBiasOffset = kLayer0BiasSize + (NumHiddenLayers - 1) * kHiddenBiasSize;
+    
     explicit FCNNModel(const std::string& binPath,
         AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)});
     ~FCNNModel() override = default;
@@ -136,20 +166,10 @@ public:
     ExecutionMode getExecutionMode() const override { return execution_mode_; }
 
 private:
-    // Layer structure with fixed sizes
-    template<int InFeatures, int OutFeatures>
-    struct Layer {
-        float weight[OutFeatures * InFeatures]; // Row-major: [out_features, in_features]
-        float bias[OutFeatures];
-    };
-
-    // Model parameters - all fixed size arrays
+    // Model parameters - single contiguous arrays for cache efficiency
     float gaussian_features_[InputDim * GaussCols];  // [InputDim, GaussCols] row-major
-    
-    // Network layers with compile-time sizes
-    Layer<kEncodedDim, HiddenDim> layer0_;           // Input -> Hidden
-    Layer<HiddenDim, HiddenDim> hidden_layers_[NumHiddenLayers - 1]; // Hidden -> Hidden
-    Layer<HiddenDim, OutputDim> output_layer_;       // Hidden -> Output
+    float weights_[kTotalWeightSize];                // All layer weights in one array
+    float biases_[kTotalBiasSize];                   // All layer biases in one array
     
     // Geometry for coordinate normalization
     int nangles_ = 181;
@@ -175,14 +195,15 @@ private:
     }
     
     // Templated matrix multiplication with compile-time loop unrolling
+    // Uses direct array indexing into the flat weight/bias arrays
     template<int InSize, int OutSize>
-    inline void matmul(const float* input, const Layer<InSize, OutSize>& layer, float* output) const {
+    inline void matmul(const float* input, const float* weights, const float* biases, float* output) const {
         #pragma unroll
         for (int i = 0; i < OutSize; ++i) {
-            float sum = layer.bias[i];
+            float sum = biases[i];
             #pragma unroll
             for (int j = 0; j < InSize; ++j) {
-                sum += layer.weight[i * InSize + j] * input[j];
+                sum += weights[i * InSize + j] * input[j];
             }
             output[i] = sum;
         }
@@ -246,7 +267,11 @@ bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::load
     // Read Gaussian features
     file.read(reinterpret_cast<char*>(gaussian_features_), InputDim * GaussCols * sizeof(float));
     
-    // Read first layer (encoded -> hidden)
+    // Read layers directly into flat arrays for better cache efficiency
+    int weight_offset = 0;
+    int bias_offset = 0;
+    
+    // Layer 0: encoded -> hidden
     int in_features, out_features;
     file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
     file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
@@ -254,11 +279,13 @@ bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::load
         std::cerr << "Error: Layer 0 dimensions mismatch!" << std::endl;
         return false;
     }
-    file.read(reinterpret_cast<char*>(layer0_.weight), kEncodedDim * HiddenDim * sizeof(float));
-    file.read(reinterpret_cast<char*>(layer0_.bias), HiddenDim * sizeof(float));
-    std::cout << "  Layer 0: [" << out_features << ", " << in_features << "]" << std::endl;
+    file.read(reinterpret_cast<char*>(&weights_[weight_offset]), kLayer0WeightSize * sizeof(float));
+    file.read(reinterpret_cast<char*>(&biases_[bias_offset]), kLayer0BiasSize * sizeof(float));
+    std::cout << "  Layer 0: [" << out_features << ", " << in_features << "] at weights[" << weight_offset << "], biases[" << bias_offset << "]" << std::endl;
+    weight_offset += kLayer0WeightSize;
+    bias_offset += kLayer0BiasSize;
     
-    // Read hidden layers
+    // Hidden layers: hidden -> hidden
     #pragma unroll
     for (int i = 0; i < NumHiddenLayers - 1; ++i) {
         file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
@@ -267,24 +294,28 @@ bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::load
             std::cerr << "Error: Layer " << (i+1) << " dimensions mismatch!" << std::endl;
             return false;
         }
-        file.read(reinterpret_cast<char*>(hidden_layers_[i].weight), HiddenDim * HiddenDim * sizeof(float));
-        file.read(reinterpret_cast<char*>(hidden_layers_[i].bias), HiddenDim * sizeof(float));
-        std::cout << "  Layer " << (i+1) << ": [" << out_features << ", " << in_features << "]" << std::endl;
+        file.read(reinterpret_cast<char*>(&weights_[weight_offset]), kHiddenWeightSize * sizeof(float));
+        file.read(reinterpret_cast<char*>(&biases_[bias_offset]), kHiddenBiasSize * sizeof(float));
+        std::cout << "  Layer " << (i+1) << ": [" << out_features << ", " << in_features << "] at weights[" << weight_offset << "], biases[" << bias_offset << "]" << std::endl;
+        weight_offset += kHiddenWeightSize;
+        bias_offset += kHiddenBiasSize;
     }
     
-    // Read output layer
+    // Output layer: hidden -> output
     file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
     file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
     if (in_features != HiddenDim || out_features != OutputDim) {
         std::cerr << "Error: Output layer dimensions mismatch!" << std::endl;
         return false;
     }
-    file.read(reinterpret_cast<char*>(output_layer_.weight), HiddenDim * OutputDim * sizeof(float));
-    file.read(reinterpret_cast<char*>(output_layer_.bias), OutputDim * sizeof(float));
-    std::cout << "  Layer " << (NumHiddenLayers) << ": [" << out_features << ", " << in_features << "]" << std::endl;
+    file.read(reinterpret_cast<char*>(&weights_[weight_offset]), kOutputWeightSize * sizeof(float));
+    file.read(reinterpret_cast<char*>(&biases_[bias_offset]), kOutputBiasSize * sizeof(float));
+    std::cout << "  Layer " << NumHiddenLayers << ": [" << out_features << ", " << in_features << "] at weights[" << weight_offset << "], biases[" << bias_offset << "]" << std::endl;
     
     file.close();
-    std::cout << "Weights loaded successfully!" << std::endl;
+    std::cout << "Weights loaded successfully into flat arrays!" << std::endl;
+    std::cout << "  Total weights: " << kTotalWeightSize << " floats (" << (kTotalWeightSize * sizeof(float) / 1024.0f) << " KB)" << std::endl;
+    std::cout << "  Total biases: " << kTotalBiasSize << " floats (" << (kTotalBiasSize * sizeof(float) / 1024.0f) << " KB)" << std::endl;
     return true;
 }
 
@@ -323,9 +354,12 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
         encoded[i + GaussCols] = std::sin(ff[i]);
     }
     
-    // Step 3: First layer
+    // Step 3: First layer - use flat weight/bias arrays with computed offsets
     float hidden0[HiddenDim];
-    matmul<kEncodedDim, HiddenDim>(encoded, layer0_, hidden0);
+    matmul<kEncodedDim, HiddenDim>(encoded, 
+                                    &weights_[kLayer0WeightOffset], 
+                                    &biases_[kLayer0BiasOffset], 
+                                    hidden0);
     
     // Apply Swish activation
     #pragma unroll
@@ -343,13 +377,20 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
         buffer_a[i] = hidden0[i];
     }
     
-    // Process hidden layers
+    // Process hidden layers - accessing flat arrays with compile-time offsets
     #pragma unroll
     for (int layer_idx = 0; layer_idx < NumHiddenLayers - 1; ++layer_idx) {
         float* input_buffer = (layer_idx % 2 == 0) ? buffer_a : buffer_b;
         float* output_buffer = (layer_idx % 2 == 0) ? buffer_b : buffer_a;
         
-        matmul<HiddenDim, HiddenDim>(input_buffer, hidden_layers_[layer_idx], output_buffer);
+        // Compute offsets (compiler will optimize this for unrolled loops)
+        const int weight_offset = getHiddenWeightOffset(layer_idx);
+        const int bias_offset = getHiddenBiasOffset(layer_idx);
+        
+        matmul<HiddenDim, HiddenDim>(input_buffer, 
+                                      &weights_[weight_offset], 
+                                      &biases_[bias_offset], 
+                                      output_buffer);
         
         // Apply Swish activation
         #pragma unroll
@@ -363,7 +404,10 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
     
     // Step 5: Output layer (no activation)
     float output[OutputDim];
-    matmul<HiddenDim, OutputDim>(final_hidden, output_layer_, output);
+    matmul<HiddenDim, OutputDim>(final_hidden, 
+                                  &weights_[kOutputWeightOffset], 
+                                  &biases_[kOutputBiasOffset], 
+                                  output);
     
     // Step 6: Scale by scale_lac
     return output[0] * scale_lac_;
