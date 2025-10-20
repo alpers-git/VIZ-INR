@@ -6,6 +6,16 @@
 #include "transferFunction.h"
 #include "gpuVariable.h"
 
+// Forward declaration for host code, full definition in CUDA files
+namespace neural {
+    struct FCNNModelDevice;
+}
+
+// Include full CUDA implementation only when compiled by NVCC
+#ifdef __CUDACC__
+#include "INR/fcnn_model.cuh"
+#endif
+
 /**
  * @brief Lightweight struct for CUDA constant memory
  * 
@@ -16,6 +26,8 @@ struct LaunchParams {
     Camera* camera;
     AABox<float3>* inrBounds;
     TransferFunction* transferFunction;
+    void* inrModel;  // Points to neural::FCNNModelDevice, cast in CUDA code
+    float dt;  // Ray marching step size
     
     // Can add more parameters here as needed
     // Keep total size small for optimal constant memory performance
@@ -34,10 +46,14 @@ struct LaunchParameters {
     GPUVariable<AABox<float3>> inrBounds;
     GPUVariable<TransferFunction> transferFunction;
     
+    // INR model stored as raw pointer since GPUVariable needs complete type
+    void* inrModelHost;  // Host-side data (neural::FCNNModelDevice*)
+    void* inrModelDevice;  // Device-side pointer (neural::FCNNModelDevice*)
+    
     /**
      * @brief Default constructor - variables auto-allocate on construction
      */
-    LaunchParameters() = default;
+    LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr) {}
     
     /**
      * @brief Upload all parameters to GPU (only if dirty)
@@ -48,6 +64,7 @@ struct LaunchParameters {
         if (camera.updateGPU()) updateCount++;
         if (inrBounds.updateGPU()) updateCount++;
         if (transferFunction.updateGPU()) updateCount++;
+        // INR model managed separately in loadINRModel()
         return updateCount;
     }
     
@@ -58,6 +75,7 @@ struct LaunchParameters {
         camera.forceUpdateGPU();
         inrBounds.forceUpdateGPU();
         transferFunction.forceUpdateGPU();
+        // INR model managed separately in loadINRModel()
     }
     
     /**
@@ -73,11 +91,13 @@ struct LaunchParameters {
      * @brief Build LaunchParams struct with current device pointers
      * @return LaunchParams struct ready for constant memory upload
      */
-    LaunchParams buildParams() {
+    LaunchParams buildParams(float dt) {
         LaunchParams params;
         params.camera = camera.getDevicePtr();
         params.inrBounds = inrBounds.getDevicePtr();
         params.transferFunction = transferFunction.getDevicePtr();
+        params.inrModel = inrModelDevice;  // Already a device pointer
+        params.dt = dt;
         return params;
     }
 };

@@ -226,6 +226,16 @@ void Viewer::Run()
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
+    
+    // Load INR model weights to GPU
+    std::string inr_path = program->get<std::string>("--inr");
+    std::string weights_path;
+    if (inr_path.substr(inr_path.length() - 4) == ".pth") {
+        weights_path = inr_path.substr(0, inr_path.length() - 4) + "_weights.bin";
+    } else {
+        weights_path = inr_path;
+    }
+    renderer->loadINRModel(weights_path);
 
     while (!glfw->windowShouldClose())
     {
@@ -423,6 +433,14 @@ void Viewer::DrawGUI() {
         
         // Convert render scale to percentage for UI display
         float scalePercent = currentRenderScale * 100.0f;
+        //Write out framebuffer and viewport resolutions
+        ImGui::Text("ViewPort Resolution: %u x %u", 
+                    renderer->getViewPortResolution().x, 
+                    renderer->getViewPortResolution().y);
+        ImGui::SameLine();
+        ImGui::Text("Frame Resolution: %u x %u", 
+                    renderer->getFrameResolution().x,
+                    renderer->getFrameResolution().y);
         if(ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
         {
             // Update the stored render scale
@@ -434,6 +452,20 @@ void Viewer::DrawGUI() {
                 {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f), 
                 static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
         }
+        //Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
+        ImGui::InputFloat("Ray Step Size", &renderer->dt);
+        ImGui::SameLine();
+        if (ImGui::Button("Reset"))
+            renderer->dt = 0.5f;
+
+        ImGui::SameLine();
+        if (ImGui::Button("+"))
+            renderer->dt *= 1.1f;
+
+        ImGui::SameLine();
+        if (ImGui::Button("-"))
+            renderer->dt *= 0.9f;
+
     }
 
     ImGui::End();

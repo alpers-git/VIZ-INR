@@ -1,10 +1,16 @@
 #include "renderer.h"
 #include "launchParameters.h"
 #include "transferFunction.h"
+#include "inr.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
 #include <stdexcept>
+#include <fstream>
+
+// External C functions from inr_loader.cu
+extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
+extern "C" void free_inr_model(void* model_ptr);
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -159,7 +165,7 @@ void Renderer::render() {
     pimpl_->launchParams->uploadAll();
     
     // Build and upload launch parameters to constant memory
-    LaunchParams params = pimpl_->launchParams->buildParams();
+    LaunchParams params = pimpl_->launchParams->buildParams(dt);
     upload_launch_params(&params);
     
     // Launch CUDA kernel (parameters accessed via constant memory)
@@ -282,4 +288,18 @@ void Renderer::SetTFRange(float2 range) {
     pimpl_->launchParams->transferFunction.forceUpdateGPU();
     
     // std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
+}
+
+void Renderer::loadINRModel(const std::string& weightsPath) {
+    std::cout << "Loading INR model weights from: " << weightsPath << std::endl;
+    
+    // Call CUDA helper function to load weights
+    void* d_model = load_inr_weights_to_gpu(weightsPath.c_str());
+    if (!d_model) {
+        throw std::runtime_error("Failed to load INR model weights");
+    }
+    
+    // Store device pointer in launch parameters
+    pimpl_->launchParams->inrModelDevice = reinterpret_cast<void*>(d_model);
+    pimpl_->launchParams->inrModelHost = nullptr;  // Not needed for now
 }

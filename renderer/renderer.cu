@@ -147,23 +147,12 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         // Get the sample position in world space
         float3 sample_pos = ray.origin + t * ray.direction;
 
-        // Signed Distance Field: Distance from center point (sphere SDF)
-        float3 to_center = make_float3(
-            sample_pos.x - center.x,
-            sample_pos.y - center.y,
-            sample_pos.z - center.z
-        );
-        float dist_from_center = sqrtf(to_center.x * to_center.x + 
-                                       to_center.y * to_center.y + 
-                                       to_center.z * to_center.z);
+        // Evaluate INR model at this position (using t=0 for now, can be animated later)
+        neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+        float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
         
-        // Signed distance: negative inside, positive outside
-        float sdf = dist_from_center - sphere_radius;
-        
-        // Normalize SDF to [0,1] for transfer function
-        // Map distance to value: 1.0 at center, 0.0 at edge and beyond
-        float max_dist = sphere_radius * 2.0f;
-        float value = 1.0f - fminf(fmaxf((dist_from_center / max_dist), 0.0f), 1.0f);
+        // Clamp value to [0, 1] for transfer function
+        value = fminf(fmaxf(value, 0.0f), 1.0f);
         
         // Alternative SDF patterns (uncomment to try):
         // Box SDF:
@@ -239,8 +228,8 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
         t_near = fmaxf(t_near, 0.0f);
         
         // Ray hits the box - ray march through the volume
-        // Use smaller step size for better quality
-        float4 volume_color = ray_march(ray, 0.5f, make_float2(t_near, t_far));
+        // Use dt from launch parameters
+        float4 volume_color = ray_march(ray, launchParams.dt, make_float2(t_near, t_far));
         
         // Composite volume over background
         finalColor = over(volume_color, finalColor);

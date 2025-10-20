@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <vector>
+#include <string>
 #include "camera.h"
 #include "mathHelpers.h"
 #include <vector_types.h>
@@ -46,12 +47,16 @@ public:
     // Set the INR bounding box for rendering
     void setINRBounds(const AABox<float3>& bounds);
     
+    // Load INR model weights to GPU
+    void loadINRModel(const std::string& weightsPath);
+    
     // Transfer function methods
     void SetTFColormap(const std::vector<float4>& colormap);
     void SetTFOpacityScale(float opacityScale);
     void SetTFRange(float2 range);
 
     Camera camera;
+    float dt = 0.5f;  // Ray marching step size
 
 private:
     void resizeFramebuffers();

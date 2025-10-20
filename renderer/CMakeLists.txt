@@ -67,6 +67,7 @@ add_executable(viewer
     renderer.h
     renderer.cpp
     renderer.cu
+    inr_loader.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 
