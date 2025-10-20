@@ -61,13 +61,13 @@ add_executable(viewer
     launchParameters.h
     inr.h
     inr.cpp
+    inr.cu
     mathHelpers.h
     transferFunction.h
     transferFunction.cpp
     renderer.h
     renderer.cpp
     renderer.cu
-    inr_loader.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 

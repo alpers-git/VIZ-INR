@@ -3,6 +3,9 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <fstream>
+#include <iostream>
+#include <cmath>
 #include "mathHelpers.h"
 
 namespace INR {
@@ -98,39 +101,55 @@ protected:
 };
 
 /**
- * Fully Connected Neural Network model for INR
- * Loads binary weight files and performs inference
- * Supports both CPU and CUDA execution modes
+ * Fully Connected Neural Network model for INR with compile-time architecture
+ * Template parameters define the network structure at compile time for maximum efficiency
+ * 
+ * @tparam InputDim Input dimension (typically 4 for t,x,y,z)
+ * @tparam GaussCols Number of Gaussian feature columns (typically 128)
+ * @tparam HiddenDim Hidden layer dimension (typically 256)
+ * @tparam NumHiddenLayers Number of hidden layers (typically 5)
+ * @tparam OutputDim Output dimension (typically 1)
  */
+template<int InputDim = 4, int GaussCols = 128, int HiddenDim = 256, int NumHiddenLayers = 5, int OutputDim = 1>
 class FCNNModel : public INRModelBase {
 public:
+    static constexpr int kInputDim = InputDim;
+    static constexpr int kGaussCols = GaussCols;
+    static constexpr int kHiddenDim = HiddenDim;
+    static constexpr int kNumHiddenLayers = NumHiddenLayers;
+    static constexpr int kOutputDim = OutputDim;
+    static constexpr int kEncodedDim = GaussCols * 2; // cos + sin
+    static constexpr int kTotalLayers = NumHiddenLayers + 1; // hidden + output layer
+    
     explicit FCNNModel(const std::string& binPath,
         AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)});
-    ~FCNNModel() override;
+    ~FCNNModel() override = default;
 
     bool initialize(ExecutionMode mode = ExecutionMode::CPU) override;
-    bool isReady() const override;
+    bool isReady() const override { return ready_; }
     
     float evaluate(float x, float y, float z, float t) const override;
     std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const override;
 
-    AABox<float3> getBoundingBox() const override;
+    AABox<float3> getBoundingBox() const override { return bounding_box_; }
     std::string getModelInfo() const override;
     ExecutionMode getExecutionMode() const override { return execution_mode_; }
 
 private:
+    // Layer structure with fixed sizes
+    template<int InFeatures, int OutFeatures>
     struct Layer {
-        std::vector<float> weight;  // Row-major: [out_features, in_features]
-        std::vector<float> bias;    // [out_features]
-        int out_features;
-        int in_features;
+        float weight[OutFeatures * InFeatures]; // Row-major: [out_features, in_features]
+        float bias[OutFeatures];
     };
 
-    // Model parameters
-    std::vector<float> gaussian_features_;  // [4, 128] stored row-major
-    std::vector<Layer> layers_;
-    int gauss_rows_ = 0;
-    int gauss_cols_ = 0;
+    // Model parameters - all fixed size arrays
+    float gaussian_features_[InputDim * GaussCols];  // [InputDim, GaussCols] row-major
+    
+    // Network layers with compile-time sizes
+    Layer<kEncodedDim, HiddenDim> layer0_;           // Input -> Hidden
+    Layer<HiddenDim, HiddenDim> hidden_layers_[NumHiddenLayers - 1]; // Hidden -> Hidden
+    Layer<HiddenDim, OutputDim> output_layer_;       // Hidden -> Output
     
     // Geometry for coordinate normalization
     int nangles_ = 181;
@@ -143,10 +162,264 @@ private:
     
     // Helper functions
     bool loadWeights(const std::string& binPath);
-    void normalizeCoordinates(float t, float x, float y, float z, float* normalized) const;
-    float swish(float x) const;
-    void matmul(const float* input, int in_size, const Layer& layer, float* output) const;
+    
+    inline void normalizeCoordinates(float t, float x, float y, float z, float* normalized) const {
+        normalized[0] = -1.0f + (t / nangles_) * 2.0f;  // time
+        normalized[1] = -1.0f + (z / nrows_) * 2.0f;    // z
+        normalized[2] = -1.0f + (y / ncols_) * 2.0f;    // y
+        normalized[3] = -1.0f + (x / ncols_) * 2.0f;    // x
+    }
+    
+    inline float swish(float x) const {
+        return x / (1.0f + std::exp(-x));
+    }
+    
+    // Templated matrix multiplication with compile-time loop unrolling
+    template<int InSize, int OutSize>
+    inline void matmul(const float* input, const Layer<InSize, OutSize>& layer, float* output) const {
+        #pragma unroll
+        for (int i = 0; i < OutSize; ++i) {
+            float sum = layer.bias[i];
+            #pragma unroll
+            for (int j = 0; j < InSize; ++j) {
+                sum += layer.weight[i * InSize + j] * input[j];
+            }
+            output[i] = sum;
+        }
+    }
 };
+
+// Type alias for the standard architecture used in the project
+using FCNNModelStandard = FCNNModel<4, 128, 256, 5, 1>;
+
+// ============================================================================
+// Template Implementation (must be in header for templates)
+// ============================================================================
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::FCNNModel(
+    const std::string& binPath, AABox<float3> bbox)
+    : INRModelBase(binPath) {
+    bounding_box_ = bbox;
+}
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::initialize(ExecutionMode mode) {
+    execution_mode_ = mode;
+    
+    if (mode == ExecutionMode::CUDA) {
+        std::cerr << "Warning: CUDA mode not yet implemented, using CPU" << std::endl;
+        execution_mode_ = ExecutionMode::CPU;
+    }
+    
+    ready_ = loadWeights(model_path_);
+    return ready_;
+}
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::loadWeights(const std::string& binPath) {
+    std::ifstream file(binPath, std::ios::binary);
+    if (!file.good()) {
+        std::cerr << "Error: Cannot open weights file: " << binPath << std::endl;
+        return false;
+    }
+    
+    std::cout << "Loading weights from: " << binPath << std::endl;
+    
+    // Read header: num_layers, gauss_rows, gauss_cols
+    int num_layers, gauss_rows, gauss_cols;
+    file.read(reinterpret_cast<char*>(&num_layers), sizeof(int));
+    file.read(reinterpret_cast<char*>(&gauss_rows), sizeof(int));
+    file.read(reinterpret_cast<char*>(&gauss_cols), sizeof(int));
+    
+    // Validate dimensions match template parameters
+    if (gauss_rows != InputDim || gauss_cols != GaussCols || num_layers != kTotalLayers) {
+        std::cerr << "Error: Weight file dimensions don't match template parameters!" << std::endl;
+        std::cerr << "  Expected: gauss[" << InputDim << "," << GaussCols << "], layers=" << kTotalLayers << std::endl;
+        std::cerr << "  Got:      gauss[" << gauss_rows << "," << gauss_cols << "], layers=" << num_layers << std::endl;
+        return false;
+    }
+    
+    std::cout << "  Number of layers: " << num_layers << std::endl;
+    std::cout << "  Gaussian features shape: [" << gauss_rows << ", " << gauss_cols << "]" << std::endl;
+    
+    // Read Gaussian features
+    file.read(reinterpret_cast<char*>(gaussian_features_), InputDim * GaussCols * sizeof(float));
+    
+    // Read first layer (encoded -> hidden)
+    int in_features, out_features;
+    file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
+    file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
+    if (in_features != kEncodedDim || out_features != HiddenDim) {
+        std::cerr << "Error: Layer 0 dimensions mismatch!" << std::endl;
+        return false;
+    }
+    file.read(reinterpret_cast<char*>(layer0_.weight), kEncodedDim * HiddenDim * sizeof(float));
+    file.read(reinterpret_cast<char*>(layer0_.bias), HiddenDim * sizeof(float));
+    std::cout << "  Layer 0: [" << out_features << ", " << in_features << "]" << std::endl;
+    
+    // Read hidden layers
+    #pragma unroll
+    for (int i = 0; i < NumHiddenLayers - 1; ++i) {
+        file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
+        file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
+        if (in_features != HiddenDim || out_features != HiddenDim) {
+            std::cerr << "Error: Layer " << (i+1) << " dimensions mismatch!" << std::endl;
+            return false;
+        }
+        file.read(reinterpret_cast<char*>(hidden_layers_[i].weight), HiddenDim * HiddenDim * sizeof(float));
+        file.read(reinterpret_cast<char*>(hidden_layers_[i].bias), HiddenDim * sizeof(float));
+        std::cout << "  Layer " << (i+1) << ": [" << out_features << ", " << in_features << "]" << std::endl;
+    }
+    
+    // Read output layer
+    file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
+    file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
+    if (in_features != HiddenDim || out_features != OutputDim) {
+        std::cerr << "Error: Output layer dimensions mismatch!" << std::endl;
+        return false;
+    }
+    file.read(reinterpret_cast<char*>(output_layer_.weight), HiddenDim * OutputDim * sizeof(float));
+    file.read(reinterpret_cast<char*>(output_layer_.bias), OutputDim * sizeof(float));
+    std::cout << "  Layer " << (NumHiddenLayers) << ": [" << out_features << ", " << in_features << "]" << std::endl;
+    
+    file.close();
+    std::cout << "Weights loaded successfully!" << std::endl;
+    return true;
+}
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::evaluate(
+    float x, float y, float z, float t) const {
+    
+    if (!ready_) {
+        std::cerr << "Model not ready for inference" << std::endl;
+        return 0.0f;
+    }
+    
+    // Step 1: Normalize coordinates
+    float normalized[InputDim];
+    normalizeCoordinates(t, x, y, z, normalized);
+    
+    // Step 2: Apply Gaussian features (Fourier feature encoding)
+    float ff[GaussCols];
+    constexpr float TWO_PI = 6.28318530717958647692f;
+    
+    #pragma unroll
+    for (int j = 0; j < GaussCols; ++j) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < InputDim; ++i) {
+            sum += normalized[i] * gaussian_features_[i * GaussCols + j];
+        }
+        ff[j] = sum * TWO_PI;
+    }
+    
+    // Concatenate cos and sin
+    float encoded[kEncodedDim];
+    #pragma unroll
+    for (int i = 0; i < GaussCols; ++i) {
+        encoded[i] = std::cos(ff[i]);
+        encoded[i + GaussCols] = std::sin(ff[i]);
+    }
+    
+    // Step 3: First layer
+    float hidden0[HiddenDim];
+    matmul<kEncodedDim, HiddenDim>(encoded, layer0_, hidden0);
+    
+    // Apply Swish activation
+    #pragma unroll
+    for (int i = 0; i < HiddenDim; ++i) {
+        hidden0[i] = swish(hidden0[i]);
+    }
+    
+    // Step 4: Hidden layers with ping-pong buffers
+    float buffer_a[HiddenDim];
+    float buffer_b[HiddenDim];
+    
+    // Copy hidden0 to buffer_a
+    #pragma unroll
+    for (int i = 0; i < HiddenDim; ++i) {
+        buffer_a[i] = hidden0[i];
+    }
+    
+    // Process hidden layers
+    #pragma unroll
+    for (int layer_idx = 0; layer_idx < NumHiddenLayers - 1; ++layer_idx) {
+        float* input_buffer = (layer_idx % 2 == 0) ? buffer_a : buffer_b;
+        float* output_buffer = (layer_idx % 2 == 0) ? buffer_b : buffer_a;
+        
+        matmul<HiddenDim, HiddenDim>(input_buffer, hidden_layers_[layer_idx], output_buffer);
+        
+        // Apply Swish activation
+        #pragma unroll
+        for (int i = 0; i < HiddenDim; ++i) {
+            output_buffer[i] = swish(output_buffer[i]);
+        }
+    }
+    
+    // Determine which buffer has the final hidden layer output
+    float* final_hidden = ((NumHiddenLayers - 1) % 2 == 0) ? buffer_b : buffer_a;
+    
+    // Step 5: Output layer (no activation)
+    float output[OutputDim];
+    matmul<HiddenDim, OutputDim>(final_hidden, output_layer_, output);
+    
+    // Step 6: Scale by scale_lac
+    return output[0] * scale_lac_;
+}
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+std::vector<float> FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::evaluateBatch(
+    const std::vector<std::vector<float>>& coordinates) const {
+    
+    std::vector<float> results;
+    results.reserve(coordinates.size());
+    
+    for (const auto& coord : coordinates) {
+        if (coord.size() >= 4) {
+            results.push_back(evaluate(coord[0], coord[1], coord[2], coord[3]));
+        } else if (coord.size() >= 3) {
+            results.push_back(evaluate(coord[0], coord[1], coord[2], 0.0f));
+        } else {
+            std::cerr << "Invalid coordinate size: " << coord.size() << std::endl;
+            results.push_back(0.0f);
+        }
+    }
+    
+    return results;
+}
+
+template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
+std::string FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::getModelInfo() const {
+    if (!ready_) {
+        return "FCNNModel: Not initialized";
+    }
+    
+    std::string info = "FCNNModel Info (Compile-time optimized):\n";
+    info += "Execution Mode: CPU\n";
+    info += "Model Path: " + getModelPath() + "\n";
+    info += "Architecture: [" + std::to_string(InputDim) + " -> " + std::to_string(GaussCols) + "*2";
+    for (int i = 0; i < NumHiddenLayers; ++i) {
+        info += " -> " + std::to_string(HiddenDim);
+    }
+    info += " -> " + std::to_string(OutputDim) + "]\n";
+    info += "Scale Factor: " + std::to_string(scale_lac_) + "\n";
+    
+    // Calculate memory usage (all stack-allocated now!)
+    constexpr size_t gauss_params = InputDim * GaussCols;
+    constexpr size_t layer0_params = kEncodedDim * HiddenDim + HiddenDim;
+    constexpr size_t hidden_params = (NumHiddenLayers - 1) * (HiddenDim * HiddenDim + HiddenDim);
+    constexpr size_t output_params = HiddenDim * OutputDim + OutputDim;
+    constexpr size_t total_params = gauss_params + layer0_params + hidden_params + output_params;
+    constexpr size_t memory_bytes = total_params * sizeof(float);
+    constexpr float memory_mb = memory_bytes / (1024.0f * 1024.0f);
+    
+    info += "Total Parameters: " + std::to_string(total_params) + "\n";
+    info += "Memory Usage: " + std::to_string(memory_mb) + " MB (stack-allocated)\n";
+    
+    return info;
+}
 
 /**
  * Factory function to create appropriate INR model based on file extension
