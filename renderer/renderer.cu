@@ -5,8 +5,8 @@
 #include "transferFunction.h"
 #include "launchParameters.h"
 
-// Constant memory for launch parameters (fast access from all threads)
-__constant__ LaunchParams launchParams;
+// Simple POD struct in constant memory - contains only device pointers
+__constant__ LaunchParamsData launchParams;
 
 /**
  * @brief Over operator for compositing two RGBA colors
@@ -47,13 +47,13 @@ inline __device__ void set_pixel(unsigned char *framebuffer, int x, int y, int w
  */
 __device__ float4 applyTransferFunction(float val)
 {
-    // Access transfer function from constant memory
+    // Access transfer function device pointer from constant memory
     return launchParams.transferFunction->map(val);
 }
 
 __device__ Ray generate_camera_ray(uint2 pixelID, uint2 resolution, float2 jitter)
 {
-    // Access camera from constant memory
+    // Access camera device pointer from constant memory
     const Camera &camera = *launchParams.camera;
 
     // Compute normalized device coordinates (NDC)
@@ -125,7 +125,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     float t = range.x;
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f); // RGBA
 
-    // Get bounding box dimensions for normalization
+    // Get bounding box dimensions from constant memory
     float3 box_min = launchParams.inrBounds->min;
     float3 box_max = launchParams.inrBounds->max;
     float3 box_size = make_float3(box_max.x - box_min.x, 
@@ -153,14 +153,6 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         
         // Clamp value to [0, 1] for transfer function
         value = fminf(fmaxf(value, 0.0f), 1.0f);
-        
-        // Alternative SDF patterns (uncomment to try):
-        // Box SDF:
-        // float3 d = make_float3(fabsf(to_center.x) - box_size.x * 0.2f,
-        //                        fabsf(to_center.y) - box_size.y * 0.2f,
-        //                        fabsf(to_center.z) - box_size.z * 0.2f);
-        // float box_sdf = fminf(fmaxf(d.x, fmaxf(d.y, d.z)), 0.0f);
-        // value = 1.0f - fminf(fmaxf((-box_sdf / (sphere_radius)), 0.0f), 1.0f);
 
         // Map the scalar value to RGBA using the transfer function
         float4 sample_color = applyTransferFunction(value);
@@ -228,8 +220,9 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
         t_near = fmaxf(t_near, 0.0f);
         
         // Ray hits the box - ray march through the volume
-        // Use dt from launch parameters
-        float4 volume_color = ray_march(ray, launchParams.dt, make_float2(t_near, t_far));
+        // Get dt from constant memory
+        float dt = *launchParams.dt;
+        float4 volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
         
         // Composite volume over background
         finalColor = over(volume_color, finalColor);
@@ -285,10 +278,10 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     }
 }
 
-extern "C" void upload_launch_params(const LaunchParams *params)
+extern "C" void upload_launch_params(const LaunchParamsData *params)
 {
-    // Upload to constant memory
-    cudaMemcpyToSymbol(launchParams, params, sizeof(LaunchParams));
+    // Upload POD struct to constant memory
+    cudaMemcpyToSymbol(launchParams, params, sizeof(LaunchParamsData));
 }
 
 extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,

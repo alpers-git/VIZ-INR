@@ -17,34 +17,31 @@ namespace neural {
 #endif
 
 /**
- * @brief Lightweight struct for CUDA constant memory
+ * @brief Simple POD struct for CUDA constant memory
  * 
- * This struct contains only device pointers and is uploaded to constant memory
- * for fast access by all CUDA threads. Keep this small (< 64KB constant memory limit).
+ * Contains only device pointers - no constructors, no methods.
+ * This is what gets uploaded to constant memory for kernel access.
  */
-struct LaunchParams {
+struct LaunchParamsData {
     Camera* camera;
     AABox<float3>* inrBounds;
     TransferFunction* transferFunction;
-    void* inrModel;  // Points to neural::FCNNModelDevice, cast in CUDA code
-    float dt;  // Ray marching step size
-    
-    // Can add more parameters here as needed
-    // Keep total size small for optimal constant memory performance
+    void* inrModel;
+    float* dt;
 };
 
 /**
- * @brief Container for GPU launch parameters using GPUVariable abstraction
+ * @brief Container for GPU launch parameters
  * 
- * This struct manages all render kernel parameters using GPUVariable template
- * to eliminate code duplication. Each parameter automatically handles host-device
- * synchronization with dirty tracking and pinned memory for fast transfers.
+ * Each member is a GPUVariable that manages its own host-device synchronization.
+ * Call buildParamsData() to get POD struct for constant memory upload.
  */
 struct LaunchParameters {
     // GPU-managed variables (host + device with automatic sync)
     GPUVariable<Camera> camera;
     GPUVariable<AABox<float3>> inrBounds;
     GPUVariable<TransferFunction> transferFunction;
+    GPUVariable<float> dt;  // Ray marching step size
     
     // INR model stored as raw pointer since GPUVariable needs complete type
     void* inrModelHost;  // Host-side data (neural::FCNNModelDevice*)
@@ -53,51 +50,24 @@ struct LaunchParameters {
     /**
      * @brief Default constructor - variables auto-allocate on construction
      */
-    LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr) {}
-    
-    /**
-     * @brief Upload all parameters to GPU (only if dirty)
-     * @return Number of variables that were actually updated
-     */
-    int uploadAll() {
-        int updateCount = 0;
-        if (camera.updateGPU()) updateCount++;
-        if (inrBounds.updateGPU()) updateCount++;
-        if (transferFunction.updateGPU()) updateCount++;
-        // INR model managed separately in loadINRModel()
-        return updateCount;
+    LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr) {
+        dt.set(0.5f);  // Default ray marching step size
     }
     
     /**
-     * @brief Force upload all parameters to GPU regardless of dirty flags
+     * @brief Build POD struct with device pointers for constant memory
      */
-    void forceUploadAll() {
-        camera.forceUpdateGPU();
-        inrBounds.forceUpdateGPU();
-        transferFunction.forceUpdateGPU();
-        // INR model managed separately in loadINRModel()
-    }
-    
-    /**
-     * @brief Synchronize all GPU operations
-     */
-    void synchronizeAll() {
-        camera.synchronize();
-        inrBounds.synchronize();
-        transferFunction.synchronize();
-    }
-    
-    /**
-     * @brief Build LaunchParams struct with current device pointers
-     * @return LaunchParams struct ready for constant memory upload
-     */
-    LaunchParams buildParams(float dt) {
-        LaunchParams params;
-        params.camera = camera.getDevicePtr();
-        params.inrBounds = inrBounds.getDevicePtr();
-        params.transferFunction = transferFunction.getDevicePtr();
-        params.inrModel = inrModelDevice;  // Already a device pointer
-        params.dt = dt;
-        return params;
+    LaunchParamsData buildParamsData() {
+        LaunchParamsData data;
+        data.camera = camera.getDevicePtr();
+        data.inrBounds = inrBounds.getDevicePtr();
+        data.transferFunction = transferFunction.getDevicePtr();
+        data.inrModel = inrModelDevice;
+        data.dt = dt.getDevicePtr();
+        return data;
     }
 };
+
+
+
+

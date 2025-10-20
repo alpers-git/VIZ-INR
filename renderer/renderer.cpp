@@ -25,7 +25,7 @@ extern "C" void free_inr_model(void* model_ptr);
 
 // Forward declaration of CUDA kernel
 extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height);
-extern "C" void upload_launch_params(const LaunchParams* params);
+extern "C" void upload_launch_params(const LaunchParamsData* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
@@ -160,15 +160,18 @@ void Renderer::render() {
         return;
     }
     
-    // Update camera to GPU
+    // Update parameters to GPU (each variable manages its own upload)
     pimpl_->launchParams->camera.set(camera);
-    pimpl_->launchParams->uploadAll();
+    pimpl_->launchParams->camera.forceUpdateGPU();
     
-    // Build and upload launch parameters to constant memory
-    LaunchParams params = pimpl_->launchParams->buildParams(dt);
-    upload_launch_params(&params);
+    pimpl_->launchParams->dt.set(dt);
+    pimpl_->launchParams->dt.forceUpdateGPU();
     
-    // Launch CUDA kernel (parameters accessed via constant memory)
+    // Build POD struct and upload to constant memory
+    LaunchParamsData paramsData = pimpl_->launchParams->buildParamsData();
+    upload_launch_params(&paramsData);
+    
+    // Launch CUDA kernel (reads parameters from constant memory)
     launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y);
     
     // Check if scaling is needed
