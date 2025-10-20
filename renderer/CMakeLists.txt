@@ -69,16 +69,10 @@ add_executable(viewer
     renderer.cu
     viewer.cpp)
 
-# Find TensorRT-RTX libraries - user must set TENSORRT_RTX_ROOT if not in standard location
-set(TENSORRT_RTX_ROOT "C:/ProgramData/NVIDIA Corporation/TensorRT-RTX-1.1.1.26" CACHE PATH "TensorRT-RTX installation path")
-
 target_include_directories(viewer PRIVATE 
-    ${TENSORRT_RTX_ROOT}/include
     ${CUDA_TOOLKIT_ROOT_DIR}/include
 )
 target_link_libraries(viewer PRIVATE 
-    ${TENSORRT_RTX_ROOT}/lib/tensorrt_rtx_1_1.lib
-    ${TENSORRT_RTX_ROOT}/lib/tensorrt_onnxparser_rtx_1_1.lib
     ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
     glfw
     imgui

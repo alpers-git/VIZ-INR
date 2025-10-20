@@ -20,7 +20,7 @@ public:
 
     /**
      * Constructor that loads the model from file
-     * @param modelPath Path to the model file (ONNX, checkpoint, etc.)
+     * @param modelPath Path to the model file (binary weights, checkpoint, etc.)
      */
     explicit INRModelBase(const std::string& modelPath) : model_path_(modelPath) {}
     
@@ -98,38 +98,59 @@ protected:
 };
 
 /**
- * TensorRT-based implementation of INRModelBase
- * Uses ONNX models with TensorRT for GPU acceleration
+ * Fully Connected Neural Network model for INR
+ * Loads binary weight files and performs inference
+ * Supports both CPU and CUDA execution modes
  */
-class TensorRTModel : public INRModelBase {
+class FCNNModel : public INRModelBase {
 public:
-    explicit TensorRTModel(const std::string& onnxPath, 
+    explicit FCNNModel(const std::string& binPath,
         AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)});
-    ~TensorRTModel() override;
+    ~FCNNModel() override;
 
-    bool initialize(ExecutionMode mode = ExecutionMode::CUDA) override;
+    bool initialize(ExecutionMode mode = ExecutionMode::CPU) override;
     bool isReady() const override;
     
     float evaluate(float x, float y, float z, float t) const override;
     std::vector<float> evaluateBatch(const std::vector<std::vector<float>>& coordinates) const override;
 
     AABox<float3> getBoundingBox() const override;
-
     std::string getModelInfo() const override;
-    
     ExecutionMode getExecutionMode() const override { return execution_mode_; }
 
 private:
-    // Forward declarations to avoid exposing TensorRT types in header
-    class Impl;
-    std::unique_ptr<Impl> pimpl_;
-    ExecutionMode execution_mode_ = ExecutionMode::CUDA;
+    struct Layer {
+        std::vector<float> weight;  // Row-major: [out_features, in_features]
+        std::vector<float> bias;    // [out_features]
+        int out_features;
+        int in_features;
+    };
+
+    // Model parameters
+    std::vector<float> gaussian_features_;  // [4, 128] stored row-major
+    std::vector<Layer> layers_;
+    int gauss_rows_ = 0;
+    int gauss_cols_ = 0;
+    
+    // Geometry for coordinate normalization
+    int nangles_ = 181;
+    int nrows_ = 512;
+    int ncols_ = 512;
+    float scale_lac_ = 0.1f;
+    
+    ExecutionMode execution_mode_ = ExecutionMode::CPU;
     bool ready_ = false;
+    
+    // Helper functions
+    bool loadWeights(const std::string& binPath);
+    void normalizeCoordinates(float t, float x, float y, float z, float* normalized) const;
+    float swish(float x) const;
+    void matmul(const float* input, int in_size, const Layer& layer, float* output) const;
 };
 
 /**
  * Factory function to create appropriate INR model based on file extension
- * @param modelPath Path to the model file
+ * @param modelPath Path to the model file (.bin or .pth)
  * @param bbox Bounding box for the model in 3D space
  * @return Unique pointer to INRModelBase implementation
  */

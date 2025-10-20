@@ -164,7 +164,28 @@ Viewer::Viewer(int argc, char *argv[])
         
         // Initialize the model
         if (model && model->initialize(INR::INRModelBase::ExecutionMode::CUDA)) {
-            std::cout << model->getModelInfo() << std::endl;
+            std::cout << "\n" << model->getModelInfo() << std::endl;
+            
+            // Test inference with known coordinates
+            std::cout << "\n=== Testing Inference ===" << std::endl;
+            std::cout << "Test 1: coords (t=0, z=200, y=210, x=250)" << std::endl;
+            float val1 = model->evaluate(250.0f, 210.0f, 200.0f, 0.0f);
+            std::cout << "  Predicted value: " << val1 << std::endl;
+            std::cout << "  Expected value: ~0.127" << std::endl;
+            
+            std::cout << "\nTest 2: coords (t=0, z=256, y=256, x=256) - center" << std::endl;
+            float val2 = model->evaluate(256.0f, 256.0f, 256.0f, 0.0f);
+            std::cout << "  Predicted value: " << val2 << std::endl;
+            
+            std::cout << "\nTest 3: coords (t=0, z=0, y=0, x=0) - corner" << std::endl;
+            float val3 = model->evaluate(0.0f, 0.0f, 0.0f, 0.0f);
+            std::cout << "  Predicted value: " << val3 << std::endl;
+            
+            std::cout << "\nTest 4: coords (t=90, z=200, y=210, x=250) - different time" << std::endl;
+            float val4 = model->evaluate(250.0f, 210.0f, 200.0f, 90.0f);
+            std::cout << "  Predicted value: " << val4 << std::endl;
+            
+            std::cout << "=========================\n" << std::endl;
         }
     });
 
