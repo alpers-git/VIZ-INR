@@ -125,6 +125,11 @@ void Viewer::AddArguments()
         .default_value(100.0f)
         .scan<'g', float>()
         .help("Rendering scale factor (default: 100.0)");
+    program->add_argument("-bg", "--background")
+        .nargs(3)
+        .default_value(std::vector<float>{0.0f, 0.0f, 0.0f})
+        .scan<'g', float>()
+        .help("Background color as RGB values in range [0.0, 1.0] (default: 0.0 0.0 0.0)");
     program->add_argument("--bounds")
         .nargs(6)
         .default_value(std::vector<float>{-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f})
@@ -165,27 +170,6 @@ Viewer::Viewer(int argc, char *argv[])
         // Initialize the model
         if (model && model->initialize(INR::INRModelBase::ExecutionMode::CUDA)) {
             std::cout << "\n" << model->getModelInfo() << std::endl;
-            
-            // Test inference with known coordinates
-            std::cout << "\n=== Testing Inference ===" << std::endl;
-            std::cout << "Test 1: coords (t=0, z=200, y=210, x=250)" << std::endl;
-            float val1 = model->evaluate(250.0f, 210.0f, 200.0f, 0.0f);
-            std::cout << "  Predicted value: " << val1 << std::endl;
-            std::cout << "  Expected value: ~0.127" << std::endl;
-            
-            std::cout << "\nTest 2: coords (t=0, z=256, y=256, x=256) - center" << std::endl;
-            float val2 = model->evaluate(256.0f, 256.0f, 256.0f, 0.0f);
-            std::cout << "  Predicted value: " << val2 << std::endl;
-            
-            std::cout << "\nTest 3: coords (t=0, z=0, y=0, x=0) - corner" << std::endl;
-            float val3 = model->evaluate(0.0f, 0.0f, 0.0f, 0.0f);
-            std::cout << "  Predicted value: " << val3 << std::endl;
-            
-            std::cout << "\nTest 4: coords (t=90, z=200, y=210, x=250) - different time" << std::endl;
-            float val4 = model->evaluate(250.0f, 210.0f, 200.0f, 90.0f);
-            std::cout << "  Predicted value: " << val4 << std::endl;
-            
-            std::cout << "=========================\n" << std::endl;
         }
     });
 
@@ -226,6 +210,10 @@ void Viewer::Run()
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
+    
+    // Set background color from command line arguments
+    auto bgColor = program->get<std::vector<float>>("--background");
+    renderer->backgroundColor = make_float3(bgColor[0], bgColor[1], bgColor[2]);
     
     // Load INR model weights to GPU
     std::string inr_path = program->get<std::string>("--inr");
@@ -465,6 +453,9 @@ void Viewer::DrawGUI() {
         ImGui::SameLine();
         if (ImGui::Button("-"))
             renderer->dt *= 0.9f;
+
+        // Background color picker (normalized 0-1 RGB)
+        ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
 
     }
 

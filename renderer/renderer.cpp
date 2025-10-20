@@ -167,6 +167,9 @@ void Renderer::render() {
     pimpl_->launchParams->dt.set(dt);
     pimpl_->launchParams->dt.forceUpdateGPU();
     
+    pimpl_->launchParams->backgroundColor.set(backgroundColor);
+    pimpl_->launchParams->backgroundColor.forceUpdateGPU();
+    
     // Build POD struct and upload to constant memory
     LaunchParamsData paramsData = pimpl_->launchParams->buildParamsData();
     upload_launch_params(&paramsData);

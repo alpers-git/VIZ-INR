@@ -28,6 +28,7 @@ struct LaunchParamsData {
     TransferFunction* transferFunction;
     void* inrModel;
     float* dt;
+    float3* backgroundColor;
 };
 
 /**
@@ -42,6 +43,7 @@ struct LaunchParameters {
     GPUVariable<AABox<float3>> inrBounds;
     GPUVariable<TransferFunction> transferFunction;
     GPUVariable<float> dt;  // Ray marching step size
+    GPUVariable<float3> backgroundColor;  // Scene background color (normalized RGB 0-1)
     
     // INR model stored as raw pointer since GPUVariable needs complete type
     void* inrModelHost;  // Host-side data (neural::FCNNModelDevice*)
@@ -52,6 +54,7 @@ struct LaunchParameters {
      */
     LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr) {
         dt.set(0.5f);  // Default ray marching step size
+        backgroundColor.set(make_float3(0.0f, 0.0f, 0.0f));  // Default to black
     }
     
     /**
@@ -64,6 +67,7 @@ struct LaunchParameters {
         data.transferFunction = transferFunction.getDevicePtr();
         data.inrModel = inrModelDevice;
         data.dt = dt.getDevicePtr();
+        data.backgroundColor = backgroundColor.getDevicePtr();
         return data;
     }
 };

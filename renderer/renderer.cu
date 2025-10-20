@@ -198,21 +198,10 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
-    float4 finalColor = make_float4(0.0f, 0.0f, 0.0f, 1.0f); // Default to opaque black
-
-    int tile_size = 32;
-    int tile_x = x / tile_size;
-    int tile_y = y / tile_size;
-
-    bool is_blue = (tile_x + tile_y) % 2 == 0;
-
-    if (is_blue) // Blue
-        finalColor = make_float4(0.0f, 0.0f, 1.0f, 1.0f);
-    else
-    {
-        // White tile
-        finalColor = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-    }
+    
+    // Get background color from constant memory (normalized RGB 0-1)
+    float3 bgColor = *launchParams.backgroundColor;
+    float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
 
     if (hit)
     {
