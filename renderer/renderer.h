@@ -13,11 +13,25 @@
     #define __device__
 #endif
 
+//=============================================================================
+// RENDERING STRATEGY ENUM
+//=============================================================================
+
+enum class RenderStrategy : int {
+    RAY_MARCHER = 0,
+    DELTA_TRACKER = 1
+};
+
+//=============================================================================
+// RENDERER CLASS
+//=============================================================================
 
 class Renderer {
 public:
-    Renderer(uint2 viewPortResolution, float renderScale = 1.0f);
+    Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale = 1.0f);
     ~Renderer();
+    
+    RenderStrategy getStrategy() const { return strategy_; }
 
     void render();
     void* getFramebuffer() const;
@@ -46,6 +60,7 @@ public:
 private:
     void resizeFramebuffers();
     
+    RenderStrategy strategy_;
     uint2 viewPortResolution;
     uint2 frameResolution;
     

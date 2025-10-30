@@ -138,6 +138,9 @@ void Viewer::AddArguments()
         .default_value(0.5f)
         .scan<'g', float>()
         .help("Ray step size for volume rendering (default: 0.5)");
+    program->add_argument("-m", "--mode")
+        .default_value(std::string("marcher"))
+        .help("Rendering mode: 'marcher' or 'tracker' (default: marcher)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -194,6 +197,18 @@ void Viewer::Run()
 {
     auto res = program->get<std::vector<unsigned int>>("--resolution");
     float renderScale = program->get<float>("--renscale");
+    std::string strategyStr = program->get<std::string>("--mode");
+    
+    // Parse rendering strategy
+    RenderStrategy strategy = RenderStrategy::RAY_MARCHER;  // default
+    if (strategyStr == "marcher") {
+        strategy = RenderStrategy::RAY_MARCHER;
+    } else if (strategyStr == "tracker") {
+        strategy = RenderStrategy::DELTA_TRACKER;
+    } else {
+        std::cerr << "Warning: Unknown strategy '" << strategyStr 
+                  << "', defaulting to 'marcher'" << std::endl;
+    }
 
     auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
@@ -208,9 +223,9 @@ void Viewer::Run()
     currentRenderScale = renderScale / 100.f;
     
     
-    // Create renderer with window resolution and internal framebuffer resolution
+    // Create renderer with strategy, window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
-    renderer = std::make_unique<Renderer>(windowRes, currentRenderScale);
+    renderer = std::make_unique<Renderer>(strategy, windowRes, currentRenderScale);
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);

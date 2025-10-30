@@ -3,12 +3,13 @@
 #include "mathHelpers.h"
 #include "transferFunction.h"
 #include "launchParameters.h"
+#include "renderer.h"
 
 // Simple POD struct in constant memory - contains only device pointers
 __constant__ LaunchParamsData launchParams;
 
 //=============================================================================
-// HELPER FUNCTIONS
+// SHARED HELPER FUNCTIONS
 //=============================================================================
 
 /**
@@ -22,6 +23,14 @@ __device__ float4 applyTransferFunction(float val)
     return launchParams.transferFunction->map(val);
 }
 
+//=============================================================================
+// RENDERING STRATEGY IMPLEMENTATIONS
+//=============================================================================
+
+/**
+ * @brief Ray Marcher Strategy
+ * Traditional front-to-back ray marching with uniform stepping
+ */
 __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
 {
     // Cache model pointer (done once per ray)
@@ -30,46 +39,68 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     float t = range.x;
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
-    // Adaptive step size parameters
-    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;  // More aggressive termination
-    constexpr int MAX_STEPS = 1000;  // Prevent GPU timeout with very large bounds
+    // Ray marching parameters
+    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
+    constexpr int MAX_STEPS = 1000;
     
     int step_count = 0;
     while (t < range.y && step_count < MAX_STEPS)
     {
-        // Get the sample position in world space
         float3 sample_pos = ray.origin + t * ray.direction;
-
-        // Evaluate INR model at this position (using t=0 for now, can be animated later)
         float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
         
-        // Map the scalar value to RGBA using the transfer function
         float4 sample_color = applyTransferFunction(value);
-        
-        // Scale opacity based on step size for correct density integration
         sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
-
-        // Composite using "over" operator
+        
         accumulated_color = over(accumulated_color, sample_color);
-
-        // Early termination if alpha reaches threshold
+        
         if (accumulated_color.w >= EARLY_TERMINATION_ALPHA)
         {
-            accumulated_color.w = 1.0f;  // Clamp to fully opaque
+            accumulated_color.w = 1.0f;
             break;
         }
-
+        
         t += dt;
         step_count++;
     }
-
+    
     return accumulated_color;
 }
 
+/**
+ * @brief Delta Tracking Strategy (Placeholder)
+ * Stochastic sampling with null-collision handling
+ * TODO: Implement full delta tracking with RNG
+ */
+__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
+{
+    // Placeholder: Currently just renders a test pattern
+    // Will be replaced with proper delta tracking implementation
+    
+    float t = (range.x + range.y) * 0.5f;
+    float3 sample_pos = ray.origin + t * ray.direction;
+    
+    // Simple test: color based on position
+    float3 norm_pos = normalize(sample_pos);
+    float3 color = make_float3(
+        fabsf(norm_pos.x),
+        fabsf(norm_pos.y),
+        fabsf(norm_pos.z)
+    );
+    
+    return make_float4(color.x, color.y, color.z, 0.5f);
+}
+
 //=============================================================================
-// MAIN RENDERING KERNEL
+// TEMPLATED RENDERING KERNEL
 //=============================================================================
 
+/**
+ * @brief Compile-time strategy dispatch kernel
+ * Template parameter determines which strategy function is called
+ * Zero runtime overhead - functions are inlined at compile time
+ */
+template<RenderStrategy Strategy>
 __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -78,16 +109,15 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     if (x >= width || y >= height)
         return;
 
-    // Generate ray for this pixel using the camera from constant memory
+    // Generate ray for this pixel
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
-    float2 jitter = make_float2(0.5f, 0.5f); // Center of pixel
+    float2 jitter = make_float2(0.5f, 0.5f);
 
-    // Access camera device pointer from constant memory
     const Camera &camera = *launchParams.camera;
     Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
 
-    // Cache constant memory reads (single access per thread)
+    // Cache constant memory reads
     float3 box_min = launchParams.inrBounds->min;
     float3 box_max = launchParams.inrBounds->max;
     float3 bgColor = *launchParams.backgroundColor;
@@ -100,13 +130,17 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 
     if (hit)
     {
-        // Ensure t_near is positive (ray starts from camera or box entry)
         t_near = fmaxf(t_near, 0.0f);
         
-        // Ray march through the volume
-        float4 volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
+        // COMPILE-TIME STRATEGY DISPATCH - No runtime branching!
+        float4 volume_color;
+        if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+            volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
+        } 
+        else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
+            volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far));
+        }
         
-        // Composite volume over background
         finalColor = over(volume_color, finalColor);
     }
 
@@ -148,15 +182,33 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
     dst[dst_idx + 3] = src[src_idx + 3]; // A
 }
 
-extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height)
+//=============================================================================
+// KERNEL LAUNCH FUNCTIONS
+//=============================================================================
+
+extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height);
+    // CPU-side dispatch (happens once per frame, not per pixel)
+    // Selects the appropriate template instantiation
+    RenderStrategy strat = static_cast<RenderStrategy>(strategy);
+    
+    switch (strat) {
+        case RenderStrategy::RAY_MARCHER:
+            render_kernel<RenderStrategy::RAY_MARCHER>
+                <<<grid_size, block_size>>>(framebuffer, width, height);
+            break;
+            
+        case RenderStrategy::DELTA_TRACKER:
+            render_kernel<RenderStrategy::DELTA_TRACKER>
+                <<<grid_size, block_size>>>(framebuffer, width, height);
+            break;
+    }
 
-    // Synchronize to flush printf buffer and check for errors
+    // Synchronize and check for errors
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess)
     {

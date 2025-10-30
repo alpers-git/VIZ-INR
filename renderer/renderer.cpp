@@ -29,7 +29,7 @@ namespace neural {
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy);
 extern "C" void upload_launch_params(const LaunchParamsData* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
@@ -142,7 +142,8 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(uint2 viewPortResolution, float renderScale):
+Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale):
+      strategy_(strategy),
       viewPortResolution(viewPortResolution),
       frameResolution({
           static_cast<unsigned int>(viewPortResolution.x * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f),
@@ -153,7 +154,9 @@ Renderer::Renderer(uint2 viewPortResolution, float renderScale):
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
     
-    std::cout << "Renderer initialized with RAY MARCHING" << std::endl;
+    // Log the selected strategy
+    const char* strategy_name = (strategy == RenderStrategy::RAY_MARCHER) ? "RAY MARCHER" : "DELTA TRACKER";
+    std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
     
     // Initialize camera in launch parameters and upload to GPU
     pimpl_->launchParams->camera.set(camera);
@@ -190,8 +193,9 @@ void Renderer::render() {
     LaunchParamsData paramsData = pimpl_->launchParams->buildParamsData();
     upload_launch_params(&paramsData);
     
-    // Launch CUDA kernel (reads parameters from constant memory)
-    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y);
+    // Launch CUDA kernel with strategy parameter
+    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
+                     static_cast<int>(strategy_));
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
