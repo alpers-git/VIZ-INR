@@ -29,7 +29,7 @@ namespace neural {
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy_value);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height);
 extern "C" void upload_launch_params(const LaunchParamsData* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
@@ -144,19 +144,7 @@ Renderer::Renderer(uint2 viewPortResolution, float renderScale):
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
     
-    // Initialize rendering strategy based on mode
-    switch (mode_) {
-        case RenderMode::MARCHER:
-            pimpl_->launchParams->renderStrategy = static_cast<int>(RenderMode::MARCHER);
-            std::cout << "Renderer initialized with RAY MARCHING strategy" << std::endl;
-            break;
-        case RenderMode::TRACKING:
-            pimpl_->launchParams->renderStrategy = static_cast<int>(RenderMode::TRACKING);
-            std::cout << "Renderer initialized with DELTA TRACKING strategy" << std::endl;
-            break;
-        default:
-            throw std::runtime_error("Unknown render mode");
-    }
+    std::cout << "Renderer initialized with RAY MARCHING" << std::endl;
     
     // Initialize camera in launch parameters and upload to GPU
     pimpl_->launchParams->camera.set(camera);

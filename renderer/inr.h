@@ -198,10 +198,10 @@ private:
     // Uses direct array indexing into the flat weight/bias arrays
     template<int InSize, int OutSize>
     inline void matmul(const float* input, const float* weights, const float* biases, float* output) const {
-        #pragma unroll
+        // #pragma unroll
         for (int i = 0; i < OutSize; ++i) {
             float sum = biases[i];
-            #pragma unroll
+            // #pragma unroll
             for (int j = 0; j < InSize; ++j) {
                 sum += weights[i * InSize + j] * input[j];
             }
@@ -286,7 +286,7 @@ bool FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::load
     bias_offset += kLayer0BiasSize;
     
     // Hidden layers: hidden -> hidden
-    #pragma unroll
+    // #pragma unroll
     for (int i = 0; i < NumHiddenLayers - 1; ++i) {
         file.read(reinterpret_cast<char*>(&out_features), sizeof(int));
         file.read(reinterpret_cast<char*>(&in_features), sizeof(int));
@@ -336,10 +336,10 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
     float ff[GaussCols];
     constexpr float TWO_PI = 6.28318530717958647692f;
     
-    #pragma unroll
+    // #pragma unroll
     for (int j = 0; j < GaussCols; ++j) {
         float sum = 0.0f;
-        #pragma unroll
+        // #pragma unroll
         for (int i = 0; i < InputDim; ++i) {
             sum += normalized[i] * gaussian_features_[i * GaussCols + j];
         }
@@ -348,7 +348,7 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
     
     // Concatenate cos and sin
     float encoded[kEncodedDim];
-    #pragma unroll
+    // #pragma unroll
     for (int i = 0; i < GaussCols; ++i) {
         encoded[i] = std::cos(ff[i]);
         encoded[i + GaussCols] = std::sin(ff[i]);
@@ -362,7 +362,7 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
                                     hidden0);
     
     // Apply Swish activation
-    #pragma unroll
+    // #pragma unroll
     for (int i = 0; i < HiddenDim; ++i) {
         hidden0[i] = swish(hidden0[i]);
     }
@@ -372,13 +372,13 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
     float buffer_b[HiddenDim];
     
     // Copy hidden0 to buffer_a
-    #pragma unroll
+    // #pragma unroll
     for (int i = 0; i < HiddenDim; ++i) {
         buffer_a[i] = hidden0[i];
     }
     
     // Process hidden layers - accessing flat arrays with compile-time offsets
-    #pragma unroll
+    // #pragma unroll
     for (int layer_idx = 0; layer_idx < NumHiddenLayers - 1; ++layer_idx) {
         float* input_buffer = (layer_idx % 2 == 0) ? buffer_a : buffer_b;
         float* output_buffer = (layer_idx % 2 == 0) ? buffer_b : buffer_a;
@@ -393,7 +393,7 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
                                       output_buffer);
         
         // Apply Swish activation
-        #pragma unroll
+        // #pragma unroll
         for (int i = 0; i < HiddenDim; ++i) {
             output_buffer[i] = swish(output_buffer[i]);
         }

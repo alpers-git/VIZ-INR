@@ -7,29 +7,8 @@
 // Simple POD struct in constant memory - contains only device pointers
 __constant__ LaunchParamsData launchParams;
 
-// Bring Renderer::RenderMode into scope for CUDA code
-using RenderMode = Renderer::RenderMode;
-
 //=============================================================================
-// RENDERING STRATEGY KERNELS
-// Each rendering mode has its own kernel function with matching signature:
-// float4 kernel_name(const Ray&, float dt, float2 range)
-//=============================================================================
-
-/**
- * @brief Ray marching rendering strategy
- * Traditional volume ray marching with front-to-back compositing
- */
-__device__ float4 ray_march_kernel(const Ray &ray, float dt, float2 range);
-
-/**
- * @brief Delta tracking rendering strategy
- * Stochastic sampling for unbiased rendering (to be implemented)
- */
-__device__ float4 delta_tracking_kernel(const Ray &ray, float dt, float2 range);
-
-//=============================================================================
-// HELPER FUNCTIONS (shared across all strategies)
+// HELPER FUNCTIONS
 //=============================================================================
 
 /**
@@ -88,81 +67,11 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     return accumulated_color;
 }
 
-/**
- * @brief Delta tracking rendering strategy (TEST: renders a ball)
- * 
- * This is a temporary test implementation that renders a simple sphere
- * to verify the strategy pattern switching works correctly.
- * 
- * TODO: Implement proper delta tracking algorithm with:
- * - Majorant tracking for efficient sampling
- * - Null-collision handling
- * - Random number generation (curand or custom RNG)
- */
-__device__ float4 delta_tracking_kernel(const Ray &ray, float dt, float2 range)
-{
-    // TEST: Render a sphere to verify strategy switching
-    
-    // Sphere parameters (centered at origin)
-    float3 sphere_center = make_float3(0.0f, 0.0f, 0.0f);
-    float sphere_radius = 15.0f;
-    
-    // Ray-sphere intersection
-    float3 oc = ray.origin - sphere_center;
-    float a = dot(ray.direction, ray.direction);
-    float b = 2.0f * dot(oc, ray.direction);
-    float c = dot(oc, oc) - sphere_radius * sphere_radius;
-    float discriminant = b * b - 4.0f * a * c;
-    
-    if (discriminant < 0.0f) {
-        // No intersection
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-    
-    // Find intersection point
-    float t_hit = (-b - sqrtf(discriminant)) / (2.0f * a);
-    
-    // Check if intersection is within ray range
-    if (t_hit < range.x || t_hit > range.y) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-    
-    // Calculate hit point and normal
-    float3 hit_point = ray.origin + t_hit * ray.direction;
-    float3 normal = (hit_point - sphere_center) / sphere_radius;
-    
-    // Simple shading: use normal as color (abs values for RGB)
-    float3 color = make_float3(
-        fabsf(normal.x),
-        fabsf(normal.y),
-        fabsf(normal.z)
-    );
-    
-    // Add some simple lighting
-    float3 light_dir = normalize(make_float3(1.0f, 1.0f, 1.0f));
-    float diffuse = fmaxf(0.0f, dot(normal, light_dir));
-    color = color * (0.3f + 0.7f * diffuse); // Ambient + diffuse
-    
-    // Return colored sphere with full opacity
-    return make_float4(color.x, color.y, color.z, 1.0f);
-}
-
 //=============================================================================
 // MAIN RENDERING KERNEL
 //=============================================================================
 
-//=============================================================================
-// MAIN RENDERING KERNEL (TEMPLATE SPECIALIZATION)
-//=============================================================================
-
-/**
- * @brief Templated rendering kernel - strategy selected at kernel launch time
- * 
- * By using a template parameter, we generate separate kernel instances for each
- * strategy at compile time. No runtime branching occurs within the kernel.
- */
-template<RenderMode Strategy>
-__global__ void render_kernel_templated(unsigned char *framebuffer, int width, int height)
+__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -195,30 +104,14 @@ __global__ void render_kernel_templated(unsigned char *framebuffer, int width, i
         // Ensure t_near is positive (ray starts from camera or box entry)
         t_near = fmaxf(t_near, 0.0f);
         
-        // Compile-time dispatch - no branching!
-        // The template parameter determines which function gets called
-        float4 volume_color;
-        if constexpr (Strategy == RenderMode::MARCHER) {
-            volume_color = ray_march_kernel(ray, dt, make_float2(t_near, t_far));
-        } else if constexpr (Strategy == RenderMode::TRACKING) {
-            volume_color = delta_tracking_kernel(ray, dt, make_float2(t_near, t_far));
-        }
+        // Ray march through the volume
+        float4 volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
         
         // Composite volume over background
         finalColor = over(volume_color, finalColor);
     }
 
     set_pixel(framebuffer, x, y, width, finalColor);
-}
-
-/**
- * @brief Wrapper kernel that dispatches to the correct templated version
- * This is only called once per frame, so the branch here is acceptable
- */
-__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
-{
-    // This should never be called directly - we'll use the host-side dispatcher
-    // Left here for compatibility but will be replaced by proper dispatch
 }
 
 //=============================================================================
@@ -256,26 +149,13 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
     dst[dst_idx + 3] = src[src_idx + 3]; // A
 }
 
-extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy_value)
+extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    // Dispatch to the correct templated kernel based on strategy
-    // This branch happens ONCE per frame on the CPU, not per-pixel on GPU
-    RenderMode strategy = static_cast<RenderMode>(strategy_value);
-    
-    switch (strategy) {
-        case RenderMode::MARCHER:
-            render_kernel_templated<RenderMode::MARCHER>
-                <<<grid_size, block_size>>>(framebuffer, width, height);
-            break;
-        case RenderMode::TRACKING:
-            render_kernel_templated<RenderMode::TRACKING>
-                <<<grid_size, block_size>>>(framebuffer, width, height);
-            break;
-    }
+    render_kernel<<<grid_size, block_size>>>(framebuffer, width, height);
 
     // Synchronize to flush printf buffer and check for errors
     cudaError_t err = cudaDeviceSynchronize();

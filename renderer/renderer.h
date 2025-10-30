@@ -13,32 +13,11 @@
     #define __device__
 #endif
 
-struct Ray{
-    float3 origin;
-    float3 direction;
-    float2 range;
-    float t;
-    
-    __host__ __device__ Ray() : origin({0.0f, 0.0f, 0.0f}), 
-                                 direction({0.0f, 0.0f, 1.0f}), 
-                                 range({0.0f, 1e10f}), 
-                                 t(0.0f) {}
-    
-    __host__ __device__ Ray(float3 orig, float3 dir, float2 rng = {0.0f, 1e10f}) 
-        : origin(orig), direction(dir), range(rng), t(0.0f) {}
-};
 
 class Renderer {
 public:
-    enum class RenderMode {
-        MARCHER,
-        TRACKING
-    };
-    
-    Renderer(RenderMode mode, uint2 viewPortResolution, float renderScale = 1.0f);
+    Renderer(uint2 viewPortResolution, float renderScale = 1.0f);
     ~Renderer();
-
-    RenderMode getRenderMode() const { return mode_; }
 
     void render();
     void* getFramebuffer() const;
@@ -73,6 +52,4 @@ private:
     // Forward declaration for CUDA implementation
     struct Impl;
     std::unique_ptr<Impl> pimpl_;
-
-    RenderMode mode_;
 };

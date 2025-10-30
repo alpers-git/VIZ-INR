@@ -8,6 +8,22 @@
  * @param dst Destination color (background)
  * @return Composited color (float4)
  */
+
+ struct Ray{
+    float3 origin;
+    float3 direction;
+    float2 range;
+    float t;
+    
+    __host__ __device__ Ray() : origin({0.0f, 0.0f, 0.0f}), 
+                                 direction({0.0f, 0.0f, 1.0f}), 
+                                 range({0.0f, 1e10f}), 
+                                 t(0.0f) {}
+    
+    __host__ __device__ Ray(float3 orig, float3 dir, float2 rng = {0.0f, 1e10f}) 
+        : origin(orig), direction(dir), range(rng), t(0.0f) {}
+};
+
 inline __device__ float3 over(float3 Cin, float3 Cx, float Ain, float Ax)
 {
     return Cin + Cx * Ax * (1.f - Ain);

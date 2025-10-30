@@ -10,13 +10,6 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 # CUDA configuration
 set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6" CACHE PATH "CUDA installation path")
 
-# Set CUDA architecture for your specific GPU (compile for only ONE to speed up builds)
-# Adjust based on your GPU: 75 (RTX 20-series), 86 (RTX 30-series), 89 (RTX 40-series)
-set(CMAKE_CUDA_ARCHITECTURES "86" CACHE STRING "CUDA architecture to compile for")
-
-# Enable separable compilation for faster incremental builds
-set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
-
 # Add argparse header-only library
 add_subdirectory(submodules/argparse)
 
@@ -75,8 +68,7 @@ add_executable(viewer
     renderer.h
     renderer.cpp
     renderer.cu
-    viewer.cpp
-    ../macrocell.cu)
+    viewer.cpp)
 
 target_include_directories(viewer PRIVATE 
     ${CUDA_TOOLKIT_ROOT_DIR}/include
@@ -92,16 +84,3 @@ target_link_libraries(viewer PRIVATE
 
 target_compile_definitions(viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
-
-# CUDA-specific compilation options for faster builds
-set_target_properties(viewer PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
-)
-
-# Reduce CUDA compilation time
-target_compile_options(viewer PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:
-        --use_fast_math          # Enable fast math for performance
-        --expt-relaxed-constexpr # Faster constexpr compilation
-    >
-)

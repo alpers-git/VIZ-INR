@@ -1,4 +1,4 @@
-// Transfer function widget - must be included first to avoid OpenGL conflicts
+﻿// Transfer function widget - must be included first to avoid OpenGL conflicts
 #include "transfer_function_widget.h"
 
 #include <argparse/argparse.hpp>
@@ -82,9 +82,7 @@ private:
     void DestroyImGuiFrame();
 
     void AddArguments();
-    Renderer::RenderMode getRenderModeFromString(const std::string& modeStr);
     
-
     struct
     {
         const float kbd_rotate_degrees = 100.f;
@@ -136,9 +134,6 @@ void Viewer::AddArguments()
         .default_value(std::vector<float>{-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f})
         .scan<'g', float>()
         .help("Bounding box for the INR model in format: minX minY minZ maxX maxY maxZ (default: -1 -1 -1 1 1 1)");
-    program->add_argument("-m", "--renmode")
-        .default_value(std::string("marcher"))
-        .help("Rendering mode: 'marcher' or 'tracking'");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -191,22 +186,10 @@ Viewer::~Viewer()
     glfw->destroyWindow();
 }
 
-Renderer::RenderMode Viewer::getRenderModeFromString(const std::string& modeStr) {
-    if (modeStr == "marcher") {
-        return Renderer::RenderMode::MARCHER;
-    } else if (modeStr == "tracking") {
-        return Renderer::RenderMode::TRACKING;
-    } else {
-        std::cerr << "Unknown render mode: " << modeStr << ". Defaulting to 'marcher'." << std::endl;
-        return Renderer::RenderMode::MARCHER;
-    }
-}
-
 void Viewer::Run()
 {
     auto res = program->get<std::vector<unsigned int>>("--resolution");
     float renderScale = program->get<float>("--renscale");
-    std::string renderMode = program->get<std::string>("--renmode");
 
     auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
@@ -223,7 +206,7 @@ void Viewer::Run()
     
     // Create renderer with window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
-    renderer = std::make_unique<Renderer>(getRenderModeFromString(renderMode), windowRes, currentRenderScale);
+    renderer = std::make_unique<Renderer>(windowRes, currentRenderScale);
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
@@ -460,7 +443,7 @@ void Viewer::DrawGUI() {
         //Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
         ImGui::InputFloat("Ray Step Size", &renderer->dt);
         ImGui::SameLine();
-        if (ImGui::Button("Reset"))
+        if (ImGui::Button("Reset##99"))
             renderer->dt = 0.5f;
 
         ImGui::SameLine();
