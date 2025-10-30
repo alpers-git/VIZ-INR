@@ -6,6 +6,9 @@
 #include "transferFunction.h"
 #include "gpuVariable.h"
 
+// Forward declaration - avoid circular dependency
+class Renderer;
+
 // Forward declaration for host code, full definition in CUDA files
 namespace neural {
     struct FCNNModelDevice;
@@ -29,6 +32,9 @@ struct LaunchParamsData {
     void* inrModel;
     float* dt;
     float3* backgroundColor;
+    
+    // Rendering strategy type (stored as int to avoid enum include issues)
+    int renderStrategy;
 };
 
 /**
@@ -49,10 +55,14 @@ struct LaunchParameters {
     void* inrModelHost;  // Host-side data (neural::FCNNModelDevice*)
     void* inrModelDevice;  // Device-side pointer (neural::FCNNModelDevice*)
     
+    // Rendering strategy type (stored as int)
+    int renderStrategy;
+    
     /**
      * @brief Default constructor - variables auto-allocate on construction
      */
-    LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr) {
+    LaunchParameters() : inrModelHost(nullptr), inrModelDevice(nullptr), 
+                         renderStrategy(0) {  // 0 = MARCHER by default
         dt.set(0.5f);  // Default ray marching step size
         backgroundColor.set(make_float3(0.0f, 0.0f, 0.0f));  // Default to black
     }
@@ -68,6 +78,7 @@ struct LaunchParameters {
         data.inrModel = inrModelDevice;
         data.dt = dt.getDevicePtr();
         data.backgroundColor = backgroundColor.getDevicePtr();
+        data.renderStrategy = renderStrategy;
         return data;
     }
 };

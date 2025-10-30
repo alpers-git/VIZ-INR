@@ -28,12 +28,17 @@ struct Ray{
         : origin(orig), direction(dir), range(rng), t(0.0f) {}
 };
 
-
-
 class Renderer {
 public:
-    Renderer(uint2 viewPortResolution, float renderScale = 1.0f);
+    enum class RenderMode {
+        MARCHER,
+        TRACKING
+    };
+    
+    Renderer(RenderMode mode, uint2 viewPortResolution, float renderScale = 1.0f);
     ~Renderer();
+
+    RenderMode getRenderMode() const { return mode_; }
 
     void render();
     void* getFramebuffer() const;
@@ -68,4 +73,6 @@ private:
     // Forward declaration for CUDA implementation
     struct Impl;
     std::unique_ptr<Impl> pimpl_;
+
+    RenderMode mode_;
 };

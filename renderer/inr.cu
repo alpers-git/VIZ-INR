@@ -4,14 +4,14 @@
 #include <iostream>
 #include <vector>
 
-// Macro for CUDA error checking
+// Macro for CUDA error checking (non-throwing version for extern C functions)
 #define CUDA_CHECK(call) \
     do { \
         cudaError_t error = call; \
         if (error != cudaSuccess) { \
             std::cerr << "CUDA error at " << __FILE__ << ":" << __LINE__ << ": " \
                       << cudaGetErrorString(error) << std::endl; \
-            throw std::runtime_error(cudaGetErrorString(error)); \
+            return nullptr; \
         } \
     } while(0)
 

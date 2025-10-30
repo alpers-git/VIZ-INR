@@ -82,6 +82,7 @@ private:
     void DestroyImGuiFrame();
 
     void AddArguments();
+    Renderer::RenderMode getRenderModeFromString(const std::string& modeStr);
     
 
     struct
@@ -135,6 +136,9 @@ void Viewer::AddArguments()
         .default_value(std::vector<float>{-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f})
         .scan<'g', float>()
         .help("Bounding box for the INR model in format: minX minY minZ maxX maxY maxZ (default: -1 -1 -1 1 1 1)");
+    program->add_argument("-m", "--renmode")
+        .default_value(std::string("marcher"))
+        .help("Rendering mode: 'marcher' or 'tracking'");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -187,10 +191,22 @@ Viewer::~Viewer()
     glfw->destroyWindow();
 }
 
+Renderer::RenderMode Viewer::getRenderModeFromString(const std::string& modeStr) {
+    if (modeStr == "marcher") {
+        return Renderer::RenderMode::MARCHER;
+    } else if (modeStr == "tracking") {
+        return Renderer::RenderMode::TRACKING;
+    } else {
+        std::cerr << "Unknown render mode: " << modeStr << ". Defaulting to 'marcher'." << std::endl;
+        return Renderer::RenderMode::MARCHER;
+    }
+}
+
 void Viewer::Run()
 {
     auto res = program->get<std::vector<unsigned int>>("--resolution");
     float renderScale = program->get<float>("--renscale");
+    std::string renderMode = program->get<std::string>("--renmode");
 
     auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
@@ -204,9 +220,10 @@ void Viewer::Run()
     // Store the initial render scale
     currentRenderScale = renderScale / 100.f;
     
+    
     // Create renderer with window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
-    renderer = std::make_unique<Renderer>(windowRes, currentRenderScale);
+    renderer = std::make_unique<Renderer>(getRenderModeFromString(renderMode), windowRes, currentRenderScale);
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
