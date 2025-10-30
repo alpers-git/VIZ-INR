@@ -31,10 +31,11 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
     // Adaptive step size parameters
-    constexpr float MIN_DENSITY_THRESHOLD = 0.01f;  // Skip near-empty regions
     constexpr float EARLY_TERMINATION_ALPHA = 0.98f;  // More aggressive termination
+    constexpr int MAX_STEPS = 1000;  // Prevent GPU timeout with very large bounds
     
-    while (t < range.y)
+    int step_count = 0;
+    while (t < range.y && step_count < MAX_STEPS)
     {
         // Get the sample position in world space
         float3 sample_pos = ray.origin + t * ray.direction;
@@ -42,9 +43,6 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         // Evaluate INR model at this position (using t=0 for now, can be animated later)
         float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
         
-        // Clamp value to [0, 1] for transfer function
-        // value = fminf(fmaxf(value, 0.0f), 1.0f);
-
         // Map the scalar value to RGBA using the transfer function
         float4 sample_color = applyTransferFunction(value);
         
@@ -62,6 +60,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         }
 
         t += dt;
+        step_count++;
     }
 
     return accumulated_color;

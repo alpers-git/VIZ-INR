@@ -114,7 +114,7 @@ void Viewer::AddArguments()
     // For example, you could add options for window size, title, etc.
     program->add_argument("-i", "--inr")
         .required()
-        .help("Path to the INR model file to load (ONNX)");
+        .help("Path to the INR model file to load");
     program->add_argument("-r", "--resolution")
         .nargs(2)
         .default_value(std::vector<unsigned int>{1024, 1024})
@@ -134,6 +134,10 @@ void Viewer::AddArguments()
         .default_value(std::vector<float>{-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f})
         .scan<'g', float>()
         .help("Bounding box for the INR model in format: minX minY minZ maxX maxY maxZ (default: -1 -1 -1 1 1 1)");
+    program->add_argument("-dt")
+        .default_value(0.5f)
+        .scan<'g', float>()
+        .help("Ray step size for volume rendering (default: 0.5)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -214,6 +218,7 @@ void Viewer::Run()
     // Set background color from command line arguments
     auto bgColor = program->get<std::vector<float>>("--background");
     renderer->backgroundColor = make_float3(bgColor[0], bgColor[1], bgColor[2]);
+    renderer->dt = program->get<float>("-dt");
     
     // Load INR model weights to GPU
     std::string inr_path = program->get<std::string>("--inr");

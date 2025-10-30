@@ -102,8 +102,11 @@ struct Renderer::Impl {
         // Reallocate render framebuffer if needed
         if (render_changed) {
             if (d_render_framebuffer) {
+                std::cout << "  Freeing old render framebuffer" << std::endl;
                 CUDA_CHECK(cudaFree(d_render_framebuffer));
+                d_render_framebuffer = nullptr;
             }
+            std::cout << "  Allocating render framebuffer: " << new_render_size << " bytes" << std::endl;
             CUDA_CHECK(cudaMalloc(&d_render_framebuffer, new_render_size));
             current_render_resolution = renderRes;
             render_framebuffer_size = new_render_size;
@@ -115,16 +118,22 @@ struct Renderer::Impl {
         // Reallocate display framebuffer if needed
         if (display_changed) {
             if (d_display_framebuffer) {
+                std::cout << "  Freeing old display framebuffer" << std::endl;
                 CUDA_CHECK(cudaFree(d_display_framebuffer));
+                d_display_framebuffer = nullptr;
             }
             if (h_display_framebuffer) {
+                std::cout << "  Freeing old host framebuffer" << std::endl;
                 CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
+                h_display_framebuffer = nullptr;
             }
             
             // Use cudaMalloc for device memory (global memory accessible by all threads)
+            std::cout << "  Allocating display framebuffer: " << new_display_size << " bytes" << std::endl;
             CUDA_CHECK(cudaMalloc(&d_display_framebuffer, new_display_size));
             
             // Use cudaMallocHost for pinned host memory (faster DMA transfers)
+            std::cout << "  Allocating host framebuffer: " << new_display_size << " bytes" << std::endl;
             CUDA_CHECK(cudaMallocHost(&h_display_framebuffer, new_display_size));
             
             current_display_resolution = displayRes;
