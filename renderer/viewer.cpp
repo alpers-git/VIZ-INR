@@ -1,4 +1,4 @@
-﻿// Transfer function widget - must be included first to avoid OpenGL conflicts
+// Transfer function widget - must be included first to avoid OpenGL conflicts
 #include "transfer_function_widget.h"
 
 #include <argparse/argparse.hpp>
