@@ -3,8 +3,11 @@
 #include <vector_types.h>
 #include <vector_functions.h>
 
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__host__)
     #define __host__
+#endif
+
+#if !defined(__CUDACC__) && !defined(__device__)
     #define __device__
 #endif
 

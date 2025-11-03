@@ -26,7 +26,6 @@ set_property(TARGET glfw PROPERTY FOLDER "submodules/glfw" )
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/submodules/imgui")
 add_library(imgui STATIC
     ${IMGUI_DIR}/imgui.cpp
-    ${IMGUI_DIR}/imgui_demo.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
     ${IMGUI_DIR}/imgui_widgets.cpp
@@ -68,6 +67,8 @@ add_executable(viewer
     renderer.h
     renderer.cpp
     renderer.cu
+    macrocell_grid.cuh
+    macrocell_grid.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 

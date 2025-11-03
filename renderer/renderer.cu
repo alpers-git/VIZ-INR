@@ -41,7 +41,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     
     // Ray marching parameters
     constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-    constexpr int MAX_STEPS = 1000;
+    constexpr int MAX_STEPS = 10;
     
     int step_count = 0;
     while (t < range.y && step_count < MAX_STEPS)

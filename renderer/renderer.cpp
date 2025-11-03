@@ -2,6 +2,7 @@
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "inr.h"
+#include "macrocell_grid.cuh"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -12,10 +13,24 @@
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
 
-// External C function from macrocell.cu
+// External C functions from macrocell_grid.cpp
 namespace neural {
     struct FCNNModelDevice;
 }
+
+extern "C" void allocate_macrocell_grid(
+    MacrocellGrid* h_grid,
+    uint3 dims,
+    AABox<float3> bounds);
+
+extern "C" void compute_macrocell_grid_optimized(
+    MacrocellGrid* h_grid,
+    neural::FCNNModelDevice* d_model,
+    float time);
+
+extern "C" void print_macrocell_grid_stats(MacrocellGrid* h_grid);
+
+extern "C" void free_macrocell_grid(MacrocellGrid* h_grid);
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -44,6 +59,9 @@ struct Renderer::Impl {
     // Launch parameters (GPU global memory)
     std::unique_ptr<LaunchParameters> launchParams;
     
+    // Macrocell grid for delta tracking
+    MacrocellGrid* macrocellGrid;
+    
     // Current allocated sizes
     uint2 current_render_resolution;
     uint2 current_display_resolution;
@@ -53,6 +71,7 @@ struct Renderer::Impl {
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
+             macrocellGrid(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -77,6 +96,11 @@ struct Renderer::Impl {
         if (h_display_framebuffer) {
             CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
             h_display_framebuffer = nullptr;
+        }
+        if (macrocellGrid) {
+            free_macrocell_grid(macrocellGrid);
+            delete macrocellGrid;
+            macrocellGrid = nullptr;
         }
         
         // LaunchParameters cleanup handled by unique_ptr
@@ -328,4 +352,29 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     // Store device pointer in launch parameters
     pimpl_->launchParams->inrModelDevice = reinterpret_cast<void*>(d_model);
     pimpl_->launchParams->inrModelHost = nullptr;  // Not needed for now
+    
+    // Initialize macrocell grid if using delta tracker
+    if (strategy_ == RenderStrategy::DELTA_TRACKER) {
+        std::cout << "\nDELTA TRACKER mode: Initializing macrocell grid..." << std::endl;
+        
+        // Get the INR bounds (should have been set before calling loadINRModel)
+        const AABox<float3>& bounds = pimpl_->launchParams->inrBounds.get();
+        
+        // Create macrocell grid with 5x5x5 resolution
+        uint3 gridDims = make_uint3(5, 5, 5);
+        
+        // Allocate grid structure
+        pimpl_->macrocellGrid = new MacrocellGrid();
+        allocate_macrocell_grid(pimpl_->macrocellGrid, gridDims, bounds);
+        
+        // Compute min/max values
+        neural::FCNNModelDevice* d_model_ptr = reinterpret_cast<neural::FCNNModelDevice*>(d_model);
+        compute_macrocell_grid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
+        
+        // Print statistics
+        print_macrocell_grid_stats(pimpl_->macrocellGrid);
+        
+        std::cout << "\nDone" << std::endl;
+        exit(0);
+    }
 }
