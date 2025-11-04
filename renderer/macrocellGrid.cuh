@@ -33,10 +33,18 @@ struct MacrocellGrid {
     }
     
     /**
-     * @brief Get min/max values for a macrocell
+     * @brief Get min/max values for a macrocell (with bounds checking)
      */
     __device__ inline float2 getMinMax(int x, int y, int z) const {
         if (d_minmax == nullptr) return make_float2(0.0f, 0.0f);
+        
+        // Safe bounds checking
+        if (x < 0 || x >= (int)dims.x || 
+            y < 0 || y >= (int)dims.y || 
+            z < 0 || z >= (int)dims.z) {
+            return make_float2(0.0f, 0.0f);
+        }
+        
         return d_minmax[getIndex(x, y, z)];
     }
     
@@ -79,7 +87,7 @@ struct MacrocellGrid {
  * @param time Time coordinate for 4D evaluation
  */
 template<typename INRModel>
-__global__ void compute_macrocell_grid_kernel(
+__global__ void compute_macrocellGrid_kernel(
     MacrocellGrid grid,
     INRModel* model,
     float time)
@@ -148,7 +156,7 @@ __global__ void compute_macrocell_grid_kernel(
  * @param time Time coordinate
  */
 template<typename INRModel>
-__global__ void compute_macrocell_grid_shared_kernel(
+__global__ void compute_macrocellGrid_shared_kernel(
     MacrocellGrid grid,
     INRModel* model,
     float time)

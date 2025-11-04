@@ -67,8 +67,8 @@ add_executable(viewer
     renderer.h
     renderer.cpp
     renderer.cu
-    macrocell_grid.cuh
-    macrocell_grid.cu
+    macrocellGrid.cuh
+    macrocellGrid.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 

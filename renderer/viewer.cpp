@@ -141,6 +141,10 @@ void Viewer::AddArguments()
     program->add_argument("-m", "--mode")
         .default_value(std::string("marcher"))
         .help("Rendering mode: 'marcher' or 'tracker' (default: marcher)");
+    program->add_argument("-mc", "--macrocells")
+        .default_value(std::vector<unsigned int>{16,16,16})
+        .scan<'u', unsigned int>()
+        .help("Number of macrocells in the grid (default: 16 16 16)");
 }
 
 Viewer::Viewer(int argc, char *argv[])

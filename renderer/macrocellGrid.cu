@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 #include <iostream>
-#include "macrocell_grid.cuh"
+#include "macrocellGrid.cuh"
 #include "INR/fcnn_model.cuh"
 
 //=============================================================================
@@ -22,7 +22,7 @@
 /**
  * @brief Allocate and initialize macrocell grid on device
  */
-extern "C" void allocate_macrocell_grid(
+extern "C" void allocate_macrocellGrid(
     MacrocellGrid* h_grid,
     uint3 dims,
     AABox<float3> bounds) noexcept
@@ -56,7 +56,7 @@ extern "C" void allocate_macrocell_grid(
  * Better for larger grids. Uses shared memory to cache vertex values.
  * Processes 4x4x4 cell blocks (64 cells per block).
  */
-extern "C" void compute_macrocell_grid_optimized(
+extern "C" void compute_macrocellGrid_optimized(
     MacrocellGrid* h_grid,
     neural::FCNNModelDevice* d_model,
     float time) noexcept
@@ -78,7 +78,7 @@ extern "C" void compute_macrocell_grid_optimized(
     size_t shared_mem_bytes = 5 * 5 * 5 * sizeof(float);
     
     // Launch kernel
-    compute_macrocell_grid_shared_kernel<neural::FCNNModelDevice>
+    compute_macrocellGrid_shared_kernel<neural::FCNNModelDevice>
         <<<grid_size, block_size, shared_mem_bytes>>>(*h_grid, d_model, time);
     
     // Synchronize and check for errors
@@ -95,7 +95,7 @@ extern "C" void compute_macrocell_grid_optimized(
 /**
  * @brief Free macrocell grid device memory
  */
-extern "C" void free_macrocell_grid(MacrocellGrid* h_grid) noexcept
+extern "C" void free_macrocellGrid(MacrocellGrid* h_grid) noexcept
 {
     if (h_grid && h_grid->d_minmax) {
         CUDA_CHECK(cudaFree(h_grid->d_minmax));
@@ -106,7 +106,7 @@ extern "C" void free_macrocell_grid(MacrocellGrid* h_grid) noexcept
 /**
  * @brief Download macrocell grid min/max values to host for inspection
  */
-extern "C" void download_macrocell_grid(
+extern "C" void download_macrocellGrid(
     MacrocellGrid* h_grid,
     float2* h_minmax) noexcept
 {
@@ -119,12 +119,12 @@ extern "C" void download_macrocell_grid(
 /**
  * @brief Print statistics about computed macrocell grid
  */
-extern "C" void print_macrocell_grid_stats(MacrocellGrid* h_grid) noexcept
+extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid) noexcept
 {
     size_t num_cells = static_cast<size_t>(h_grid->dims.x) * h_grid->dims.y * h_grid->dims.z;
     float2* h_minmax = new float2[num_cells];
     
-    download_macrocell_grid(h_grid, h_minmax);
+    download_macrocellGrid(h_grid, h_minmax);
     
     float global_min = h_minmax[0].x;
     float global_max = h_minmax[0].y;

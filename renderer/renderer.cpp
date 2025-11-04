@@ -2,7 +2,7 @@
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "inr.h"
-#include "macrocell_grid.cuh"
+#include "macrocellGrid.cuh"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -13,24 +13,24 @@
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
 
-// External C functions from macrocell_grid.cpp
+// External C functions from macrocellGrid.cpp
 namespace neural {
     struct FCNNModelDevice;
 }
 
-extern "C" void allocate_macrocell_grid(
+extern "C" void allocate_macrocellGrid(
     MacrocellGrid* h_grid,
     uint3 dims,
     AABox<float3> bounds);
 
-extern "C" void compute_macrocell_grid_optimized(
+extern "C" void compute_macrocellGrid_optimized(
     MacrocellGrid* h_grid,
     neural::FCNNModelDevice* d_model,
     float time);
 
-extern "C" void print_macrocell_grid_stats(MacrocellGrid* h_grid);
+extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid);
 
-extern "C" void free_macrocell_grid(MacrocellGrid* h_grid);
+extern "C" void free_macrocellGrid(MacrocellGrid* h_grid);
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -49,6 +49,8 @@ extern "C" void upload_launch_params(const LaunchParamsData* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
+extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int width, int height,
+                                                MacrocellGrid* grid);
 
 struct Renderer::Impl {
     // Device global memory pointers - accessed by multiple CUDA threads
@@ -61,6 +63,7 @@ struct Renderer::Impl {
     
     // Macrocell grid for delta tracking
     MacrocellGrid* macrocellGrid;
+    bool visualizeMacrocellGrid;
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -72,6 +75,7 @@ struct Renderer::Impl {
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
              macrocellGrid(nullptr),
+             visualizeMacrocellGrid(false),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -98,7 +102,7 @@ struct Renderer::Impl {
             h_display_framebuffer = nullptr;
         }
         if (macrocellGrid) {
-            free_macrocell_grid(macrocellGrid);
+            free_macrocellGrid(macrocellGrid);
             delete macrocellGrid;
             macrocellGrid = nullptr;
         }
@@ -173,7 +177,7 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
           static_cast<unsigned int>(viewPortResolution.x * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f),
           static_cast<unsigned int>(viewPortResolution.y * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f)
       }),
-      camera(make_float3(0.0f, 0.0f, 50.0f),   // position
+      camera(make_float3(0.0f, 0.0f, 10.0f),   // position
              make_float3(0.0f, 0.0f, 0.0f),    // gaze target
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
@@ -217,9 +221,15 @@ void Renderer::render() {
     LaunchParamsData paramsData = pimpl_->launchParams->buildParamsData();
     upload_launch_params(&paramsData);
     
-    // Launch CUDA kernel with strategy parameter
-    launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                     static_cast<int>(strategy_));
+    // Visualize macrocell grid if available and enabled
+    if (pimpl_->visualizeMacrocellGrid && pimpl_->macrocellGrid) {
+        launch_visualize_macrocellGrid(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y,
+                                       pimpl_->macrocellGrid);
+    } else {
+        // Launch CUDA kernel with strategy parameter
+        launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
+                         static_cast<int>(strategy_));
+    }
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -361,20 +371,22 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
         const AABox<float3>& bounds = pimpl_->launchParams->inrBounds.get();
         
         // Create macrocell grid with 5x5x5 resolution
-        uint3 gridDims = make_uint3(5, 5, 5);
+        uint3 gridDims = make_uint3(15, 15, 15);
         
         // Allocate grid structure
         pimpl_->macrocellGrid = new MacrocellGrid();
-        allocate_macrocell_grid(pimpl_->macrocellGrid, gridDims, bounds);
+        allocate_macrocellGrid(pimpl_->macrocellGrid, gridDims, bounds);
         
         // Compute min/max values
         neural::FCNNModelDevice* d_model_ptr = reinterpret_cast<neural::FCNNModelDevice*>(d_model);
-        compute_macrocell_grid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
+        compute_macrocellGrid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
         
         // Print statistics
-        print_macrocell_grid_stats(pimpl_->macrocellGrid);
+        print_macrocellGrid_stats(pimpl_->macrocellGrid);
         
-        std::cout << "\nDone" << std::endl;
-        exit(0);
+        // Flag that we have a macrocell grid to visualize
+        pimpl_->visualizeMacrocellGrid = true;
+        
+        std::cout << "\nMacrocell grid ready for visualization" << std::endl;
     }
 }

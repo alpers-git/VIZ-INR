@@ -4,6 +4,7 @@
 #include "transferFunction.h"
 #include "launchParameters.h"
 #include "renderer.h"
+#include "macrocellGrid.cuh"
 
 // Simple POD struct in constant memory - contains only device pointers
 __constant__ LaunchParamsData launchParams;
@@ -94,6 +95,94 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
 //=============================================================================
 // TEMPLATED RENDERING KERNEL
 //=============================================================================
+
+/**
+ * @brief Visualize macrocell grid maximum values using transfer function
+ * Uses ray marching through the macrocell grid, sampling each cell's max value
+ */
+__global__ void visualize_macrocellGrid_kernel(
+    unsigned char *framebuffer, int width, int height,
+    MacrocellGrid grid)  // Pass by value!
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= width || y >= height || !grid.d_minmax)
+        return;
+
+    // Generate ray for this pixel
+    uint2 pixel_id = make_uint2(x, y);
+    uint2 resolution = make_uint2(width, height);
+    float2 jitter = make_float2(0.5f, 0.5f);
+
+    const Camera &camera = *launchParams.camera;
+    Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
+
+    // Get box bounds
+    float3 box_min = launchParams.inrBounds->min;
+    float3 box_max = launchParams.inrBounds->max;
+    float3 bgColor = *launchParams.backgroundColor;
+    float dt = *launchParams.dt;
+
+    float t_near, t_far;
+    bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
+    
+    float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+
+    if (hit)
+    {
+        t_near = fmaxf(t_near, 0.0f);
+        
+        // Ray march through the grid, sampling macrocell max values
+        float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
+        constexpr int MAX_STEPS = 32;
+        
+        int step_count = 0;
+        float t = t_near;
+        
+        while (t < t_far && step_count < MAX_STEPS && accumulated_color.w < EARLY_TERMINATION_ALPHA)
+        {
+            float3 sample_pos = ray.origin + t * ray.direction;
+            
+            // Determine which macrocell contains this position
+            int3 cell_idx;
+            cell_idx.x = (int)((sample_pos.x - grid.bounds.min.x) / grid.cellSize.x);
+            cell_idx.y = (int)((sample_pos.y - grid.bounds.min.y) / grid.cellSize.y);
+            cell_idx.z = (int)((sample_pos.z - grid.bounds.min.z) / grid.cellSize.z);
+            
+            // Clamp to grid bounds (safe access)
+            cell_idx.x = max(min(cell_idx.x, (int)grid.dims.x - 1), 0);
+            cell_idx.y = max(min(cell_idx.y, (int)grid.dims.y - 1), 0);
+            cell_idx.z = max(min(cell_idx.z, (int)grid.dims.z - 1), 0);
+            
+            // Get index into device array
+            int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
+            
+            // Safely access device memory
+            float2 minmax = grid.d_minmax[linear_idx];
+            
+            // Use max value for visualization
+            float value = minmax.y;
+            
+            // Map through transfer function
+            float4 sample_color = applyTransferFunction(value);
+            
+            // Apply opacity
+            sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
+            
+            // Front-to-back compositing
+            accumulated_color = over(accumulated_color, sample_color);
+            
+            t += dt;
+            step_count++;
+        }
+        
+        finalColor = over(accumulated_color, finalColor);
+    }
+
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
 
 /**
  * @brief Compile-time strategy dispatch kernel
@@ -233,4 +322,25 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
     scale_framebuffer_kernel<<<grid_size, block_size>>>(src, dst,
                                                         src_width, src_height,
                                                         dst_width, dst_height);
+}
+
+/**
+ * @brief Visualize macrocell grid by rendering max values with transfer function
+ */
+extern "C" void launch_visualize_macrocellGrid(unsigned char *framebuffer, int width, int height,
+                                                MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    // Pass grid by value (dereference the pointer)
+    visualize_macrocellGrid_kernel<<<grid_size, block_size>>>(framebuffer, width, height, *grid);
+
+    // Synchronize and check for errors
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess)
+    {
+        printf("CUDA Error after visualize_macrocellGrid_kernel: %s\n", cudaGetErrorString(err));
+    }
 }
