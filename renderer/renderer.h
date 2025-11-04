@@ -59,6 +59,7 @@ public:
 
 private:
     void resizeFramebuffers();
+    void initializeMacrocellGrid(void* d_model);
     
     RenderStrategy strategy_;
     uint2 viewPortResolution;

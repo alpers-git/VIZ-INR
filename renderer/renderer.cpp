@@ -14,10 +14,6 @@ extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
 
 // External C functions from macrocellGrid.cpp
-namespace neural {
-    struct FCNNModelDevice;
-}
-
 extern "C" void allocate_macrocellGrid(
     MacrocellGrid* h_grid,
     uint3 dims,
@@ -31,6 +27,11 @@ extern "C" void compute_macrocellGrid_optimized(
 extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid);
 
 extern "C" void free_macrocellGrid(MacrocellGrid* h_grid);
+
+// Forward declaration for neural model
+namespace neural {
+    struct FCNNModelDevice;
+}
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -61,7 +62,7 @@ struct Renderer::Impl {
     // Launch parameters (GPU global memory)
     std::unique_ptr<LaunchParameters> launchParams;
     
-    // Macrocell grid for delta tracking
+    // Macrocell grid for delta tracking (POD struct, no builder)
     MacrocellGrid* macrocellGrid;
     bool visualizeMacrocellGrid;
     
@@ -365,28 +366,32 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     
     // Initialize macrocell grid if using delta tracker
     if (strategy_ == RenderStrategy::DELTA_TRACKER) {
-        std::cout << "\nDELTA TRACKER mode: Initializing macrocell grid..." << std::endl;
-        
-        // Get the INR bounds (should have been set before calling loadINRModel)
-        const AABox<float3>& bounds = pimpl_->launchParams->inrBounds.get();
-        
-        // Create macrocell grid with 5x5x5 resolution
-        uint3 gridDims = make_uint3(15, 15, 15);
-        
-        // Allocate grid structure
-        pimpl_->macrocellGrid = new MacrocellGrid();
-        allocate_macrocellGrid(pimpl_->macrocellGrid, gridDims, bounds);
-        
-        // Compute min/max values
-        neural::FCNNModelDevice* d_model_ptr = reinterpret_cast<neural::FCNNModelDevice*>(d_model);
-        compute_macrocellGrid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
-        
-        // Print statistics
-        print_macrocellGrid_stats(pimpl_->macrocellGrid);
-        
-        // Flag that we have a macrocell grid to visualize
-        pimpl_->visualizeMacrocellGrid = true;
-        
-        std::cout << "\nMacrocell grid ready for visualization" << std::endl;
+        initializeMacrocellGrid(d_model);
     }
+}
+
+void Renderer::initializeMacrocellGrid(void* d_model) {
+    std::cout << "\n=== DELTA TRACKER: Initializing macrocell grid ===" << std::endl;
+    
+    // Get the INR bounds (should have been set before calling loadINRModel)
+    const AABox<float3>& bounds = pimpl_->launchParams->inrBounds.get();
+    
+    // Create macrocell grid with configurable resolution
+    uint3 gridDims = make_uint3(15, 15, 15);
+    
+    // Allocate grid structure (POD struct)
+    pimpl_->macrocellGrid = new MacrocellGrid();
+    allocate_macrocellGrid(pimpl_->macrocellGrid, gridDims, bounds);
+    
+    // Compute min/max values
+    neural::FCNNModelDevice* d_model_ptr = reinterpret_cast<neural::FCNNModelDevice*>(d_model);
+    compute_macrocellGrid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
+    
+    // Print statistics
+    print_macrocellGrid_stats(pimpl_->macrocellGrid);
+    
+    // Flag that we have a macrocell grid to visualize
+    pimpl_->visualizeMacrocellGrid = true;
+    
+    std::cout << "=== Macrocell grid ready for visualization ===" << std::endl;
 }

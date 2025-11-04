@@ -87,7 +87,7 @@ struct MacrocellGrid {
  * @param time Time coordinate for 4D evaluation
  */
 template<typename INRModel>
-__global__ void compute_macrocellGrid_kernel(
+__global__ void compute_macrocell_grid_kernel(
     MacrocellGrid grid,
     INRModel* model,
     float time)
@@ -156,7 +156,7 @@ __global__ void compute_macrocellGrid_kernel(
  * @param time Time coordinate
  */
 template<typename INRModel>
-__global__ void compute_macrocellGrid_shared_kernel(
+__global__ void compute_macrocell_grid_shared_kernel(
     MacrocellGrid grid,
     INRModel* model,
     float time)

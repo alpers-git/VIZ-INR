@@ -42,7 +42,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     
     // Ray marching parameters
     constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-    constexpr int MAX_STEPS = 10;
+    constexpr int MAX_STEPS = 50;
     
     int step_count = 0;
     while (t < range.y && step_count < MAX_STEPS)
@@ -275,26 +275,28 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 // KERNEL LAUNCH FUNCTIONS
 //=============================================================================
 
+/**
+ * @brief Dispatch kernel based on strategy
+ * CPU-side dispatch happens once per frame, not per pixel
+ * Template instantiation determined at compile time for both strategies
+ */
 extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    // CPU-side dispatch (happens once per frame, not per pixel)
-    // Selects the appropriate template instantiation
     RenderStrategy strat = static_cast<RenderStrategy>(strategy);
     
-    switch (strat) {
-        case RenderStrategy::RAY_MARCHER:
-            render_kernel<RenderStrategy::RAY_MARCHER>
-                <<<grid_size, block_size>>>(framebuffer, width, height);
-            break;
-            
-        case RenderStrategy::DELTA_TRACKER:
-            render_kernel<RenderStrategy::DELTA_TRACKER>
-                <<<grid_size, block_size>>>(framebuffer, width, height);
-            break;
+    // Template specialization occurs at compile time
+    // Only the selected kernel is compiled into the binary
+    if (strat == RenderStrategy::RAY_MARCHER) {
+        render_kernel<RenderStrategy::RAY_MARCHER>
+            <<<grid_size, block_size>>>(framebuffer, width, height);
+    }
+    else {
+        render_kernel<RenderStrategy::DELTA_TRACKER>
+            <<<grid_size, block_size>>>(framebuffer, width, height);
     }
 
     // Synchronize and check for errors
