@@ -4,6 +4,9 @@
 #include "transferFunction.h"
 #include "INR/fcnn_model.cuh"
 
+// Forward declaration of UpdateMajorants kernel (defined later in this file)
+__global__ void UpdateMajorants(MacrocellGrid grid, const TransferFunction tf);
+
 //=============================================================================
 // ERROR HANDLING
 //=============================================================================
@@ -17,151 +20,202 @@
     } while(0)
 
 //=============================================================================
-// HOST-SIDE MACROCELL GRID FUNCTIONS
+// MACROCELL GRID LAUNCH IMPLEMENTATION
 //=============================================================================
 
 /**
- * @brief Allocate and initialize macrocell grid on device
- */
-extern "C" void allocate_macrocellGrid(
-    MacrocellGrid* h_grid,
-    uint3 dims,
-    AABox<float3> bounds) noexcept
-{
-    // Initialize host structure
-    h_grid->dims = dims;
-    h_grid->bounds = bounds;
-    
-    // Compute cell size
-    float3 extent = bounds.max - bounds.min;
-    h_grid->cellSize = make_float3(
-        extent.x / dims.x,
-        extent.y / dims.y,
-        extent.z / dims.z
-    );
-    
-    // Allocate device memory for min/max values
-    size_t num_cells = static_cast<size_t>(dims.x) * dims.y * dims.z;
-    size_t minmax_bytes = num_cells * sizeof(float2);
-    
-    printf("Allocating %.2f MB for macrocell min/max data...\n", minmax_bytes / 1024.0 / 1024.0);
-    CUDA_CHECK(cudaMalloc(&h_grid->d_minmax, minmax_bytes));
-    
-    // Allocate device memory for majorant values and zero-initialize
-    size_t majorant_bytes = num_cells * sizeof(float);
-    // printf("Allocating %.2f MB for majorant data...\n", majorant_bytes / 1024.0 / 1024.0);
-    CUDA_CHECK(cudaMalloc(&h_grid->d_majorants, majorant_bytes));
-    CUDA_CHECK(cudaMemset(h_grid->d_majorants, 0, majorant_bytes));
-    
-    printf("Macrocell grid allocated: %d x %d x %d cells (%zu total)\n", 
-           dims.x, dims.y, dims.z, num_cells);
-}
-
-/**
- * @brief Compute macrocell grid using shared-memory optimized kernel
+ * @brief Host function implementation for launchComputeMacrocells
  * 
- * Better for larger grids. Uses shared memory to cache vertex values.
- * Processes 4x4x4 cell blocks (64 cells per block).
+ * This is defined in the .cu file so it can use kernel launch syntax.
  */
-extern "C" void compute_macrocellGrid_optimized(
-    MacrocellGrid* h_grid,
-    neural::FCNNModelDevice* d_model,
-    float time) noexcept
-{
-    printf("Computing macrocell grid (optimized shared-memory kernel)...\n");
+void MacrocellGrid::launchComputeMacrocells(neural::FCNNModelDevice* model, float time) {
+    if (d_minmax == nullptr) {
+        printf("ERROR: Macrocell grid not allocated. Call allocate() first.\n");
+        return;
+    }
     
-    // Launch configuration: 4x4x4 thread block processes 4x4x4 macrocells
+    // Launch configuration: 4x4x4 block size (64 threads per block processing 4x4x4 macrocells)
     dim3 block_size(4, 4, 4);
     dim3 grid_size(
-        (h_grid->dims.x + 3) / 4,
-        (h_grid->dims.y + 3) / 4,
-        (h_grid->dims.z + 3) / 4
+        (dims.x + 3) / 4,  // Round up division for 4x4x4 blocks
+        (dims.y + 3) / 4,
+        (dims.z + 3) / 4
     );
     
-    printf("  Grid: %d x %d x %d\n", grid_size.x, grid_size.y, grid_size.z);
-    printf("  Block: %d x %d x %d\n", block_size.x, block_size.y, block_size.z);
+    printf("Computing macrocell grid: %u x %u x %u cells\n", dims.x, dims.y, dims.z);
+    printf("  Kernel launch: grid(%u, %u, %u) block(%u, %u, %u)\n", 
+           grid_size.x, grid_size.y, grid_size.z,
+           block_size.x, block_size.y, block_size.z);
     
-    // Shared memory size: 5x5x5 floats = 125 * 4 bytes = 500 bytes (well within limit)
-    size_t shared_mem_bytes = 5 * 5 * 5 * sizeof(float);
-    
-    // Launch kernel
-    compute_macrocell_grid_shared_kernel<neural::FCNNModelDevice>
-        <<<grid_size, block_size, shared_mem_bytes>>>(*h_grid, d_model, time);
+    // Launch the kernel - pass this by value to allow proper kernel parameter marshalling
+    computeMacrocellGrid<<<grid_size, block_size>>>(*this, model, time);
     
     // Synchronize and check for errors
-    CUDA_CHECK(cudaDeviceSynchronize());
-    
-    cudaError_t err = cudaGetLastError();
+    cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
-        printf("Kernel execution failed: %s\n", cudaGetErrorString(err));
+        printf("ERROR: Macrocell computation kernel failed: %s\n", cudaGetErrorString(err));
     } else {
-        printf("Macrocell grid computed successfully!\n");
+        printf("  Macrocell grid computation complete!\n");
     }
 }
 
 /**
- * @brief Free macrocell grid device memory
+ * @brief Host function implementation for launchUpdateMajorants
+ * 
+ * This is defined in the .cu file so it can use kernel launch syntax.
  */
-extern "C" void free_macrocellGrid(MacrocellGrid* h_grid) noexcept
-{
-    if (h_grid && h_grid->d_minmax) {
-        CUDA_CHECK(cudaFree(h_grid->d_minmax));
-        h_grid->d_minmax = nullptr;
+void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
+    if (d_minmax == nullptr) {
+        printf("ERROR: Macrocell grid not allocated. Call allocate() first.\n");
+        return;
+    }
+    
+    if (d_majorants == nullptr) {
+        printf("ERROR: Majorant grid not allocated. Call allocate() first.\n");
+        return;
+    }
+    
+    printf("Updating majorant values from macrocell min/max bounds...\n");
+    
+    // Launch configuration: one thread per macrocell
+    dim3 block_size(8, 8, 2);  // 128 threads per block
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    printf("  Grid: %u x %u x %u, Block: %u x %u x %u\n", 
+           grid_size.x, grid_size.y, grid_size.z,
+           block_size.x, block_size.y, block_size.z);
+    
+    // Launch the update kernel - pass this by value
+    UpdateMajorants<<<grid_size, block_size>>>(*this, tf);
+    
+    // Synchronize and check for errors
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
+    } else {
+        printf("  Majorant update complete!\n");
     }
 }
 
-extern "C" void free_majorants(MacrocellGrid* h_grid) noexcept
-{
-    if (h_grid && h_grid->d_majorants) {
-        CUDA_CHECK(cudaFree(h_grid->d_majorants));
-        h_grid->d_majorants = nullptr;
-    }
-}
+//=============================================================================
+// MACROCELL GRID COMPUTATION KERNEL
+//=============================================================================
 
 /**
- * @brief Download macrocell grid min/max values to host for inspection
+ * @brief Optimized shared-memory kernel for computing macrocell grid
+ * 
+ * This version uses shared memory to cache vertex values and share
+ * computations between adjacent cells for better efficiency.
+ * 
+ * Each block processes a 4x4x4 region of macrocells (64 cells) and evaluates
+ * a 5x5x5 grid of vertices (125 points total).
+ * 
+ * @param grid Output grid structure
+ * @param model INR model pointer
+ * @param time Time coordinate
  */
-extern "C" void download_macrocellGrid(
-    MacrocellGrid* h_grid,
-    float2* h_minmax) noexcept
+template<typename INRModel>
+__global__ void computeMacrocellGrid(
+    MacrocellGrid grid,
+    INRModel* model,
+    float time)
 {
-    size_t num_cells = static_cast<size_t>(h_grid->dims.x) * h_grid->dims.y * h_grid->dims.z;
-    size_t bytes = num_cells * sizeof(float2);
+    // Block processes 4x4x4 macrocells
+    constexpr int BLOCK_CELLS = 4;
+    constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;  // 5x5x5 vertices
     
-    CUDA_CHECK(cudaMemcpy(h_minmax, h_grid->d_minmax, bytes, cudaMemcpyDeviceToHost));
-}
-
-/**
- * @brief Print statistics about computed macrocell grid
- */
-extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid) noexcept
-{
-    size_t num_cells = static_cast<size_t>(h_grid->dims.x) * h_grid->dims.y * h_grid->dims.z;
-    float2* h_minmax = new float2[num_cells];
+    // Shared memory for vertex values
+    __shared__ float vertex_values[5][5][5];
     
-    download_macrocellGrid(h_grid, h_minmax);
+    // Global macrocell indices for this block
+    int block_cx = blockIdx.x * BLOCK_CELLS;
+    int block_cy = blockIdx.y * BLOCK_CELLS;
+    int block_cz = blockIdx.z * BLOCK_CELLS;
     
-    float global_min = h_minmax[0].x;
-    float global_max = h_minmax[0].y;
-    float avg_min = 0.0f, avg_max = 0.0f;
+    // Each thread evaluates multiple vertices
+    int tid = threadIdx.z * (BLOCK_CELLS * BLOCK_CELLS) + 
+              threadIdx.y * BLOCK_CELLS + 
+              threadIdx.x;
+    int num_threads = BLOCK_CELLS * BLOCK_CELLS * BLOCK_CELLS;
+    int num_verts = BLOCK_VERTS * BLOCK_VERTS * BLOCK_VERTS;
     
-    for (size_t i = 0; i < num_cells; ++i) {
-        global_min = fminf(global_min, h_minmax[i].x);
-        global_max = fmaxf(global_max, h_minmax[i].y);
-        avg_min += h_minmax[i].x;
-        avg_max += h_minmax[i].y;
+    // Distribute vertex evaluations across threads
+    for (int v = tid; v < num_verts; v += num_threads) {
+        int vz = v / (BLOCK_VERTS * BLOCK_VERTS);
+        int vy = (v / BLOCK_VERTS) % BLOCK_VERTS;
+        int vx = v % BLOCK_VERTS;
+        
+        // World position of this vertex
+        float3 pos = grid.bounds.min + make_float3(
+            (block_cx + vx) * grid.cellSize.x,
+            (block_cy + vy) * grid.cellSize.y,
+            (block_cz + vz) * grid.cellSize.z
+        );
+        
+        // Clamp to bounds
+        pos.x = fminf(pos.x, grid.bounds.max.x);
+        pos.y = fminf(pos.y, grid.bounds.max.y);
+        pos.z = fminf(pos.z, grid.bounds.max.z);
+        
+        // Evaluate INR at this vertex
+        vertex_values[vz][vy][vx] = model->evaluate(pos.x, pos.y, pos.z, time);
     }
     
-    avg_min /= num_cells;
-    avg_max /= num_cells;
+    // Synchronize all threads to ensure shared memory is filled
+    __syncthreads();
     
-    printf("\nMacrocell Grid Statistics:\n");
-    printf("  Global min value: %f\n", global_min);
-    printf("  Global max value: %f\n", global_max);
-    printf("  Average min per cell: %f\n", avg_min);
-    printf("  Average max per cell: %f\n", avg_max);
+    // Now compute min/max for this thread's macrocell
+    int local_cx = threadIdx.x;
+    int local_cy = threadIdx.y;
+    int local_cz = threadIdx.z;
     
-    delete[] h_minmax;
+    int global_cx = block_cx + local_cx;
+    int global_cy = block_cy + local_cy;
+    int global_cz = block_cz + local_cz;
+    
+    if (global_cx >= grid.dims.x || global_cy >= grid.dims.y || global_cz >= grid.dims.z)
+        return;
+    
+    // Get 8 corner values from shared memory
+    float corners[8];
+    corners[0] = vertex_values[local_cz    ][local_cy    ][local_cx    ];
+    corners[1] = vertex_values[local_cz    ][local_cy    ][local_cx + 1];
+    corners[2] = vertex_values[local_cz    ][local_cy + 1][local_cx    ];
+    corners[3] = vertex_values[local_cz    ][local_cy + 1][local_cx + 1];
+    corners[4] = vertex_values[local_cz + 1][local_cy    ][local_cx    ];
+    corners[5] = vertex_values[local_cz + 1][local_cy    ][local_cx + 1];
+    corners[6] = vertex_values[local_cz + 1][local_cy + 1][local_cx    ];
+    corners[7] = vertex_values[local_cz + 1][local_cy + 1][local_cx + 1];
+    
+    // Evaluate center point (not in shared memory to avoid bank conflicts)
+    float3 cell_min = grid.bounds.min + make_float3(
+        global_cx * grid.cellSize.x,
+        global_cy * grid.cellSize.y,
+        global_cz * grid.cellSize.z
+    );
+    float3 center = cell_min + grid.cellSize * 0.5f;
+    float center_val = model->evaluate(center.x, center.y, center.z, time);
+    
+    // Compute min/max
+    float min_val = corners[0];
+    float max_val = corners[0];
+    
+#pragma unroll 8
+    for (int i = 1; i < 8; ++i) {
+        min_val = fminf(min_val, corners[i]);
+        max_val = fmaxf(max_val, corners[i]);
+    }
+    
+    min_val = fminf(min_val, center_val);
+    max_val = fmaxf(max_val, center_val);
+    
+    // Store result
+    int idx = grid.getIndex(global_cx, global_cy, global_cz);
+    grid.d_minmax[idx] = make_float2(min_val, max_val);
 }
 
 //=============================================================================
@@ -181,7 +235,7 @@ extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid) noexcept
  * 4. Find the maximum opacity value
  * 5. Store in d_majorants[cellID]
  */
-__global__ void update_majorants_kernel(
+__global__ void UpdateMajorants(
     MacrocellGrid grid,
     const TransferFunction tf)
 {
@@ -259,51 +313,4 @@ __global__ void update_majorants_kernel(
     
     // Store the maximum opacity as the majorant
     grid.d_majorants[cell_idx] = max_opacity;
-}
-
-/**
- * @brief Host function to update majorant grid from macrocell min/max bounds
- * 
- * Launches the update kernel to compute majorant values. Device memory must be
- * pre-allocated via allocate_macrocellGrid().
- * The majorant value for each cell is the maximum opacity found in the transfer function
- * across the [min, max] range stored in that cell.
- */
-extern "C" void update_macrocellGridMajorants(
-    MacrocellGrid* h_grid,
-    const TransferFunction& tf) noexcept
-{
-    printf("Updating majorant values from macrocell min/max bounds...\n");
-    
-    // Verify majorants are allocated
-    if (h_grid->d_majorants == nullptr) {
-        printf("ERROR: Majorant grid not allocated. Call allocate_macrocellGrid() first.\n");
-        return;
-    }
-    
-    // Launch configuration: one thread per macrocell
-    dim3 block_size(8, 8, 2);  // 128 threads per block
-    dim3 grid_size(
-        (h_grid->dims.x + block_size.x - 1) / block_size.x,
-        (h_grid->dims.y + block_size.y - 1) / block_size.y,
-        (h_grid->dims.z + block_size.z - 1) / block_size.z
-    );
-    
-    printf("  Grid: %d x %d x %d, Block: %d x %d x %d\n", 
-           grid_size.x, grid_size.y, grid_size.z,
-           block_size.x, block_size.y, block_size.z);
-    
-    // Launch the update kernel
-    // Pass by value to allow proper kernel parameter marshalling
-    update_majorants_kernel<<<grid_size, block_size>>>(*h_grid, tf);
-    
-    // Synchronize and check for errors
-    CUDA_CHECK(cudaDeviceSynchronize());
-    
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
-    } else {
-        printf("  Majorant update complete!\n");
-    }
 }

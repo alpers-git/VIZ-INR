@@ -356,6 +356,12 @@ void Viewer::ProcessInputs() {
         if (mouseState.rightButtonDown)
             RightMouseDrag(mouseState.position, mouseState.delta);
     }
+    if(glfw->key.isPressed(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)){
+        renderer->dt *= 1.1f;
+    }
+    if(glfw->key.isPressed(GLFW_KEY_MINUS)){
+        renderer->dt *= 0.9f;
+    }
 }
 
 void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {

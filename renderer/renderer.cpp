@@ -2,7 +2,6 @@
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "inr.h"
-#include "macrocellGrid.cuh"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -12,25 +11,6 @@
 // External C functions from inr_loader.cu
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
-
-// External C functions from macrocellGrid.cpp
-extern "C" void allocate_macrocellGrid(
-    MacrocellGrid* h_grid,
-    uint3 dims,
-    AABox<float3> bounds);
-
-extern "C" void compute_macrocellGrid_optimized(
-    MacrocellGrid* h_grid,
-    neural::FCNNModelDevice* d_model,
-    float time);
-
-extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid);
-
-extern "C" void free_macrocellGrid(MacrocellGrid* h_grid);
-
-extern "C" void update_macrocellGridMajorants(
-    MacrocellGrid* h_grid,
-    const TransferFunction& tf);
 
 // Forward declaration for neural model
 namespace neural {
@@ -50,25 +30,22 @@ namespace neural {
 
 // Forward declaration of CUDA kernel
 extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy);
-extern "C" void upload_launch_params(const LaunchParamsData* params);
+extern "C" void upload_launch_params(const LaunchParameters* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
-extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int width, int height,
-                                                MacrocellGrid* grid);
 
 struct Renderer::Impl {
-    // Device global memory pointers - accessed by multiple CUDA threads
+    // Device global memory pointers
     unsigned char* d_render_framebuffer;    // Internal rendering framebuffer (device)
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
     unsigned char* h_display_framebuffer;   // Host copy of display framebuffer (pinned for efficiency)
     
-    // Launch parameters (GPU global memory)
-    std::unique_ptr<LaunchParameters> launchParams;
+    // Host-side transfer function (needs to be cached for texture management)
+    TransferFunction* h_transferFunction;
     
-    // Macrocell grid for delta tracking (POD struct, no builder)
-    MacrocellGrid* macrocellGrid;
-    bool visualizeMacrocellGrid;
+    // Single source of truth for all launch parameters
+    LaunchParameters launchParams;
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -79,14 +56,21 @@ struct Renderer::Impl {
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
-             macrocellGrid(nullptr),
-             visualizeMacrocellGrid(false),
+             h_transferFunction(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
              display_framebuffer_size(0) {
-        // Initialize launch parameters
-        launchParams = std::make_unique<LaunchParameters>();
+        // Allocate host-side transfer function cache
+        h_transferFunction = new TransferFunction();
+        
+        // Allocate device memory for parameters and initialize launchParams
+        CUDA_CHECK(cudaMalloc(&launchParams.camera, sizeof(Camera)));
+        CUDA_CHECK(cudaMalloc(&launchParams.inrBounds, sizeof(AABox<float3>)));
+        CUDA_CHECK(cudaMalloc(&launchParams.transferFunction, sizeof(TransferFunction)));
+        CUDA_CHECK(cudaMalloc(&launchParams.dt, sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&launchParams.backgroundColor, sizeof(float3)));
+        launchParams.inrModel = nullptr;
     }
     
     ~Impl() {
@@ -106,14 +90,32 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
             h_display_framebuffer = nullptr;
         }
-        if (macrocellGrid) {
-            free_macrocellGrid(macrocellGrid);
-            delete macrocellGrid;
-            macrocellGrid = nullptr;
-        }
         
-        // LaunchParameters cleanup handled by unique_ptr
-        launchParams.reset();
+        // Free host-side transfer function cache
+        delete h_transferFunction;
+        h_transferFunction = nullptr;
+        
+        // Free device memory
+        if (launchParams.camera) {
+            CUDA_CHECK(cudaFree(launchParams.camera));
+            launchParams.camera = nullptr;
+        }
+        if (launchParams.inrBounds) {
+            CUDA_CHECK(cudaFree(launchParams.inrBounds));
+            launchParams.inrBounds = nullptr;
+        }
+        if (launchParams.transferFunction) {
+            CUDA_CHECK(cudaFree(launchParams.transferFunction));
+            launchParams.transferFunction = nullptr;
+        }
+        if (launchParams.dt) {
+            CUDA_CHECK(cudaFree(launchParams.dt));
+            launchParams.dt = nullptr;
+        }
+        if (launchParams.backgroundColor) {
+            CUDA_CHECK(cudaFree(launchParams.backgroundColor));
+            launchParams.backgroundColor = nullptr;
+        }
         
         current_render_resolution = {0, 0};
         current_display_resolution = {0, 0};
@@ -191,9 +193,8 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
     const char* strategy_name = (strategy == RenderStrategy::RAY_MARCHER) ? "RAY MARCHER" : "DELTA TRACKER";
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
     
-    // Initialize camera in launch parameters and upload to GPU
-    pimpl_->launchParams->camera.set(camera);
-    pimpl_->launchParams->camera.forceUpdateGPU();
+    // Copy initial camera to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
     
     // Allocate framebuffers
     resizeFramebuffers();
@@ -212,25 +213,15 @@ void Renderer::render() {
         return;
     }
     
-    // Update parameters to GPU (each variable manages its own upload)
-    pimpl_->launchParams->camera.set(camera);
-    pimpl_->launchParams->camera.forceUpdateGPU();
+    // Copy parameters from host to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.dt, &dt, sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.backgroundColor, &backgroundColor, sizeof(float3), cudaMemcpyHostToDevice));
     
-    pimpl_->launchParams->dt.set(dt);
-    pimpl_->launchParams->dt.forceUpdateGPU();
+    // Upload launch parameters to constant memory
+    upload_launch_params(&pimpl_->launchParams);
     
-    pimpl_->launchParams->backgroundColor.set(backgroundColor);
-    pimpl_->launchParams->backgroundColor.forceUpdateGPU();
-    
-    // Build POD struct and upload to constant memory
-    LaunchParamsData paramsData = pimpl_->launchParams->buildParamsData();
-    upload_launch_params(&paramsData);
-    
-    // Visualize macrocell grid if available and enabled
-    if (pimpl_->visualizeMacrocellGrid && pimpl_->macrocellGrid) {
-        launch_visualize_macrocellGrid(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y,
-                                       pimpl_->macrocellGrid);
-    } else {
+    {
         // Launch CUDA kernel with strategy parameter
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
                          static_cast<int>(strategy_));
@@ -297,9 +288,8 @@ void Renderer::setFrameResolution(uint2 newRes) {
 }
 
 void Renderer::setINRBounds(const AABox<float3>& bounds) {
-    // Upload the bounding box to GPU using LaunchParameters
-    pimpl_->launchParams->inrBounds.set(bounds);
-    pimpl_->launchParams->inrBounds.forceUpdateGPU();
+    // Copy bounding box to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.inrBounds, &bounds, sizeof(AABox<float3>), cudaMemcpyHostToDevice));
     
     std::cout << "INR bounds uploaded to GPU: min(" 
               << bounds.min.x << ", " << bounds.min.y << ", " << bounds.min.z << "), max("
@@ -307,8 +297,11 @@ void Renderer::setINRBounds(const AABox<float3>& bounds) {
 }
 
 void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
-    // Get the current transfer function from launch parameters
-    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
+    // Get the current transfer function from device
+    CUDA_CHECK(cudaMemcpy(pimpl_->h_transferFunction, pimpl_->launchParams.transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyDeviceToHost));
+    
+    TransferFunction& tf = *pimpl_->h_transferFunction;
     
     // Destroy old texture if it exists
     if (tf.colormapTexture != 0) {
@@ -321,53 +314,41 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     tf = TransferFunctionManager::create(colormap.data(), colormap.size(), 
                                          currentRange.x, currentRange.y);
     
-    // Mark as dirty and upload to GPU
-    pimpl_->launchParams->transferFunction.markDirty();
-    pimpl_->launchParams->transferFunction.forceUpdateGPU();
-    
-    // Update majorant grid with new transfer function colormap
-    if (pimpl_->macrocellGrid) {
-        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
-    }
+    // Copy updated transfer function back to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
 }
 
 void Renderer::SetTFOpacityScale(float opacityScale) {
-    // Get the current transfer function from launch parameters
-    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
+    // Get the current transfer function from device
+    CUDA_CHECK(cudaMemcpy(pimpl_->h_transferFunction, pimpl_->launchParams.transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyDeviceToHost));
+    
+    TransferFunction& tf = *pimpl_->h_transferFunction;
     
     // Update the opacity scale
     tf.opacityScale = opacityScale;
     
-    // Mark as dirty so it gets uploaded to GPU
-    pimpl_->launchParams->transferFunction.markDirty();
-    
-    // Update majorant grid with new opacity scale
-    if (pimpl_->macrocellGrid) {
-        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
-    }
-    
-    // std::cout << "Transfer function opacity scale set to: " << opacityScale << std::endl;
+    // Copy updated transfer function back to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyHostToDevice));
 }
 
 void Renderer::SetTFRange(float2 range) {
-    // Get the current transfer function from launch parameters
-    TransferFunction& tf = pimpl_->launchParams->transferFunction.get();
+    // Get the current transfer function from device
+    CUDA_CHECK(cudaMemcpy(pimpl_->h_transferFunction, pimpl_->launchParams.transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyDeviceToHost));
+    
+    TransferFunction& tf = *pimpl_->h_transferFunction;
     
     // Update the value range
     TransferFunctionManager::updateRange(tf, range.x, range.y);
     
-    // Mark as dirty and upload to GPU
-    pimpl_->launchParams->transferFunction.markDirty();
-    pimpl_->launchParams->transferFunction.forceUpdateGPU();
-    
-    // Update majorant grid with new value range
-    if (pimpl_->macrocellGrid) {
-        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
-    }
-    
-    // std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
+    // Copy updated transfer function back to device
+    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
+                         sizeof(TransferFunction), cudaMemcpyHostToDevice));
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {
@@ -380,37 +361,5 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     }
     
     // Store device pointer in launch parameters
-    pimpl_->launchParams->inrModelDevice = reinterpret_cast<void*>(d_model);
-    pimpl_->launchParams->inrModelHost = nullptr;  // Not needed for now
-    
-    // Initialize macrocell grid if using delta tracker
-    if (strategy_ == RenderStrategy::DELTA_TRACKER) {
-        initializeMacrocellGrid(d_model);
-    }
-}
-
-void Renderer::initializeMacrocellGrid(void* d_model) {
-    std::cout << "\n=== DELTA TRACKER: Initializing macrocell grid ===" << std::endl;
-    
-    // Get the INR bounds (should have been set before calling loadINRModel)
-    const AABox<float3>& bounds = pimpl_->launchParams->inrBounds.get();
-    
-    // Create macrocell grid with configurable resolution
-    uint3 gridDims = make_uint3(15, 15, 15);
-    
-    // Allocate grid structure (POD struct)
-    pimpl_->macrocellGrid = new MacrocellGrid();
-    allocate_macrocellGrid(pimpl_->macrocellGrid, gridDims, bounds);
-    
-    // Compute min/max values
-    neural::FCNNModelDevice* d_model_ptr = reinterpret_cast<neural::FCNNModelDevice*>(d_model);
-    compute_macrocellGrid_optimized(pimpl_->macrocellGrid, d_model_ptr, 0.0f);
-    
-    // Print statistics
-    print_macrocellGrid_stats(pimpl_->macrocellGrid);
-    
-    // Flag that we have a macrocell grid to visualize
-    pimpl_->visualizeMacrocellGrid = true;
-    
-    std::cout << "=== Macrocell grid ready for visualization ===" << std::endl;
+    pimpl_->launchParams.inrModel = reinterpret_cast<void*>(d_model);
 }

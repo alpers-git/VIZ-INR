@@ -3,11 +3,12 @@
 #include "mathHelpers.h"
 #include "transferFunction.h"
 #include "launchParameters.h"
+#include "INR/fcnn_model.cuh"
 #include "renderer.h"
 #include "macrocellGrid.cuh"
 
 // Simple POD struct in constant memory - contains only device pointers
-__constant__ LaunchParamsData launchParams;
+__constant__ LaunchParameters launchParams;
 
 //=============================================================================
 // SHARED HELPER FUNCTIONS
@@ -304,10 +305,10 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     }
 }
 
-extern "C" void upload_launch_params(const LaunchParamsData *params)
+extern "C" void upload_launch_params(const LaunchParameters *params)
 {
     // Upload POD struct to constant memory
-    cudaMemcpyToSymbol(launchParams, params, sizeof(LaunchParamsData));
+    cudaMemcpyToSymbol(launchParams, params, sizeof(LaunchParameters));
 }
 
 extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
