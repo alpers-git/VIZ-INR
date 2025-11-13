@@ -3,24 +3,23 @@
 #include <cuda_runtime.h>
 #include "mathHelpers.h"
 
-//=============================================================================
-// MACROCELL GRID STRUCTURES
-//=============================================================================
-
 /**
  * @brief Macrocell grid structure for delta tracking
  * 
- * Stores min/max extinction coefficients for each macrocell in a 3D grid.
+ * Stores min/max extinction coefficients for each macrocell in a 3D grid,
+ * as well as majorant values computed from the transfer function.
  * This enables fast bounds checking during volume rendering.
  */
 struct MacrocellGrid {
     float2* d_minmax;      // Device pointer to min/max values [gridSize.x * gridSize.y * gridSize.z]
+    float* d_majorants;    // Device pointer to majorant values (shared dims with d_minmax)
     uint3 dims;            // Grid dimensions (number of macrocells in each direction)
     AABox<float3> bounds;  // World-space bounding box
     float3 cellSize;       // Size of each macrocell in world space
     
     __host__ __device__ MacrocellGrid() 
         : d_minmax(nullptr), 
+          d_majorants(nullptr),
           dims({0, 0, 0}), 
           bounds({make_float3(0,0,0), make_float3(0,0,0)}),
           cellSize(make_float3(0,0,0)) {}

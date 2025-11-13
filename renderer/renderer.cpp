@@ -28,6 +28,10 @@ extern "C" void print_macrocellGrid_stats(MacrocellGrid* h_grid);
 
 extern "C" void free_macrocellGrid(MacrocellGrid* h_grid);
 
+extern "C" void update_macrocellGridMajorants(
+    MacrocellGrid* h_grid,
+    const TransferFunction& tf);
+
 // Forward declaration for neural model
 namespace neural {
     struct FCNNModelDevice;
@@ -321,6 +325,11 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     pimpl_->launchParams->transferFunction.markDirty();
     pimpl_->launchParams->transferFunction.forceUpdateGPU();
     
+    // Update majorant grid with new transfer function colormap
+    if (pimpl_->macrocellGrid) {
+        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
+    }
+    
     // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
 }
 
@@ -333,6 +342,11 @@ void Renderer::SetTFOpacityScale(float opacityScale) {
     
     // Mark as dirty so it gets uploaded to GPU
     pimpl_->launchParams->transferFunction.markDirty();
+    
+    // Update majorant grid with new opacity scale
+    if (pimpl_->macrocellGrid) {
+        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
+    }
     
     // std::cout << "Transfer function opacity scale set to: " << opacityScale << std::endl;
 }
@@ -347,6 +361,11 @@ void Renderer::SetTFRange(float2 range) {
     // Mark as dirty and upload to GPU
     pimpl_->launchParams->transferFunction.markDirty();
     pimpl_->launchParams->transferFunction.forceUpdateGPU();
+    
+    // Update majorant grid with new value range
+    if (pimpl_->macrocellGrid) {
+        update_macrocellGridMajorants(pimpl_->macrocellGrid, tf);
+    }
     
     // std::cout << "Transfer function range updated: [" << range.x << ", " << range.y << "]" << std::endl;
 }

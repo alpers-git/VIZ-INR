@@ -107,7 +107,7 @@ __global__ void visualize_macrocellGrid_kernel(
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
 
-    if (x >= width || y >= height || !grid.d_minmax)
+    if (x >= width || y >= height || !grid.d_majorants)
         return;
 
     // Generate ray for this pixel
@@ -136,7 +136,7 @@ __global__ void visualize_macrocellGrid_kernel(
         // Ray march through the grid, sampling macrocell max values
         float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-        constexpr int MAX_STEPS = 32;
+        constexpr int MAX_STEPS = 100;
         
         int step_count = 0;
         float t = t_near;
@@ -159,14 +159,11 @@ __global__ void visualize_macrocellGrid_kernel(
             // Get index into device array
             int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
             
-            // Safely access device memory
-            float2 minmax = grid.d_minmax[linear_idx];
+            // Safely access majorant value from device memory
+            float majorant = grid.d_majorants[linear_idx];
             
-            // Use max value for visualization
-            float value = minmax.y;
-            
-            // Map through transfer function
-            float4 sample_color = applyTransferFunction(value);
+            // Use majorant opacity for visualization
+            float4 sample_color = applyTransferFunction(majorant);
             
             // Apply opacity
             sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
