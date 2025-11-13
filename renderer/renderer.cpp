@@ -34,6 +34,8 @@ extern "C" void upload_launch_params(const LaunchParameters* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
                                          int dst_width, int dst_height);
+extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int width, int height,
+                                               MacrocellGrid* grid);
 
 struct Renderer::Impl {
     // Device global memory pointers
@@ -53,6 +55,9 @@ struct Renderer::Impl {
     size_t render_framebuffer_size;
     size_t display_framebuffer_size;
     
+    // Flag to track if majorants need to be recomputed
+    bool majorants_need_update = false;
+    
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
@@ -70,7 +75,9 @@ struct Renderer::Impl {
         CUDA_CHECK(cudaMalloc(&launchParams.transferFunction, sizeof(TransferFunction)));
         CUDA_CHECK(cudaMalloc(&launchParams.dt, sizeof(float)));
         CUDA_CHECK(cudaMalloc(&launchParams.backgroundColor, sizeof(float3)));
+        
         launchParams.inrModel = nullptr;
+        launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
     }
     
     ~Impl() {
@@ -175,6 +182,62 @@ struct Renderer::Impl {
             display_framebuffer_size = new_display_size;
         }
     }
+    
+    void initializeMacrocellGrid(void* d_model) {
+        std::cout << "Initializing macrocell grid..." << std::endl;
+        
+        uint3 gridDims = {16, 16, 16};
+        
+        // Get bounds from device (we need to copy them back to host to use locally)
+        AABox<float3> h_bounds;
+        CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
+        
+        MacrocellGrid h_grid;
+        h_grid.allocate(gridDims, h_bounds);
+        
+        MacrocellGrid* d_grid = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_grid, sizeof(MacrocellGrid)));
+        CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        
+        // Store device pointer to macrocell grid in launch parameters
+        launchParams.macrocellGrid = d_grid;
+        
+        std::cout << "Computing macrocell grid bounds..." << std::endl;
+        h_grid.launchComputeMacrocells(reinterpret_cast<neural::FCNNModelDevice*>(d_model), 0.0f);
+        
+        CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        
+        // Mark majorants for update after transfer function is initialized
+        majorants_need_update = true;
+        
+        std::cout << "Macrocell grid initialized successfully! (majorants will be computed after transfer function setup)" << std::endl;
+    }
+    
+    void updateMacrocellMajorants() {
+        if (!launchParams.macrocellGrid || !majorants_need_update) {
+            return;
+        }
+        
+        std::cout << "Updating macrocell majorants..." << std::endl;
+        
+        // Copy device grid to host
+        MacrocellGrid h_grid;
+        CUDA_CHECK(cudaMemcpy(&h_grid, launchParams.macrocellGrid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+        
+        // Copy transfer function from device to host
+        CUDA_CHECK(cudaMemcpy(h_transferFunction, launchParams.transferFunction, 
+                             sizeof(TransferFunction), cudaMemcpyDeviceToHost));
+        
+        // Compute majorants on the host grid (which will call the kernel)
+        h_grid.launchUpdateMajorants(*h_transferFunction);
+        
+        // Copy updated grid back to device
+        CUDA_CHECK(cudaMemcpy(launchParams.macrocellGrid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        
+        majorants_need_update = false;
+        std::cout << "Macrocell majorants updated!" << std::endl;
+    }
 };
 
 Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale):
@@ -221,8 +284,18 @@ void Renderer::render() {
     // Upload launch parameters to constant memory
     upload_launch_params(&pimpl_->launchParams);
     
-    {
-        // Launch CUDA kernel with strategy parameter
+    // Render or visualize based on strategy
+    if (strategy_ == RenderStrategy::DELTA_TRACKER && pimpl_->launchParams.macrocellGrid) {
+        // Update majorants if transfer function changed
+        pimpl_->updateMacrocellMajorants();
+        
+        // Visualize macrocell grid for delta tracker mode
+        std::cout << "Calling visualize with macrocellGrid pointer: " << pimpl_->launchParams.macrocellGrid << std::endl;
+        launch_visualize_macrocellGrid(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y,
+                                      pimpl_->launchParams.macrocellGrid);
+        std::cout << "Visualize completed successfully" << std::endl;
+    } else {
+        // Launch normal CUDA rendering kernel
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
                          static_cast<int>(strategy_));
     }
@@ -318,6 +391,9 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
+    // Mark majorants for update
+    pimpl_->majorants_need_update = true;
+    
     // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
 }
 
@@ -334,6 +410,9 @@ void Renderer::SetTFOpacityScale(float opacityScale) {
     // Copy updated transfer function back to device
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
+    
+    // Mark majorants for update
+    pimpl_->majorants_need_update = true;
 }
 
 void Renderer::SetTFRange(float2 range) {
@@ -349,6 +428,9 @@ void Renderer::SetTFRange(float2 range) {
     // Copy updated transfer function back to device
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.transferFunction, pimpl_->h_transferFunction, 
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
+    
+    // Mark majorants for update
+    pimpl_->majorants_need_update = true;
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {
@@ -362,4 +444,7 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     
     // Store device pointer in launch parameters
     pimpl_->launchParams.inrModel = reinterpret_cast<void*>(d_model);
+    
+    // Initialize macrocell grid with the loaded model
+    pimpl_->initializeMacrocellGrid(d_model);
 }

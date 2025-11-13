@@ -98,19 +98,29 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
 //=============================================================================
 
 /**
- * @brief Visualize macrocell grid maximum values using transfer function
- * Uses ray marching through the macrocell grid, sampling each cell's max value
+ * @brief Visualize macrocell grid by rendering majorant values with transfer function
  */
-__global__ void visualize_macrocellGrid_kernel(
+__global__ void visualize_macrocellGrid_kernel_v2(
     unsigned char *framebuffer, int width, int height,
-    MacrocellGrid grid)  // Pass by value!
+    MacrocellGrid* grid_ptr)  // Pass pointer - will be dereferenced in kernel
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
 
-    if (x >= width || y >= height || !grid.d_majorants)
+    if (x >= width || y >= height || !grid_ptr || !grid_ptr->d_majorants)
         return;
 
+    MacrocellGrid grid = *grid_ptr;  // Dereference in device code
+    
+    // Debug: Print majorant info on first thread
+    if (x == 0 && y == 0) {
+        printf("Grid dims: %u x %u x %u\n", grid.dims.x, grid.dims.y, grid.dims.z);
+        if (grid.d_majorants) {
+            printf("Majorant[0]: %f\n", grid.d_majorants[0]);
+            printf("Majorant[1]: %f\n", grid.d_majorants[1]);
+        }
+    }
+    
     // Generate ray for this pixel
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
@@ -162,6 +172,12 @@ __global__ void visualize_macrocellGrid_kernel(
             
             // Safely access majorant value from device memory
             float majorant = grid.d_majorants[linear_idx];
+            
+            // Debug: print majorant value for first pixel
+            if (x == 100 && y == 100 && step_count == 0) {
+                printf("Sample pos: (%f, %f, %f), cell: (%d, %d, %d), idx: %d, majorant: %f\n",
+                       sample_pos.x, sample_pos.y, sample_pos.z, cell_idx.x, cell_idx.y, cell_idx.z, linear_idx, majorant);
+            }
             
             // Use majorant opacity for visualization
             float4 sample_color = applyTransferFunction(majorant);
@@ -334,8 +350,8 @@ extern "C" void launch_visualize_macrocellGrid(unsigned char *framebuffer, int w
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    // Pass grid by value (dereference the pointer)
-    visualize_macrocellGrid_kernel<<<grid_size, block_size>>>(framebuffer, width, height, *grid);
+    // Pass grid pointer directly - kernel will dereference it in device code
+    visualize_macrocellGrid_kernel_v2<<<grid_size, block_size>>>(framebuffer, width, height, grid);
 
     // Synchronize and check for errors
     cudaError_t err = cudaDeviceSynchronize();
