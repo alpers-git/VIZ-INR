@@ -6,6 +6,7 @@
 #include "INR/fcnn_model.cuh"
 #include "renderer.h"
 #include "macrocellGrid.cuh"
+#include "dda.h"
 
 // Simple POD struct in constant memory - contains only device pointers
 __constant__ LaunchParameters launchParams;

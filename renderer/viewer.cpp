@@ -209,7 +209,7 @@ void Viewer::Run()
         strategy = RenderStrategy::RAY_MARCHER;
     } else if (strategyStr == "tracker") {
         strategy = RenderStrategy::DELTA_TRACKER;
-    } else if (strategyStr == "majdbg") {
+    } else if (strategyStr == "dbg_maj") {
         strategy = RenderStrategy::MACROCELL_VISUALIZER;
     } else {
         std::cerr << "Warning: Unknown strategy '" << strategyStr 

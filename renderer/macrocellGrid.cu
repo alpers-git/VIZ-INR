@@ -75,8 +75,6 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
         return;
     }
     
-    printf("Updating majorant values from macrocell min/max bounds...\n");
-    
     // Launch configuration: one thread per macrocell
     dim3 block_size(8, 8, 2);  // 128 threads per block
     dim3 grid_size(
@@ -85,10 +83,6 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
         (dims.z + block_size.z - 1) / block_size.z
     );
     
-    printf("  Grid: %u x %u x %u, Block: %u x %u x %u\n", 
-           grid_size.x, grid_size.y, grid_size.z,
-           block_size.x, block_size.y, block_size.z);
-    
     // Launch the update kernel - pass this by value
     UpdateMajorants<<<grid_size, block_size>>>(*this, tf);
     
@@ -96,8 +90,6 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
-    } else {
-        printf("  Majorant update complete!\n");
     }
 }
 
