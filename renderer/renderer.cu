@@ -98,95 +98,58 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
 //=============================================================================
 
 /**
- * @brief Visualize macrocell grid by rendering majorant values with transfer function
+ * @brief Macrocell Visualization Strategy
+ * Renders macrocell grid by sampling majorant values and applying transfer function
  */
-__global__ void visualize_macrocellGrid_kernel(
-    unsigned char *framebuffer, int width, int height,
-    MacrocellGrid* grid_ptr)  // Pass pointer - will be dereferenced in kernel
+__device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr)
 {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-
-    if (x >= width || y >= height || !grid_ptr || !grid_ptr->d_majorants)
-        return;
+    if (!grid_ptr || !grid_ptr->d_majorants)
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     MacrocellGrid grid = *grid_ptr;  // Dereference in device code
     
-    // Generate ray for this pixel
-    uint2 pixel_id = make_uint2(x, y);
-    uint2 resolution = make_uint2(width, height);
-    float2 jitter = make_float2(0.5f, 0.5f);
-
-    const Camera &camera = *launchParams.camera;
-    Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
-
-    // Get box bounds
-    float3 box_min = launchParams.inrBounds->min;
-    float3 box_max = launchParams.inrBounds->max;
-    float3 bgColor = *launchParams.backgroundColor;
-    float dt = *launchParams.dt;
-
-    float t_near, t_far;
-    bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
+    float t = range.x;
+    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
-    float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
-
-    if (hit)
+    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
+    constexpr int MAX_STEPS = 100;
+    
+    int step_count = 0;
+    while (t < range.y && step_count < MAX_STEPS && accumulated_color.w < EARLY_TERMINATION_ALPHA)
     {
-        t_near = fmaxf(t_near, 0.0f);
+        float3 sample_pos = ray.origin + t * ray.direction;
         
-        // Ray march through the grid, sampling macrocell max values
-        float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-        constexpr int MAX_STEPS = 100;
+        // Determine which macrocell contains this position
+        int3 cell_idx;
+        cell_idx.x = (int)((sample_pos.x - grid.bounds.min.x) / grid.cellSize.x);
+        cell_idx.y = (int)((sample_pos.y - grid.bounds.min.y) / grid.cellSize.y);
+        cell_idx.z = (int)((sample_pos.z - grid.bounds.min.z) / grid.cellSize.z);
         
-        int step_count = 0;
-        float t = t_near;
+        // Clamp to grid bounds (safe access)
+        cell_idx.x = max(min(cell_idx.x, (int)grid.dims.x - 1), 0);
+        cell_idx.y = max(min(cell_idx.y, (int)grid.dims.y - 1), 0);
+        cell_idx.z = max(min(cell_idx.z, (int)grid.dims.z - 1), 0);
         
-        while (t < t_far && step_count < MAX_STEPS && accumulated_color.w < EARLY_TERMINATION_ALPHA)
-        {
-            float3 sample_pos = ray.origin + t * ray.direction;
-            
-            // Determine which macrocell contains this position
-            int3 cell_idx;
-            cell_idx.x = (int)((sample_pos.x - grid.bounds.min.x) / grid.cellSize.x);
-            cell_idx.y = (int)((sample_pos.y - grid.bounds.min.y) / grid.cellSize.y);
-            cell_idx.z = (int)((sample_pos.z - grid.bounds.min.z) / grid.cellSize.z);
-            
-            // Clamp to grid bounds (safe access)
-            cell_idx.x = max(min(cell_idx.x, (int)grid.dims.x - 1), 0);
-            cell_idx.y = max(min(cell_idx.y, (int)grid.dims.y - 1), 0);
-            cell_idx.z = max(min(cell_idx.z, (int)grid.dims.z - 1), 0);
-            
-            // Get index into device array
-            int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
-            
-            // Safely access majorant value from device memory
-            float majorant = grid.d_majorants[linear_idx];
-            
-            // Debug: print majorant value for first pixel
-            if (x == 100 && y == 100 && step_count == 0) {
-                printf("Sample pos: (%f, %f, %f), cell: (%d, %d, %d), idx: %d, majorant: %f\n",
-                       sample_pos.x, sample_pos.y, sample_pos.z, cell_idx.x, cell_idx.y, cell_idx.z, linear_idx, majorant);
-            }
-            
-            // Use majorant opacity for visualization
-            float4 sample_color = applyTransferFunction(majorant);
-            
-            // Apply opacity
-            sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
-            
-            // Front-to-back compositing
-            accumulated_color = over(accumulated_color, sample_color);
-            
-            t += dt;
-            step_count++;
-        }
+        // Get index into device array
+        int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
         
-        finalColor = over(accumulated_color, finalColor);
+        // Safely access majorant value from device memory
+        float majorant = grid.d_majorants[linear_idx];
+        
+        // Use majorant opacity for visualization
+        float4 sample_color = applyTransferFunction(majorant);
+        
+        // Apply opacity
+        sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
+        
+        // Front-to-back compositing
+        accumulated_color = over(accumulated_color, sample_color);
+        
+        t += dt;
+        step_count++;
     }
-
-    set_pixel(framebuffer, x, y, width, finalColor);
+    
+    return accumulated_color;
 }
 
 /**
@@ -195,7 +158,7 @@ __global__ void visualize_macrocellGrid_kernel(
  * Zero runtime overhead - functions are inlined at compile time
  */
 template<RenderStrategy Strategy>
-__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
+__global__ void render_kernel(unsigned char *framebuffer, int width, int height, MacrocellGrid* macrocellGrid = nullptr)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -233,6 +196,9 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
             volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far));
+        }
+        else if constexpr (Strategy == RenderStrategy::MACROCELL_VISUALIZER) {
+            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid);
         }
         
         finalColor = over(volume_color, finalColor);
@@ -283,9 +249,9 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 /**
  * @brief Dispatch kernel based on strategy
  * CPU-side dispatch happens once per frame, not per pixel
- * Template instantiation determined at compile time for both strategies
+ * Template instantiation determined at compile time for all strategies
  */
-extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy)
+extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy, MacrocellGrid* macrocellGrid = nullptr)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
@@ -297,11 +263,15 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     // Only the selected kernel is compiled into the binary
     if (strat == RenderStrategy::RAY_MARCHER) {
         render_kernel<RenderStrategy::RAY_MARCHER>
-            <<<grid_size, block_size>>>(framebuffer, width, height);
+            <<<grid_size, block_size>>>(framebuffer, width, height, nullptr);
     }
-    else {
+    else if (strat == RenderStrategy::DELTA_TRACKER) {
         render_kernel<RenderStrategy::DELTA_TRACKER>
-            <<<grid_size, block_size>>>(framebuffer, width, height);
+            <<<grid_size, block_size>>>(framebuffer, width, height, nullptr);
+    }
+    else if (strat == RenderStrategy::MACROCELL_VISUALIZER) {
+        render_kernel<RenderStrategy::MACROCELL_VISUALIZER>
+            <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
 
     // Synchronize and check for errors
@@ -329,25 +299,4 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
     scale_framebuffer_kernel<<<grid_size, block_size>>>(src, dst,
                                                         src_width, src_height,
                                                         dst_width, dst_height);
-}
-
-/**
- * @brief Visualize macrocell grid by rendering max values with transfer function
- */
-extern "C" void launch_visualize_macrocellGrid(unsigned char *framebuffer, int width, int height,
-                                                MacrocellGrid* grid)
-{
-    dim3 block_size(16, 16);
-    dim3 grid_size((width + block_size.x - 1) / block_size.x,
-                   (height + block_size.y - 1) / block_size.y);
-
-    // Pass grid pointer directly - kernel will dereference it in device code
-    visualize_macrocellGrid_kernel<<<grid_size, block_size>>>(framebuffer, width, height, grid);
-
-    // Synchronize and check for errors
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess)
-    {
-        printf("CUDA Error after visualize_macrocellGrid_kernel: %s\n", cudaGetErrorString(err));
-    }
 }

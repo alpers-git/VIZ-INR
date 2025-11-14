@@ -29,7 +29,7 @@ namespace neural {
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, MacrocellGrid* macrocellGrid = nullptr);
 extern "C" void upload_launch_params(const LaunchParameters* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
@@ -283,18 +283,18 @@ void Renderer::render() {
     upload_launch_params(&pimpl_->launchParams);
     
     // Render or visualize based on strategy
-    if (strategy_ == RenderStrategy::DELTA_TRACKER && pimpl_->launchParams.macrocellGrid) {
+    if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MACROCELL_VISUALIZER) 
+        && pimpl_->launchParams.macrocellGrid) {
         // Update majorants if transfer function changed
         pimpl_->updateMacrocellMajorants();
         
-        // Visualize macrocell grid for delta tracker mode
-        launch_visualize_macrocellGrid(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y,
-                                      pimpl_->launchParams.macrocellGrid);
-        std::cout << "Visualize completed successfully" << std::endl;
+        // Launch CUDA rendering kernel with macrocell visualization
+        launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
+                         static_cast<int>(strategy_), pimpl_->launchParams.macrocellGrid);
     } else {
         // Launch normal CUDA rendering kernel
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                         static_cast<int>(strategy_));
+                         static_cast<int>(strategy_), nullptr);
     }
     
     // Check if scaling is needed

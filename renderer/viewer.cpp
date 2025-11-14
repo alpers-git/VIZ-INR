@@ -140,7 +140,7 @@ void Viewer::AddArguments()
         .help("Ray step size for volume rendering (default: 0.5)");
     program->add_argument("-m", "--mode")
         .default_value(std::string("marcher"))
-        .help("Rendering mode: 'marcher' or 'tracker' (default: marcher)");
+        .help("Rendering mode: 'marcher', 'tracker', or 'macrocells' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
         .default_value(std::vector<unsigned int>{16,16,16})
         .scan<'u', unsigned int>()
@@ -209,6 +209,8 @@ void Viewer::Run()
         strategy = RenderStrategy::RAY_MARCHER;
     } else if (strategyStr == "tracker") {
         strategy = RenderStrategy::DELTA_TRACKER;
+    } else if (strategyStr == "majdbg") {
+        strategy = RenderStrategy::MACROCELL_VISUALIZER;
     } else {
         std::cerr << "Warning: Unknown strategy '" << strategyStr 
                   << "', defaulting to 'marcher'" << std::endl;
