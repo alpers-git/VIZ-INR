@@ -100,7 +100,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
 /**
  * @brief Visualize macrocell grid by rendering majorant values with transfer function
  */
-__global__ void visualize_macrocellGrid_kernel_v2(
+__global__ void visualize_macrocellGrid_kernel(
     unsigned char *framebuffer, int width, int height,
     MacrocellGrid* grid_ptr)  // Pass pointer - will be dereferenced in kernel
 {
@@ -111,15 +111,6 @@ __global__ void visualize_macrocellGrid_kernel_v2(
         return;
 
     MacrocellGrid grid = *grid_ptr;  // Dereference in device code
-    
-    // Debug: Print majorant info on first thread
-    if (x == 0 && y == 0) {
-        printf("Grid dims: %u x %u x %u\n", grid.dims.x, grid.dims.y, grid.dims.z);
-        if (grid.d_majorants) {
-            printf("Majorant[0]: %f\n", grid.d_majorants[0]);
-            printf("Majorant[1]: %f\n", grid.d_majorants[1]);
-        }
-    }
     
     // Generate ray for this pixel
     uint2 pixel_id = make_uint2(x, y);
@@ -351,7 +342,7 @@ extern "C" void launch_visualize_macrocellGrid(unsigned char *framebuffer, int w
                    (height + block_size.y - 1) / block_size.y);
 
     // Pass grid pointer directly - kernel will dereference it in device code
-    visualize_macrocellGrid_kernel_v2<<<grid_size, block_size>>>(framebuffer, width, height, grid);
+    visualize_macrocellGrid_kernel<<<grid_size, block_size>>>(framebuffer, width, height, grid);
 
     // Synchronize and check for errors
     cudaError_t err = cudaDeviceSynchronize();

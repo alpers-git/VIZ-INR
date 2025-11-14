@@ -219,8 +219,6 @@ struct Renderer::Impl {
             return;
         }
         
-        std::cout << "Updating macrocell majorants..." << std::endl;
-        
         // Copy device grid to host
         MacrocellGrid h_grid;
         CUDA_CHECK(cudaMemcpy(&h_grid, launchParams.macrocellGrid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
@@ -290,7 +288,6 @@ void Renderer::render() {
         pimpl_->updateMacrocellMajorants();
         
         // Visualize macrocell grid for delta tracker mode
-        std::cout << "Calling visualize with macrocellGrid pointer: " << pimpl_->launchParams.macrocellGrid << std::endl;
         launch_visualize_macrocellGrid(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y,
                                       pimpl_->launchParams.macrocellGrid);
         std::cout << "Visualize completed successfully" << std::endl;
