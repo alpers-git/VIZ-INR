@@ -14,9 +14,10 @@ namespace neural {
 /**
  * @brief Pure POD struct for CUDA constant memory
  * 
- * Contains ONLY device-side pointers. The Renderer is responsible for:
+ * Contains device-side pointers for complex objects and direct values for scalars.
+ * The Renderer is responsible for:
  * - Managing the host-side data
- * - Allocating device memory for each parameter
+ * - Allocating device memory for pointer members only
  * - Copying data from host to device using memcpy at appropriate times
  * - Uploading this struct to constant memory
  * 
@@ -27,10 +28,15 @@ struct LaunchParameters {
     AABox<float3>* inrBounds;           // Device pointer to bounding box
     TransferFunction* transferFunction;  // Device pointer to transfer function
     void* inrModel;                     // Device pointer to INR model
-    float* dt;                          // Device pointer to ray marching step size
-    float3* backgroundColor;            // Device pointer to background color
+    float timeStep;                    // Time step for dynamic scenes
 
     MacrocellGrid* macrocellGrid;       // Device pointer to macrocell grid
+    
+    // Scalar values - stored directly, not as pointers
+    float dt;                           // Ray marching step size
+    float3 backgroundColor;             // Background color
+    unsigned int rngSeed;               // RNG seed for random sampling (updated each frame)
+    unsigned int frameID;               // Current frame ID for temporal effects
 };
 
 

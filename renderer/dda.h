@@ -7,6 +7,9 @@
 
 #define DDA_FAST 1
 
+// Define infinity for DDA traversal
+#define DDA_INF __int_as_float(0x7f800000)
+
 namespace dda {
 
 /**
@@ -151,20 +154,20 @@ inline __device__ void dda3(
     if (dir.x == 0.0f) {
         if (org.x < 0.0f || org.x > f_size.x)
             return;
-        t_nr.x = -CUDART_INF;
-        t_nr.x = +CUDART_INF;
+        t_nr.x = -DDA_INF;
+        t_nr.x = +DDA_INF;
     }
     if (dir.y == 0.0f) {
         if (org.y < 0.0f || org.y > f_size.y)
             return;
-        t_nr.y = -CUDART_INF;
-        t_nr.y = +CUDART_INF;
+        t_nr.y = -DDA_INF;
+        t_nr.y = +DDA_INF;
     }
     if (dir.z == 0.0f) {
         if (org.z < 0.0f || org.z > f_size.z)
             return;
-        t_nr.z = -CUDART_INF;
-        t_nr.z = +CUDART_INF;
+        t_nr.z = -DDA_INF;
+        t_nr.z = +DDA_INF;
     }
 
     float ray_t0 = fmaxf(0.0f, dda_reduce_max(t_nr));
@@ -201,9 +204,9 @@ inline __device__ void dda3(
         printf("t_step %f %f %f\n", t_step.x, t_step.y, t_step.z);
     
     float3 t_next = {
-        ((dir.x == 0.0f) ? CUDART_INF : (fabsf(f_cell_end.x - org_in_volume.x) * t_step.x)),
-        ((dir.y == 0.0f) ? CUDART_INF : (fabsf(f_cell_end.y - org_in_volume.y) * t_step.y)),
-        ((dir.z == 0.0f) ? CUDART_INF : (fabsf(f_cell_end.z - org_in_volume.z) * t_step.z))
+        ((dir.x == 0.0f) ? DDA_INF : (fabsf(f_cell_end.x - org_in_volume.x) * t_step.x)),
+        ((dir.y == 0.0f) ? DDA_INF : (fabsf(f_cell_end.y - org_in_volume.y) * t_step.y)),
+        ((dir.z == 0.0f) ? DDA_INF : (fabsf(f_cell_end.z - org_in_volume.z) * t_step.z))
     };
     
     if (dbg)

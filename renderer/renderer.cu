@@ -26,6 +26,29 @@ __device__ float4 applyTransferFunction(float val)
     return launchParams.transferFunction->map(val);
 }
 
+/**
+ * @brief Efficient linear congruential generator (LCG) for random numbers
+ * Very fast pseudo-random number generator suitable for GPU
+ * Uses the MINSTD LCG parameters: a=16807, c=0, m=2^31-1
+ * 
+ * @param seed Input seed (will be modified in-place)
+ * @return Random float in [0, 1)
+ */
+__device__ float device_random_float(unsigned int &seed)
+{
+    // MINSTD LCG parameters
+    constexpr unsigned int a = 16807u;
+    constexpr unsigned int m = 2147483647u;  // 2^31 - 1
+    
+    // LCG recurrence: x_{n+1} = (a * x_n) mod m
+    seed = (a * seed) % m;
+    
+    // Normalize to [0, 1)
+    return float(seed) * (1.0f / 2147483647.0f);
+}
+
+
+
 //=============================================================================
 // RENDERING STRATEGY IMPLEMENTATIONS
 //=============================================================================
@@ -50,7 +73,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     while (t < range.y && step_count < MAX_STEPS)
     {
         float3 sample_pos = ray.origin + t * ray.direction;
-        float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, 0.0f);
+        float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep);
         
         float4 sample_color = applyTransferFunction(value);
         sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
@@ -91,7 +114,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
         fabsf(norm_pos.z)
     );
     
-    return make_float4(color.x, color.y, color.z, 0.5f);
+    return make_float4(color.x, color.y, color.z, launchParams.timeStep);
 }
 
 //=============================================================================
@@ -170,7 +193,15 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
     // Generate ray for this pixel
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
-    float2 jitter = make_float2(0.5f, 0.5f);
+    
+    // Initialize per-pixel RNG seed to ensure uncorrelated random numbers between rays
+    // Combine pixel coordinates, frame ID, and base seed for unique per-pixel randomness
+    unsigned int seed = launchParams.rngSeed;
+    seed ^= launchParams.frameID;  // Vary seed by frame for temporal variation
+    seed ^= (pixel_id.x * 73856093u) ^ (pixel_id.y * 19349663u);
+    
+    // Generate jitter using per-pixel random seed
+    float2 jitter = make_float2(device_random_float(seed), device_random_float(seed));
 
     const Camera &camera = *launchParams.camera;
     Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
@@ -178,8 +209,8 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
     // Cache constant memory reads
     float3 box_min = launchParams.inrBounds->min;
     float3 box_max = launchParams.inrBounds->max;
-    float3 bgColor = *launchParams.backgroundColor;
-    float dt = *launchParams.dt;
+    float3 bgColor = launchParams.backgroundColor;
+    float dt = launchParams.dt;
 
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);

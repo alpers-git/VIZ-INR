@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <fstream>
+#include <ctime>
 
 // External C functions from inr_loader.cu
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
@@ -58,6 +59,9 @@ struct Renderer::Impl {
     // Flag to track if majorants need to be recomputed
     bool majorants_need_update = false;
     
+    // Frame counter for temporal variation
+    unsigned int frameID = 0;
+    
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
@@ -73,8 +77,12 @@ struct Renderer::Impl {
         CUDA_CHECK(cudaMalloc(&launchParams.camera, sizeof(Camera)));
         CUDA_CHECK(cudaMalloc(&launchParams.inrBounds, sizeof(AABox<float3>)));
         CUDA_CHECK(cudaMalloc(&launchParams.transferFunction, sizeof(TransferFunction)));
-        CUDA_CHECK(cudaMalloc(&launchParams.dt, sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&launchParams.backgroundColor, sizeof(float3)));
+        
+        // Initialize scalar values directly (no device allocation needed)
+        launchParams.dt = 0.01f;
+        launchParams.backgroundColor = make_float3(0.0f, 0.0f, 0.0f);
+        launchParams.rngSeed = static_cast<unsigned int>(std::time(nullptr));
+        launchParams.frameID = 0;
         
         launchParams.inrModel = nullptr;
         launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
@@ -114,14 +122,6 @@ struct Renderer::Impl {
         if (launchParams.transferFunction) {
             CUDA_CHECK(cudaFree(launchParams.transferFunction));
             launchParams.transferFunction = nullptr;
-        }
-        if (launchParams.dt) {
-            CUDA_CHECK(cudaFree(launchParams.dt));
-            launchParams.dt = nullptr;
-        }
-        if (launchParams.backgroundColor) {
-            CUDA_CHECK(cudaFree(launchParams.backgroundColor));
-            launchParams.backgroundColor = nullptr;
         }
         
         current_render_resolution = {0, 0};
@@ -234,7 +234,6 @@ struct Renderer::Impl {
         CUDA_CHECK(cudaMemcpy(launchParams.macrocellGrid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
         
         majorants_need_update = false;
-        std::cout << "Macrocell majorants updated!" << std::endl;
     }
 };
 
@@ -276,8 +275,14 @@ void Renderer::render() {
     
     // Copy parameters from host to device
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.dt, &dt, sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.backgroundColor, &backgroundColor, sizeof(float3), cudaMemcpyHostToDevice));
+    
+    // Update scalar values directly (no memcpy needed)
+    pimpl_->launchParams.dt = dt;
+    pimpl_->launchParams.backgroundColor = backgroundColor;
+    pimpl_->launchParams.timeStep = timeStep;
+    
+    // Update frameID for temporal variation (GPU seed variation based on pixel ID and frameID)
+    pimpl_->launchParams.frameID = pimpl_->frameID;
     
     // Upload launch parameters to constant memory
     upload_launch_params(&pimpl_->launchParams);
@@ -296,6 +301,9 @@ void Renderer::render() {
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
                          static_cast<int>(strategy_), nullptr);
     }
+    
+    // Increment frame counter for next frame
+    pimpl_->frameID++;
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -444,4 +452,13 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     
     // Initialize macrocell grid with the loaded model
     pimpl_->initializeMacrocellGrid(d_model);
+}
+
+void Renderer::setTimeStep(float timeStepValue) {
+    timeStep = timeStepValue;
+    // Time step will be uploaded to GPU in the next render() call
+}
+
+float Renderer::getTimeStep() const {
+    return timeStep;
 }
