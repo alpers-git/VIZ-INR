@@ -53,10 +53,6 @@ public:
     void SetTFColormap(const std::vector<float4>& colormap);
     void SetTFOpacityScale(float opacityScale);
     void SetTFRange(float2 range);
-    
-    // Time step for dynamic scenes (in degrees for rotation, etc)
-    void setTimeStep(float timeStep);
-    float getTimeStep() const;
 
     Camera camera;
     float dt = 0.5f;  // Ray marching step size

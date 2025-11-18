@@ -34,7 +34,7 @@ __device__ float4 applyTransferFunction(float val)
  * @param seed Input seed (will be modified in-place)
  * @return Random float in [0, 1)
  */
-__device__ float device_random_float(unsigned int &seed)
+__device__ float randf(unsigned int &seed)
 {
     // MINSTD LCG parameters
     constexpr unsigned int a = 16807u;
@@ -45,6 +45,14 @@ __device__ float device_random_float(unsigned int &seed)
     
     // Normalize to [0, 1)
     return float(seed) * (1.0f / 2147483647.0f);
+}
+
+/**
+ * @brief Compute length of a float3 vector
+ */
+__device__ float length_f3(float3 v)
+{
+    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
 }
 
 
@@ -94,27 +102,104 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
 }
 
 /**
- * @brief Delta Tracking Strategy (Placeholder)
- * Stochastic sampling with null-collision handling
- * TODO: Implement full delta tracking with RNG
+ * @brief Delta Tracking Strategy using Macrocells
+ * Stochastic sampling with null-collision handling using majorants from macrocell grid
  */
-__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range)
+__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
-    // Placeholder: Currently just renders a test pattern
-    // Will be replaced with proper delta tracking implementation
+    if (!grid_ptr || !grid_ptr->d_majorants)
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    MacrocellGrid grid = *grid_ptr;
+    neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+
     
-    float t = (range.x + range.y) * 0.5f;
-    float3 sample_pos = ray.origin + t * ray.direction;
+    // Result color if collision occurs
+    float4 collision_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool collision_found = false;
     
-    // Simple test: color based on position
-    float3 norm_pos = normalize(sample_pos);
-    float3 color = make_float3(
-        fabsf(norm_pos.x),
-        fabsf(norm_pos.y),
-        fabsf(norm_pos.z)
-    );
+    // World-space ray parameter (in world coordinates, not grid)
+    float t_world = range.x;
     
-    return make_float4(color.x, color.y, color.z, launchParams.timeStep);
+    // DDA lambda for delta tracking through macrocells
+    auto delta_tracking_lambda = [&](int3 cellIdx, float t0, float t1) -> bool {
+        if (collision_found)
+            return false;  // Already found collision, terminate
+        
+        // Get linear index into majorants array
+        int cellID = cellIdx.z * grid.dims.x * grid.dims.y + cellIdx.y * grid.dims.x + cellIdx.x;
+        
+        // Get majorant for this cell
+        float majorant = grid.d_majorants[cellID];
+        
+        // Skip empty cells
+        if (majorant <= 0.0000001f)
+            return true;  // Continue to next cell
+        
+        // Delta tracking loop within this macrocell
+        // t0 and t1 are in ray parameter space (along ray direction)
+        float t_sample = t_world;  // Start from current world-space t
+        
+        while (t_sample < t1)
+        {
+            // Sample exponential distance: dt = -ln(1-rand)/majorant
+            // This is scaled by dt (the unit/opacity scale)
+            float rand_val = randf(seed);
+            // Clamp random value to avoid log(0)
+            rand_val = fmaxf(rand_val, 1e-6f);
+            float dt_sample = -logf(1.0f - rand_val) / majorant * dt;
+            
+            t_sample += dt_sample;
+            
+            // Check if we've exited the cell
+            if (t_sample >= t1)
+                break;
+            
+            // Check if we've exited the volume
+            if (t_sample >= range.y)
+                return false;  // Terminate traversal
+            
+            // Sample position in world space
+            float3 sample_pos = ray.origin + t_sample * ray.direction;
+            
+            // Evaluate INR at sampled position
+            float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep);
+            
+            // Apply transfer function
+            float4 sample_color = applyTransferFunction(value);
+            
+            // Null collision test: compare random number directly to opacity
+            // (not pre-multiplied by majorant like in reference)
+            float null_collision_threshold = randf(seed) * majorant;
+            
+            if (sample_color.w > 0.0f && null_collision_threshold < sample_color.w)
+            {
+                // Absorption event - store this color and terminate
+                collision_color = sample_color;
+                collision_color.w = 1.0f;  // Mark as absorption
+                collision_found = true;
+                t_world = t_sample;  // Update world position
+                return false;  // Stop traversal
+            }
+            // Otherwise null collision - continue sampling in this cell
+        }
+        
+        // Update world-space t when exiting cell
+        t_world = t_sample;
+        
+        // Continue to next cell
+        return true;
+    };
+    
+    // Convert ray to grid space and perform DDA traversal
+    float3 grid_origin = ray.origin - grid.bounds.min;
+    float3 grid_direction = ray.direction;
+    float t_max = range.y - range.x;
+    dda::uint3_dda grid_dims = {grid.dims.x, grid.dims.y, grid.dims.z};
+    
+    dda::dda3(grid_origin, grid_direction, t_max, grid_dims, delta_tracking_lambda, false);
+    
+    return collision_color;
 }
 
 //=============================================================================
@@ -201,7 +286,7 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
     seed ^= (pixel_id.x * 73856093u) ^ (pixel_id.y * 19349663u);
     
     // Generate jitter using per-pixel random seed
-    float2 jitter = make_float2(device_random_float(seed), device_random_float(seed));
+    float2 jitter = make_float2(randf(seed), randf(seed));
 
     const Camera &camera = *launchParams.camera;
     Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
@@ -227,7 +312,7 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
             volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-            volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far));
+            volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
         }
         else if constexpr (Strategy == RenderStrategy::MACROCELL_VISUALIZER) {
             volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid);
@@ -299,7 +384,7 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     }
     else if (strat == RenderStrategy::DELTA_TRACKER) {
         render_kernel<RenderStrategy::DELTA_TRACKER>
-            <<<grid_size, block_size>>>(framebuffer, width, height, nullptr);
+            <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
     else if (strat == RenderStrategy::MACROCELL_VISUALIZER) {
         render_kernel<RenderStrategy::MACROCELL_VISUALIZER>

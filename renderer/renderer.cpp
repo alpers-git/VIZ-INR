@@ -453,12 +453,3 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     // Initialize macrocell grid with the loaded model
     pimpl_->initializeMacrocellGrid(d_model);
 }
-
-void Renderer::setTimeStep(float timeStepValue) {
-    timeStep = timeStepValue;
-    // Time step will be uploaded to GPU in the next render() call
-}
-
-float Renderer::getTimeStep() const {
-    return timeStep;
-}
