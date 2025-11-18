@@ -103,7 +103,22 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
 
 /**
  * @brief Delta Tracking Strategy using Macrocells
- * Stochastic sampling with null-collision handling using majorants from macrocell grid
+ * 
+ * Single-channel delta tracking using INR evaluation with proper coordinate conversions.
+ * 
+ * COORDINATE SYSTEMS (CRITICAL):
+ * - World space: ray.origin + t * ray.direction (where t in [range.x, range.y])
+ * - Grid space: Integer grid coordinates in [0, dims), actual position scaled by cellSize
+ * - Normalized space: [0,1] for INR input
+ * 
+ * DDA COORDINATE FLOW:
+ * 1. Ray enters volume at range.x (world t)
+ * 2. World start position: ray.origin + range.x * ray.direction
+ * 3. Grid start: (world_start - bounds.min) * world_to_grid_scale
+ * 4. Lambda receives t0, t1 as DDA-local distances in grid space
+ * 5. To convert back: world_t = range.x + t_dda * grid_to_world_t
+ * 6. World position: world_pos = ray.origin + world_t * ray.direction
+ * 7. INR input: norm_pos = (world_pos - bounds.min) / (bounds.max - bounds.min)
  */
 __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
@@ -113,93 +128,92 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     MacrocellGrid grid = *grid_ptr;
     neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
 
+    float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
-    // Result color if collision occurs
-    float4 collision_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    bool collision_found = false;
+    // Compute coordinate conversion factors
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_normalized = make_float3(1.0f / world_bounds_size.x, 
+                                             1.0f / world_bounds_size.y, 
+                                             1.0f / world_bounds_size.z);
     
-    // World-space ray parameter (in world coordinates, not grid)
-    float t_world = range.x;
+    // Scale from world to grid (world_to_grid_scale = dims / bounds_size)
+    float3 grid_dims_f = make_float3(float(grid.dims.x), float(grid.dims.y), float(grid.dims.z));
+    float3 world_to_grid_scale = grid_dims_f * world_to_normalized;
     
-    // DDA lambda for delta tracking through macrocells
-    auto delta_tracking_lambda = [&](int3 cellIdx, float t0, float t1) -> bool {
-        if (collision_found)
-            return false;  // Already found collision, terminate
-        
-        // Get linear index into majorants array
-        int cellID = cellIdx.z * grid.dims.x * grid.dims.y + cellIdx.y * grid.dims.x + cellIdx.x;
+    // Compute scaled ray direction in grid space and its length
+    float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+    float3 grid_direction = grid_dir_unnormalized / grid_dir_length;
+    float grid_to_world_t = 1.0f / grid_dir_length;
+    
+    // Lambda for processing each macrocell
+    auto process_cell = [&](int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
+        // Validate cell indices
+        if (cellIdx.x < 0 || cellIdx.x >= (int)grid.dims.x ||
+            cellIdx.y < 0 || cellIdx.y >= (int)grid.dims.y ||
+            cellIdx.z < 0 || cellIdx.z >= (int)grid.dims.z)
+            return true;
         
         // Get majorant for this cell
-        float majorant = grid.d_majorants[cellID];
+        int linear_idx = cellIdx.z * (int)grid.dims.x * (int)grid.dims.y + 
+                         cellIdx.y * (int)grid.dims.x + cellIdx.x;
+        float majorant = grid.d_majorants[linear_idx];
         
-        // Skip empty cells
-        if (majorant <= 0.0000001f)
-            return true;  // Continue to next cell
+        if (majorant < 1e-6f)
+            return true;
         
-        // Delta tracking loop within this macrocell
-        // t0 and t1 are in ray parameter space (along ray direction)
-        float t_sample = t_world;  // Start from current world-space t
+        // Delta tracking loop within this cell
+        float t_grid = cell_t0_grid;
         
-        while (t_sample < t1)
+        while (t_grid < cell_t1_grid)
         {
-            // Sample exponential distance: dt = -ln(1-rand)/majorant
-            // This is scaled by dt (the unit/opacity scale)
-            float rand_val = randf(seed);
-            // Clamp random value to avoid log(0)
-            rand_val = fmaxf(rand_val, 1e-6f);
-            float dt_sample = -logf(1.0f - rand_val) / majorant * dt;
+            // Sample exponential distance (randf updates seed in-place)
+            float u = randf(seed);
+            u = fmaxf(u, 1e-7f);
             
-            t_sample += dt_sample;
+            // Step in grid space: -ln(1-u)/mu * dt/grid_dir_length
+            float step_grid = -logf(1.0f - u) / majorant * dt / grid_dir_length;
+            t_grid += step_grid;
             
-            // Check if we've exited the cell
-            if (t_sample >= t1)
+            // Check cell boundary
+            if (t_grid >= cell_t1_grid)
                 break;
             
-            // Check if we've exited the volume
-            if (t_sample >= range.y)
-                return false;  // Terminate traversal
+            // Convert to world t and check volume boundary
+            float t_world = range.x + t_grid * grid_to_world_t;
+            if (t_world >= range.y)
+                return false;
             
-            // Sample position in world space
-            float3 sample_pos = ray.origin + t_sample * ray.direction;
+            // Get world position - INR expects world space coordinates directly
+            float3 world_pos = ray.origin + t_world * ray.direction;
             
-            // Evaluate INR at sampled position
-            float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep);
+            // Evaluate INR directly with world coordinates (matching ray_march)
+            float scalar = model->evaluate(world_pos.x, world_pos.y, world_pos.z, launchParams.timeStep);
+            float4 sample_color = applyTransferFunction(scalar);
             
-            // Apply transfer function
-            float4 sample_color = applyTransferFunction(value);
+            // Collision test: alpha / majorant (randf updates seed in-place)
+            float collision_test = randf(seed);
             
-            // Null collision test: compare random number directly to opacity
-            // (not pre-multiplied by majorant like in reference)
-            float null_collision_threshold = randf(seed) * majorant;
-            
-            if (sample_color.w > 0.0f && null_collision_threshold < sample_color.w)
+            if (collision_test < sample_color.w / majorant)
             {
-                // Absorption event - store this color and terminate
-                collision_color = sample_color;
-                collision_color.w = 1.0f;  // Mark as absorption
-                collision_found = true;
-                t_world = t_sample;  // Update world position
-                return false;  // Stop traversal
+                result = sample_color;
+                result.w = 1.0f;
+                return false;
             }
-            // Otherwise null collision - continue sampling in this cell
         }
         
-        // Update world-space t when exiting cell
-        t_world = t_sample;
-        
-        // Continue to next cell
         return true;
     };
     
-    // Convert ray to grid space and perform DDA traversal
-    float3 grid_origin = ray.origin - grid.bounds.min;
-    float3 grid_direction = ray.direction;
-    float t_max = range.y - range.x;
-    dda::uint3_dda grid_dims = {grid.dims.x, grid.dims.y, grid.dims.z};
+    // Setup DDA call
+    float3 world_start = ray.origin + range.x * ray.direction;
+    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
+    float t_max_grid = (range.y - range.x) * grid_dir_length;
+    dda::uint3_dda grid_dims_struct = {grid.dims.x, grid.dims.y, grid.dims.z};
     
-    dda::dda3(grid_origin, grid_direction, t_max, grid_dims, delta_tracking_lambda, false);
+    dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
     
-    return collision_color;
+    return result;
 }
 
 //=============================================================================

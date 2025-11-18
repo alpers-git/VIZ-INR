@@ -490,7 +490,7 @@ void Viewer::DrawGUI() {
         ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
         
         // Time Step slider (0-180 degrees)
-        ImGui::SliderFloat("Time Step", &renderer->timeStep, 0.0f, 1.0f, "%.4f");
+        ImGui::SliderFloat("Time Step", &renderer->timeStep, 0.0f, 2.0f, "%.4f");
 
     }
 
