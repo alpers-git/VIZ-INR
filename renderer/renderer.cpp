@@ -9,9 +9,18 @@
 #include <fstream>
 #include <ctime>
 
+// Forward declaration of MacrocellGrid (defined in macrocellGrid.cuh, compiled in macrocellGrid.cu)
+struct MacrocellGrid;
+
 // External C functions from inr_loader.cu
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
+
+// External C function from macrocellGrid.cu for cleanup
+extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid);
+extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax);
+extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
+extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
 
 // Forward declaration for neural model
 namespace neural {
@@ -44,6 +53,9 @@ struct Renderer::Impl {
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
     unsigned char* h_display_framebuffer;   // Host copy of display framebuffer (pinned for efficiency)
     
+    // Accumulation buffer for Monte Carlo denoising
+    float4* d_accumulation_buffer;          // Device accumulation buffer (float4)
+    
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
     
@@ -56,20 +68,27 @@ struct Renderer::Impl {
     size_t render_framebuffer_size;
     size_t display_framebuffer_size;
     
+    // Accumulation state tracking
+    unsigned int accumID = 0;
+    
     // Flag to track if majorants need to be recomputed
     bool majorants_need_update = false;
     
     // Frame counter for temporal variation
     unsigned int frameID = 0;
     
+    // Macrocell grid dimensions
+    uint3 macrocellGridDims = {16, 16, 16};  // Default 16^3 grid
+    
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
+             d_accumulation_buffer(nullptr),
              h_transferFunction(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
-             display_framebuffer_size(0) {
+             display_framebuffer_size(0){
         // Allocate host-side transfer function cache
         h_transferFunction = new TransferFunction();
         
@@ -83,6 +102,9 @@ struct Renderer::Impl {
         launchParams.backgroundColor = make_float3(0.0f, 0.0f, 0.0f);
         launchParams.rngSeed = static_cast<unsigned int>(std::time(nullptr));
         launchParams.frameID = 0;
+        launchParams.accumID = 0;
+        launchParams.enableAccumulation = true;  // Accumulation enabled by default
+        launchParams.accumBuffer = nullptr;
         
         launchParams.inrModel = nullptr;
         launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
@@ -105,6 +127,10 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFreeHost(h_display_framebuffer));
             h_display_framebuffer = nullptr;
         }
+        if (d_accumulation_buffer) {
+            CUDA_CHECK(cudaFree(d_accumulation_buffer));
+            d_accumulation_buffer = nullptr;
+        }
         
         // Free host-side transfer function cache
         delete h_transferFunction;
@@ -124,10 +150,25 @@ struct Renderer::Impl {
             launchParams.transferFunction = nullptr;
         }
         
+        // Clean up macrocell grid if allocated
+        if (launchParams.macrocellGrid) {
+            cleanup_macrocell_grid(launchParams.macrocellGrid);
+            CUDA_CHECK(cudaFree(launchParams.macrocellGrid));
+            launchParams.macrocellGrid = nullptr;
+        }
+        
         current_render_resolution = {0, 0};
         current_display_resolution = {0, 0};
         render_framebuffer_size = 0;
         display_framebuffer_size = 0;
+    }
+    
+    // Reset accumulation buffer to start fresh accumulation
+    void resetAccumulation() {
+        accumID = 0;
+        // if (d_accumulation_buffer) {
+        //     CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, sizeof(float4) * current_render_resolution.x * current_render_resolution.y));
+        // }
     }
     
     // Allocate or reallocate framebuffers only if size changed
@@ -137,9 +178,10 @@ struct Renderer::Impl {
         bool display_changed = (displayRes.x != current_display_resolution.x || 
                                displayRes.y != current_display_resolution.y);
         
-        // Calculate required sizes (RGBA = 4 bytes per pixel)
+        // Calculate required sizes (RGBA = 4 bytes per pixel, or 16 bytes for float4)
         size_t new_render_size = static_cast<size_t>(renderRes.x) * renderRes.y * 4;
         size_t new_display_size = static_cast<size_t>(displayRes.x) * displayRes.y * 4;
+        size_t new_accum_size = static_cast<size_t>(renderRes.x) * renderRes.y * sizeof(float4);
         
         // Reallocate render framebuffer if needed
         if (render_changed) {
@@ -155,6 +197,17 @@ struct Renderer::Impl {
             
             std::cout << "Allocated render framebuffer: " << renderRes.x << "x" << renderRes.y 
                       << " (" << (new_render_size / 1024.0 / 1024.0) << " MB)" << std::endl;
+        }
+        
+        // Reallocate accumulation buffer if render resolution changed
+        if (render_changed) {
+            if (d_accumulation_buffer) {
+                CUDA_CHECK(cudaFree(d_accumulation_buffer));
+                d_accumulation_buffer = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_accumulation_buffer, new_accum_size));
+            CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, new_accum_size));
+            launchParams.accumBuffer = d_accumulation_buffer;
         }
         
         // Reallocate display framebuffer if needed
@@ -186,32 +239,27 @@ struct Renderer::Impl {
     void initializeMacrocellGrid(void* d_model) {
         std::cout << "Initializing macrocell grid..." << std::endl;
         
-        uint3 gridDims = {16, 16, 16};
-        
-        // Get bounds from device (we need to copy them back to host to use locally)
+        // Get bounds from device
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
         
-        MacrocellGrid h_grid;
-        h_grid.allocate(gridDims, h_bounds);
-        
-        MacrocellGrid* d_grid = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_grid, sizeof(MacrocellGrid)));
-        CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        // Use C wrapper to allocate grid on device with stored dimensions
+        MacrocellGrid* d_grid = allocate_macrocell_grid(macrocellGridDims, h_bounds.min, h_bounds.max);
         
         // Store device pointer to macrocell grid in launch parameters
         launchParams.macrocellGrid = d_grid;
         
         std::cout << "Computing macrocell grid bounds..." << std::endl;
-        h_grid.launchComputeMacrocells(reinterpret_cast<neural::FCNNModelDevice*>(d_model), 0.0f);
+        std::cout << "  Grid dimensions: " << macrocellGridDims.x << " x " 
+                  << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
         
-        CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        // Use C wrapper to launch computation
+        launch_compute_macrocells(d_grid, d_model, 0.0f);
         
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
         
-        std::cout << "Macrocell grid initialized successfully! (majorants will be computed after transfer function setup)" << std::endl;
+        std::cout << "Macrocell grid initialized successfully!" << std::endl;
     }
     
     void updateMacrocellMajorants() {
@@ -219,19 +267,12 @@ struct Renderer::Impl {
             return;
         }
         
-        // Copy device grid to host
-        MacrocellGrid h_grid;
-        CUDA_CHECK(cudaMemcpy(&h_grid, launchParams.macrocellGrid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
-        
         // Copy transfer function from device to host
         CUDA_CHECK(cudaMemcpy(h_transferFunction, launchParams.transferFunction, 
                              sizeof(TransferFunction), cudaMemcpyDeviceToHost));
         
-        // Compute majorants on the host grid (which will call the kernel)
-        h_grid.launchUpdateMajorants(*h_transferFunction);
-        
-        // Copy updated grid back to device
-        CUDA_CHECK(cudaMemcpy(launchParams.macrocellGrid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+        // Use C wrapper to launch majorant update
+        launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
         
         majorants_need_update = false;
     }
@@ -283,6 +324,7 @@ void Renderer::render() {
     
     // Update frameID for temporal variation (GPU seed variation based on pixel ID and frameID)
     pimpl_->launchParams.frameID = pimpl_->frameID;
+    pimpl_->launchParams.accumID = pimpl_->accumID;
     
     // Upload launch parameters to constant memory
     upload_launch_params(&pimpl_->launchParams);
@@ -302,6 +344,7 @@ void Renderer::render() {
                          static_cast<int>(strategy_), nullptr);
     }
     
+    pimpl_->accumID++;
     // Increment frame counter for next frame
     pimpl_->frameID++;
     
@@ -374,6 +417,12 @@ void Renderer::setINRBounds(const AABox<float3>& bounds) {
               << bounds.max.x << ", " << bounds.max.y << ", " << bounds.max.z << ")" << std::endl;
 }
 
+void Renderer::setMacrocellGridDimensions(uint3 gridDims) {
+    pimpl_->macrocellGridDims = gridDims;
+    std::cout << "Macrocell grid dimensions set to: " 
+              << gridDims.x << " x " << gridDims.y << " x " << gridDims.z << std::endl;
+}
+
 void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     // Get the current transfer function from device
     CUDA_CHECK(cudaMemcpy(pimpl_->h_transferFunction, pimpl_->launchParams.transferFunction, 
@@ -398,6 +447,7 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     
     // Mark majorants for update
     pimpl_->majorants_need_update = true;
+    pimpl_->resetAccumulation();
     
     // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
 }
@@ -417,7 +467,7 @@ void Renderer::SetTFOpacityScale(float opacityScale) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
-    pimpl_->majorants_need_update = true;
+    pimpl_->resetAccumulation();
 }
 
 void Renderer::SetTFRange(float2 range) {
@@ -435,7 +485,18 @@ void Renderer::SetTFRange(float2 range) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
-    pimpl_->majorants_need_update = true;
+    pimpl_->resetAccumulation();
+}
+
+void Renderer::setEnableAccumulation(bool enable) {
+    pimpl_->launchParams.enableAccumulation = enable;
+    if (!enable) {
+        pimpl_->resetAccumulation();
+    }
+}
+
+void Renderer::resetAccumulation() {
+    pimpl_->resetAccumulation();
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {

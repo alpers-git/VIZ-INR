@@ -122,7 +122,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
  */
 __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
-    if (!grid_ptr || !grid_ptr->d_majorants)
+    if (!grid_ptr || !grid_ptr->d_majorants_texture)
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     MacrocellGrid grid = *grid_ptr;
@@ -153,11 +153,8 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
             cellIdx.y < 0 || cellIdx.y >= (int)grid.dims.y ||
             cellIdx.z < 0 || cellIdx.z >= (int)grid.dims.z)
             return true;
-        
-        // Get majorant for this cell
-        int linear_idx = cellIdx.z * (int)grid.dims.x * (int)grid.dims.y + 
-                         cellIdx.y * (int)grid.dims.x + cellIdx.x;
-        float majorant = grid.d_majorants[linear_idx];
+        // Get majorant for this macrocell
+        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
         if (majorant < 1e-6f)
             return true;
@@ -226,7 +223,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
  */
 __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr)
 {
-    if (!grid_ptr || !grid_ptr->d_majorants)
+    if (!grid_ptr || !grid_ptr->d_majorants_texture)
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     MacrocellGrid grid = *grid_ptr;  // Dereference in device code
@@ -254,10 +251,10 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
         cell_idx.z = max(min(cell_idx.z, (int)grid.dims.z - 1), 0);
         
         // Get index into device array
-        int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
+        // int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
         
-        // Safely access majorant value from device memory
-        float majorant = grid.d_majorants[linear_idx];
+        // Safely access majorant value from 3D texture
+        float majorant = grid.getMajorant(cell_idx.x, cell_idx.y, cell_idx.z);
         
         // Use majorant opacity for visualization
         float4 sample_color = applyTransferFunction(majorant);
@@ -333,6 +330,32 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
         }
         
         finalColor = over(volume_color, finalColor);
+    }
+
+    // Apply accumulation blending if enabled
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0)
+    {
+        // Index for float4 accumulation buffer
+        int accum_idx = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+        
+        // Blend: finalColor = (newColor + accumID * accumColor) / (accumID + 1)
+        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+        
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+        
+        // Update accumulation buffer
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer)
+    {
+        // First frame: just store the color
+        int accum_idx = y * width + x;
+        launchParams.accumBuffer[accum_idx] = finalColor;
     }
 
     set_pixel(framebuffer, x, y, width, finalColor);

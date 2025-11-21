@@ -9,8 +9,13 @@
 #include <vector_functions.h>
 
 #ifndef __CUDACC__
-    #define __host__
-    #define __device__
+    // Only define these if not already defined by CUDA headers
+    #ifndef __host__
+        #define __host__
+    #endif
+    #ifndef __device__
+        #define __device__
+    #endif
 #endif
 
 //=============================================================================
@@ -46,6 +51,9 @@ public:
     // Set the INR bounding box for rendering
     void setINRBounds(const AABox<float3>& bounds);
     
+    // Set macrocell grid dimensions
+    void setMacrocellGridDimensions(uint3 gridDims);
+    
     // Load INR model weights to GPU
     void loadINRModel(const std::string& weightsPath);
     
@@ -53,6 +61,10 @@ public:
     void SetTFColormap(const std::vector<float4>& colormap);
     void SetTFOpacityScale(float opacityScale);
     void SetTFRange(float2 range);
+    
+    // Accumulation control
+    void setEnableAccumulation(bool enable);
+    void resetAccumulation();
 
     Camera camera;
     float dt = 0.5f;  // Ray marching step size

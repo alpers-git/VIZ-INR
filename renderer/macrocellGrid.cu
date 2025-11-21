@@ -63,6 +63,7 @@ void MacrocellGrid::launchComputeMacrocells(neural::FCNNModelDevice* model, floa
  * @brief Host function implementation for launchUpdateMajorants
  * 
  * This is defined in the .cu file so it can use kernel launch syntax.
+ * Binds the surface reference to the 3D array before launching the kernel.
  */
 void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
     if (d_minmax == nullptr) {
@@ -70,8 +71,8 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
         return;
     }
     
-    if (d_majorants == nullptr) {
-        printf("ERROR: Majorant grid not allocated. Call allocate() first.\n");
+    if (d_majorants_array == nullptr || d_majorants_temp == nullptr) {
+        printf("ERROR: Majorant buffers not allocated. Call allocate() first.\n");
         return;
     }
     
@@ -90,6 +91,22 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
+        return;
+    }
+    
+    // Copy computed majorants from linear buffer to 3D array
+    // Simpler approach: use cudaMemcpy3D with proper extent in bytes for width
+    cudaPitchedPtr srcPtr = make_cudaPitchedPtr(d_majorants_temp, dims.x * sizeof(float), dims.x, dims.y);
+    
+    cudaMemcpy3DParms copyParams = {0};
+    copyParams.srcPtr = srcPtr;
+    copyParams.dstArray = d_majorants_array;
+    copyParams.extent = make_cudaExtent(dims.x, dims.y, dims.z);  // Extent in elements, not bytes
+    copyParams.kind = cudaMemcpyDeviceToDevice;
+    
+    err = cudaMemcpy3D(&copyParams);
+    if (err != cudaSuccess) {
+        printf("ERROR: Failed to copy majorants to 3D array: %s\n", cudaGetErrorString(err));
     }
 }
 
@@ -243,66 +260,191 @@ __global__ void UpdateMajorants(
     // Get linear index for this cell
     int cell_idx = grid.getIndex(cx, cy, cz);
     
-    // Skip if majorants not allocated
-    if (grid.d_majorants == nullptr)
-        return;
-    
     // Get min/max values for this macrocell
     float2 minmax = grid.d_minmax[cell_idx];
     float min_val = minmax.x;
     float max_val = minmax.y;
     
+    // Compute majorant opacity value
+    float majorant = 0.0f;
+    
     // Handle empty/degenerate cases
     if (max_val < min_val) {
-        grid.d_majorants[cell_idx] = 0.0f;
-        return;
+        majorant = 0.0f;
+    }
+    else if (min_val == max_val) {
+        majorant = min_val;
+    }
+    else {
+        // Map value range to transfer function normalized space [0, 1]
+        // First, normalize values to tf's value range
+        float norm_min = (min_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
+        float norm_max = (max_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
+        
+        // Clamp to [0, 1]
+        norm_min = fmaxf(0.0f, fminf(1.0f, norm_min));
+        norm_max = fmaxf(0.0f, fminf(1.0f, norm_max));
+        
+        // Ensure min <= max after normalization
+        if (norm_min > norm_max) {
+            float temp = norm_min;
+            norm_min = norm_max;
+            norm_max = temp;
+        }
+        
+        // Sample the transfer function across the range
+        float max_opacity = 0.0f;
+        float texel_count = 256.0f;  // Assume 256 texels in the transfer function (typical resolution)
+        
+        // Calculate starting and ending texel indices
+        int addr_min = max(0, (int)floor(norm_min * texel_count));
+        int addr_max = min((int)ceil(norm_max * texel_count) - 1, (int)(texel_count - 1));
+        
+        // Iterate through all texels in the range
+        for (int i = addr_min; i <= addr_max; ++i) {
+            // Sample at texel center: (i + 0.5) / texel_count
+            float4 color = tex1D<float4>(tf.colormapTexture, (float(i) + 0.5f) / texel_count);
+            float opacity = color.w * tf.opacityScale;
+            max_opacity = fmaxf(max_opacity, opacity);
+        }
+        
+        // Also sample at the boundary points for accuracy
+        float4 color_min = tf.sample(norm_min);
+        max_opacity = fmaxf(max_opacity, color_min.w * tf.opacityScale);
+        
+        float4 color_max = tf.sample(norm_max);
+        max_opacity = fmaxf(max_opacity, color_max.w * tf.opacityScale);
+        
+        majorant = max_opacity;
     }
     
-    if (min_val == max_val) {
-        grid.d_majorants[cell_idx] = min_val;
-        return;
+    // Write to temporary linear buffer
+    grid.d_majorants_temp[cell_idx] = majorant;
+}
+
+//=============================================================================
+// MACROCELL GRID CLEANUP
+//=============================================================================
+
+/**
+ * @brief Host implementation for cleanupMajorants
+ * 
+ * Properly destroys the texture object and frees the 3D CUDA array.
+ */
+void MacrocellGrid::cleanupMajorants() {
+    if (d_majorants_texture) {
+        CUDA_CHECK(cudaDestroyTextureObject(d_majorants_texture));
+        d_majorants_texture = 0;
     }
-    
-    // Map value range to transfer function normalized space [0, 1]
-    // First, normalize values to tf's value range
-    float norm_min = (min_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
-    float norm_max = (max_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
-    
-    // Clamp to [0, 1]
-    norm_min = fmaxf(0.0f, fminf(1.0f, norm_min));
-    norm_max = fmaxf(0.0f, fminf(1.0f, norm_max));
-    
-    // Ensure min <= max after normalization
-    if (norm_min > norm_max) {
-        float temp = norm_min;
-        norm_min = norm_max;
-        norm_max = temp;
+    if (d_majorants_array) {
+        CUDA_CHECK(cudaFreeArray(d_majorants_array));
+        d_majorants_array = nullptr;
     }
-    
-    // Sample the transfer function across the range
-    // We iterate through texture coordinates in the normalized range
-    float max_opacity = 0.0f;
-    float texel_count = 256.0f;  // Assume 256 texels in the transfer function (typical resolution)
-    
-    // Calculate starting and ending texel indices
-    int addr_min = max(0, (int)floor(norm_min * texel_count));
-    int addr_max = min((int)ceil(norm_max * texel_count) - 1, (int)(texel_count - 1));
-    
-    // Iterate through all texels in the range
-    for (int i = addr_min; i <= addr_max; ++i) {
-        // Sample at texel center: (i + 0.5) / texel_count
-        float4 color = tex1D<float4>(tf.colormapTexture, (float(i) + 0.5f) / texel_count);
-        float opacity = color.w * tf.opacityScale;
-        max_opacity = fmaxf(max_opacity, opacity);
+    if (d_majorants_temp) {
+        CUDA_CHECK(cudaFree(d_majorants_temp));
+        d_majorants_temp = nullptr;
     }
+}
+
+/**
+ * @brief Host implementation for cleanup
+ * 
+ * Cleans up all device memory associated with the MacrocellGrid,
+ * including minmax buffer and majorant texture.
+ */
+void MacrocellGrid::cleanup() {
+    if (d_minmax) {
+        CUDA_CHECK(cudaFree(d_minmax));
+        d_minmax = nullptr;
+    }
+    cleanupMajorants();
+}
+
+//=============================================================================
+// C WRAPPER FUNCTIONS FOR HOST CODE
+//=============================================================================
+
+/**
+ * @brief C wrapper to clean up a MacrocellGrid from host code
+ * 
+ * This function allows renderer.cpp (compiled as C++) to clean up the MacrocellGrid
+ * without needing to include the full CUDA header.
+ * 
+ * @param d_grid Device pointer to the MacrocellGrid to clean up
+ */
+extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid) {
+    if (!d_grid) return;
     
-    // Also sample at the boundary points for accuracy
-    float4 color_min = tf.sample(norm_min);
-    max_opacity = fmaxf(max_opacity, color_min.w * tf.opacityScale);
+    // Copy grid from device to host
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
     
-    float4 color_max = tf.sample(norm_max);
-    max_opacity = fmaxf(max_opacity, color_max.w * tf.opacityScale);
+    // Call the cleanup method
+    h_grid.cleanup();
+}
+
+/**
+ * @brief C wrapper to allocate and initialize a MacrocellGrid on device
+ * 
+ * @param gridDims Dimensions of the grid (x, y, z)
+ * @param boundsMin Minimum corner of world bounds
+ * @param boundsMax Maximum corner of world bounds
+ * @return Device pointer to allocated MacrocellGrid
+ */
+extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax) {
+    AABox<float3> bounds;
+    bounds.min = boundsMin;
+    bounds.max = boundsMax;
     
-    // Store the maximum opacity as the majorant
-    grid.d_majorants[cell_idx] = max_opacity;
+    // Create on host
+    MacrocellGrid h_grid;
+    h_grid.allocate(gridDims, bounds);
+    
+    // Allocate on device
+    MacrocellGrid* d_grid = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_grid, sizeof(MacrocellGrid)));
+    CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+    
+    return d_grid;
+}
+
+/**
+ * @brief C wrapper to launch macrocell computation
+ * 
+ * @param d_grid Device pointer to MacrocellGrid
+ * @param d_model Device pointer to INR model
+ * @param time Time coordinate for model evaluation
+ */
+extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time) {
+    if (!d_grid) return;
+    
+    // Copy grid from device to host
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    
+    // Launch computation
+    h_grid.launchComputeMacrocells(reinterpret_cast<neural::FCNNModelDevice*>(d_model), time);
+    
+    // Copy back to device
+    CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+}
+
+/**
+ * @brief C wrapper to launch majorant update
+ * 
+ * @param d_grid Device pointer to MacrocellGrid
+ * @param h_tf Host pointer to TransferFunction
+ */
+extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf) {
+    if (!d_grid || !h_tf) return;
+    
+    // Copy grid from device to host
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    
+    // Launch update
+    h_grid.launchUpdateMajorants(*h_tf);
+    
+    // Copy back to device
+    CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }

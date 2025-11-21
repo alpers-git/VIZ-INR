@@ -3,10 +3,11 @@
 #include <cuda_runtime.h>
 #include "camera.h"
 #include "mathHelpers.h"
-#include "macrocellGrid.cuh"
 #include "transferFunction.h"
 
-// Forward declaration for host code, full definition in CUDA files
+// Forward declarations - full definitions in CUDA files
+struct MacrocellGrid;
+
 namespace neural {
     struct FCNNModelDevice;
 }
@@ -31,6 +32,11 @@ struct LaunchParameters {
     float timeStep;                    // Time step for dynamic scenes
 
     MacrocellGrid* macrocellGrid;       // Device pointer to macrocell grid
+    
+    // Accumulation buffer for Monte Carlo denoising
+    float4* accumBuffer;                // Device pointer to accumulation buffer
+    unsigned int accumID;               // Accumulation counter (incremented each frame, reset on changes)
+    bool enableAccumulation;            // Whether to enable accumulation-based denoising
     
     // Scalar values - stored directly, not as pointers
     float dt;                           // Ray marching step size

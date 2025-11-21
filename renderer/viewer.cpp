@@ -144,6 +144,7 @@ void Viewer::AddArguments()
     program->add_argument("-mc", "--macrocells")
         .default_value(std::vector<unsigned int>{16,16,16})
         .scan<'u', unsigned int>()
+        .nargs(3)
         .help("Number of macrocells in the grid (default: 16 16 16)");
 }
 
@@ -235,6 +236,10 @@ void Viewer::Run()
     
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
+    
+    // Set macrocell grid dimensions from command line arguments
+    auto mcDims = program->get<std::vector<unsigned int>>("--macrocells");
+    renderer->setMacrocellGridDimensions({mcDims[0], mcDims[1], mcDims[2]});
     
     // Set background color from command line arguments
     auto bgColor = program->get<std::vector<float>>("--background");
@@ -352,17 +357,28 @@ void Viewer::ProcessInputs() {
         
         // Check if left mouse button is pressed
         if (mouseState.leftButtonDown)
+        {
             LeftMouseDrag(mouseState.position, mouseState.delta);
+            renderer->resetAccumulation();
+        }
         if (mouseState.middleButtonDown)
+        {
             CenterMouseDrag(mouseState.position, mouseState.delta);
+            renderer->resetAccumulation();
+        }
         if (mouseState.rightButtonDown)
+        {
             RightMouseDrag(mouseState.position, mouseState.delta);
+            renderer->resetAccumulation();
+        }
     }
     if(glfw->key.isPressed(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)){
         renderer->dt *= 1.1f;
+        renderer->resetAccumulation();
     }
     if(glfw->key.isPressed(GLFW_KEY_MINUS)){
         renderer->dt *= 0.9f;
+        renderer->resetAccumulation();
     }
 }
 
@@ -441,11 +457,15 @@ void Viewer::DrawGUI() {
     }
 
     if(transferFunction->OpacityScaleChanged())
+    {
         renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
+    }
 
     if(transferFunction->RangeChanged())
+    {
         renderer->SetTFRange(make_float2(transferFunction->GetRange().x,
                 transferFunction->GetRange().y));
+    }
 
     if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
@@ -468,31 +488,49 @@ void Viewer::DrawGUI() {
             auto viewPortResolution = renderer->getViewPortResolution();
             
             // setFrameResolution automatically recalculates framebuffer resolution
+            // and calls resetAccumulation internally when resolution changes
             renderer->setFrameResolution(
                 {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f), 
                 static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
         }
+        static bool enableAccum=true;
+        if(ImGui::Checkbox("Enable Accumulation", &enableAccum)){
+            renderer->setEnableAccumulation(enableAccum);
+        }
         //Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
-        ImGui::InputFloat("Ray Step Size", &renderer->dt);
+        if(ImGui::InputFloat("Ray Step Size", &renderer->dt))
+            renderer->resetAccumulation();
         ImGui::SameLine();
-        if (ImGui::Button("Reset##99"))
-            renderer->dt = 0.5f;
+        if (ImGui::Button("Reset##99")) {
+            renderer->dt = 0.1f;
+            renderer->resetAccumulation();
+        }
 
         ImGui::SameLine();
-        if (ImGui::Button("+"))
+        if (ImGui::Button("+")) {
             renderer->dt *= 1.1f;
+            renderer->resetAccumulation();
+        }
 
         ImGui::SameLine();
-        if (ImGui::Button("-"))
+        if (ImGui::Button("-")) {
             renderer->dt *= 0.9f;
+            renderer->resetAccumulation();
+        }
 
         // Background color picker (normalized 0-1 RGB)
+        float3 prev_bg = renderer->backgroundColor;
         ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
-        
-        // Time Step slider (0-180 degrees)
-        ImGui::SliderFloat("Time Step", &renderer->timeStep, 0.0f, 2.0f, "%.4f");
-
+        if (prev_bg.x != renderer->backgroundColor.x || 
+            prev_bg.y != renderer->backgroundColor.y || 
+            prev_bg.z != renderer->backgroundColor.z) {
+            renderer->resetAccumulation();
+        }
     }
+
+    // Time Step slider (0-180 degrees) - already resets accumulation
+    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, 0.0f, 1.4f, "%.4f"))
+        renderer->resetAccumulation();
 
     ImGui::End();
 }

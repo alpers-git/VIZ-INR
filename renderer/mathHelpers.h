@@ -157,7 +157,9 @@ public:
     
     // Reset to invalid state (min = +INF, max = -INF)
     __host__ __device__ void reset() {
-        const float inf = std::numeric_limits<float>::infinity();
+        // Use a large finite value that works on both host and device
+        // This avoids issues with std::numeric_limits and CUDA functions
+        const float inf = 1e38f;  // Effectively infinity for floating point comparisons
         min = Traits::makeT(inf);
         max = Traits::makeT(-inf);
     }
