@@ -4,8 +4,11 @@
 #include "transferFunction.h"
 #include "INR/fcnn_model.cuh"
 
+// Static storage for the single majorants array used by the texture
+static cudaArray* s_majorants_array = nullptr;
+
 // Forward declaration of UpdateMajorants kernel (defined later in this file)
-__global__ void UpdateMajorants(MacrocellGrid grid, const TransferFunction tf);
+__global__ void UpdateMajorants(MacrocellGrid grid, const TransferFunction tf, cudaSurfaceObject_t surface);
 
 //=============================================================================
 // ERROR HANDLING
@@ -60,10 +63,49 @@ void MacrocellGrid::launchComputeMacrocells(neural::FCNNModelDevice* model, floa
 }
 
 /**
+ * @brief Allocate grid resources including the majorants texture bound to a single CUDA array
+ */
+void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds) {
+    dims = gridDims;
+    bounds = worldBounds;
+
+    // Compute cell size
+    float3 extent = bounds.size();
+    cellSize = make_float3(
+        extent.x / dims.x,
+        extent.y / dims.y,
+        extent.z / dims.z
+    );
+
+    // Allocate device memory for min/max
+    size_t numCells = size_t(dims.x) * size_t(dims.y) * size_t(dims.z);
+    CUDA_CHECK(cudaMalloc(&d_minmax, numCells * sizeof(float2)));
+
+    // Allocate a single 3D CUDA array for majorant storage (enable surface writes)
+    cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float>();
+    CUDA_CHECK(cudaMalloc3DArray(&s_majorants_array, &channelDesc,
+                                 make_cudaExtent(dims.x, dims.y, dims.z), cudaArraySurfaceLoadStore));
+
+    // Create texture object for read-only access to the array
+    cudaResourceDesc resDesc{};
+    resDesc.resType = cudaResourceTypeArray;
+    resDesc.res.array.array = s_majorants_array;
+
+    cudaTextureDesc texDesc{};
+    texDesc.filterMode = cudaFilterModePoint;
+    texDesc.addressMode[0] = cudaAddressModeClamp;
+    texDesc.addressMode[1] = cudaAddressModeClamp;
+    texDesc.addressMode[2] = cudaAddressModeClamp;
+    texDesc.readMode = cudaReadModeElementType;
+    texDesc.normalizedCoords = 1;
+
+    CUDA_CHECK(cudaCreateTextureObject(&d_majorants_texture, &resDesc, &texDesc, nullptr));
+}
+
+/**
  * @brief Host function implementation for launchUpdateMajorants
  * 
- * This is defined in the .cu file so it can use kernel launch syntax.
- * Binds the surface reference to the 3D array before launching the kernel.
+ * Launches the UpdateMajorants kernel which writes directly to the single 3D CUDA array via a transient surface.
  */
 void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
     if (d_minmax == nullptr) {
@@ -71,8 +113,8 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
         return;
     }
     
-    if (d_majorants_array == nullptr || d_majorants_temp == nullptr) {
-        printf("ERROR: Majorant buffers not allocated. Call allocate() first.\n");
+    if (s_majorants_array == nullptr || d_majorants_texture == 0) {
+        printf("ERROR: Majorant array/texture not allocated. Call allocate() first.\n");
         return;
     }
     
@@ -84,30 +126,24 @@ void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
         (dims.z + block_size.z - 1) / block_size.z
     );
     
-    // Launch the update kernel - pass this by value
-    UpdateMajorants<<<grid_size, block_size>>>(*this, tf);
+    // Create a transient surface object bound to the array for kernel writes
+    cudaResourceDesc surfResDesc{};
+    surfResDesc.resType = cudaResourceTypeArray;
+    surfResDesc.res.array.array = s_majorants_array;
+    cudaSurfaceObject_t surface = 0;
+    CUDA_CHECK(cudaCreateSurfaceObject(&surface, &surfResDesc));
+
+    // Launch the update kernel - writes to s_majorants_array via surface
+    UpdateMajorants<<<grid_size, block_size>>>(*this, tf, surface);
     
     // Synchronize and check for errors
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
-        return;
     }
-    
-    // Copy computed majorants from linear buffer to 3D array
-    // Simpler approach: use cudaMemcpy3D with proper extent in bytes for width
-    cudaPitchedPtr srcPtr = make_cudaPitchedPtr(d_majorants_temp, dims.x * sizeof(float), dims.x, dims.y);
-    
-    cudaMemcpy3DParms copyParams = {0};
-    copyParams.srcPtr = srcPtr;
-    copyParams.dstArray = d_majorants_array;
-    copyParams.extent = make_cudaExtent(dims.x, dims.y, dims.z);  // Extent in elements, not bytes
-    copyParams.kind = cudaMemcpyDeviceToDevice;
-    
-    err = cudaMemcpy3D(&copyParams);
-    if (err != cudaSuccess) {
-        printf("ERROR: Failed to copy majorants to 3D array: %s\n", cudaGetErrorString(err));
-    }
+
+    // Destroy transient surface
+    if (surface) CUDA_CHECK(cudaDestroySurfaceObject(surface));
 }
 
 //=============================================================================
@@ -242,11 +278,12 @@ __global__ void computeMacrocellGrid(
  * 2. Map the range to transfer function texture coordinates
  * 3. Iterate over texels in the mapped range
  * 4. Find the maximum opacity value
- * 5. Store in d_majorants[cellID]
+ * 5. Store via surface into 3D array
  */
 __global__ void UpdateMajorants(
     MacrocellGrid grid,
-    const TransferFunction tf)
+    const TransferFunction tf,
+    cudaSurfaceObject_t surface)
 {
     // One thread per macrocell in the grid
     int cx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -318,8 +355,9 @@ __global__ void UpdateMajorants(
         majorant = max_opacity;
     }
     
-    // Write to temporary linear buffer
-    grid.d_majorants_temp[cell_idx] = majorant;
+    // Write majorant value directly to 3D array via provided surface
+    // Note: x coordinate is in bytes for surf3Dwrite
+    surf3Dwrite(majorant, surface, cx * sizeof(float), cy, cz);
 }
 
 //=============================================================================
@@ -332,17 +370,15 @@ __global__ void UpdateMajorants(
  * Properly destroys the texture object and frees the 3D CUDA array.
  */
 void MacrocellGrid::cleanupMajorants() {
+    // Destroy texture
     if (d_majorants_texture) {
         CUDA_CHECK(cudaDestroyTextureObject(d_majorants_texture));
         d_majorants_texture = 0;
     }
-    if (d_majorants_array) {
-        CUDA_CHECK(cudaFreeArray(d_majorants_array));
-        d_majorants_array = nullptr;
-    }
-    if (d_majorants_temp) {
-        CUDA_CHECK(cudaFree(d_majorants_temp));
-        d_majorants_temp = nullptr;
+    // Free the single array if allocated
+    if (s_majorants_array) {
+        CUDA_CHECK(cudaFreeArray(s_majorants_array));
+        s_majorants_array = nullptr;
     }
 }
 

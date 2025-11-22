@@ -25,21 +25,17 @@ __global__ void computeMacrocellGrid(MacrocellGrid grid, INRModel* model, float 
  */
 struct MacrocellGrid {
     float2* d_minmax;      // Device pointer to min/max values [gridSize.x * gridSize.y * gridSize.z]
-    float* d_majorants_temp;  // Temporary buffer for majorant computation (linear array)
-    cudaArray* d_majorants_array;  // CUDA array for 3D texture majorant values
-    cudaTextureObject_t d_majorants_texture;  // 3D texture object for majorant lookups
+    cudaTextureObject_t d_majorants_texture; // 3D texture for majorant lookups (single allocation behind it)
     uint3 dims;            // Grid dimensions (number of macrocells in each direction)
     AABox<float3> bounds;  // World-space bounding box
     float3 cellSize;       // Size of each macrocell in world space
     
-    MacrocellGrid() 
-        : d_minmax(nullptr), 
-          d_majorants_temp(nullptr),
-          d_majorants_array(nullptr),
-          d_majorants_texture(0),
-          dims({0, 0, 0}), 
-          bounds({make_float3(0,0,0), make_float3(0,0,0)}),
-          cellSize(make_float3(0,0,0)) {}
+        MacrocellGrid() 
+                : d_minmax(nullptr), 
+                    d_majorants_texture(0),
+                    dims({0, 0, 0}), 
+                    bounds({make_float3(0,0,0), make_float3(0,0,0)}),
+                    cellSize(make_float3(0,0,0)) {}
 
     /**
      * @brief Get majorant value from 3D texture for a grid cell
@@ -49,56 +45,14 @@ struct MacrocellGrid {
      * Only callable from GPU kernels.
      */
     __device__ inline float getMajorant(int x, int y, int z) const {
-        // Normalize grid indices to texture coordinates [0, 1)
-        // Adding 0.5 to sample from texel center
+        // Sample from texture using normalized coords at texel center
         float nx = (x + 0.5f) / dims.x;
         float ny = (y + 0.5f) / dims.y;
         float nz = (z + 0.5f) / dims.z;
-        // tex3D is a built-in CUDA texture function only available in device code
         return tex3D<float>(d_majorants_texture, nx, ny, nz);
     }
 
-    __host__ void allocate(uint3 gridDims, const AABox<float3>& worldBounds) {
-        dims = gridDims;
-        bounds = worldBounds;
-        
-        // Compute cell size
-        float3 extent = bounds.size();
-        cellSize = make_float3(
-            extent.x / dims.x,
-            extent.y / dims.y,
-            extent.z / dims.z
-        );
-        
-        // Allocate device memory for min/max
-        size_t numCells = dims.x * dims.y * dims.z;
-        cudaMalloc(&d_minmax, numCells * sizeof(float2));
-        
-        // Allocate temporary linear buffer for majorant computation
-        cudaMalloc(&d_majorants_temp, numCells * sizeof(float));
-        
-        // Allocate 3D CUDA array for majorant texture
-        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float>();
-        cudaMalloc3DArray(&d_majorants_array, &channelDesc, 
-                         make_cudaExtent(dims.x, dims.y, dims.z), 0);
-        
-        // Create texture object for the array
-        cudaResourceDesc resDesc;
-        memset(&resDesc, 0, sizeof(resDesc));
-        resDesc.resType = cudaResourceTypeArray;
-        resDesc.res.array.array = d_majorants_array;
-        
-        cudaTextureDesc texDesc;
-        memset(&texDesc, 0, sizeof(texDesc));
-        texDesc.filterMode = cudaFilterModePoint;
-        texDesc.addressMode[0] = cudaAddressModeClamp;
-        texDesc.addressMode[1] = cudaAddressModeClamp;
-        texDesc.addressMode[2] = cudaAddressModeClamp;
-        texDesc.readMode = cudaReadModeElementType;
-        texDesc.normalizedCoords = 1;  // Use normalized coordinates [0, 1)
-        
-        cudaCreateTextureObject(&d_majorants_texture, &resDesc, &texDesc, nullptr);
-    }
+    __host__ void allocate(uint3 gridDims, const AABox<float3>& worldBounds);
     
     /**
      * @brief Get linear index for a 3D grid cell
