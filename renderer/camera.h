@@ -73,26 +73,73 @@ public:
         updateBasis();
     }
     
-    // Orbit camera controls
-    __host__ void orbitRotate(float deltaTheta, float deltaPhi) {
+    // Orbit camera controls - trackball style (rotate around screen-relative axes)
+    __host__ void orbitRotate(float deltaScreen_X, float deltaScreen_Y) {
         if (!orbitMode) return;
         
-        orbitTheta += deltaTheta;
-        orbitPhi += deltaPhi;
+        // Get eye vector (from gaze to camera)
+        float3 eyeVec = getEyeVector();
+        float radius = length(eyeVec);
         
-        // Clamp phi to avoid gimbal lock
-        const float epsilon = 0.01f;
-        orbitPhi = fmaxf(epsilon, fminf(3.14159f - epsilon, orbitPhi));
+        if (radius < 1e-6f) return;
         
-        updatePositionFromOrbit();
+        // Get current basis vectors (right and up in screen space)
+        float3 screenRight = right;
+        float3 screenUp = up;
+        
+        // Create rotation axes in world space
+        // Horizontal drag (deltaScreen_X) rotates around the UP axis (world Y)
+        float3 axisY = make_float3(0.0f, 1.0f, 0.0f);
+        
+        // Vertical drag (deltaScreen_Y) rotates around the RIGHT axis (screen space)
+        float3 axisX = screenRight;
+        
+        // Accumulate rotations
+        // Rotate around Y axis for horizontal movement
+        if (fabsf(deltaScreen_X) > 1e-6f) {
+            float3 rotated = rotateAroundAxis(eyeVec, axisY, deltaScreen_X);
+            position.x = gaze.x + rotated.x;
+            position.y = gaze.y + rotated.y;
+            position.z = gaze.z + rotated.z;
+        }
+        
+        // Rotate around screen-right axis for vertical movement
+        if (fabsf(deltaScreen_Y) > 1e-6f) {
+            float3 eyeVecCurrent = getEyeVector();
+            float3 rotated = rotateAroundAxis(eyeVecCurrent, axisX, deltaScreen_Y);
+            position.x = gaze.x + rotated.x;
+            position.y = gaze.y + rotated.y;
+            position.z = gaze.z + rotated.z;
+        }
+        
         updateBasis();
     }
     
     __host__ void orbitZoom(float deltaRadius) {
         if (!orbitMode) return;
         
-        orbitRadius = fmaxf(0.1f, orbitRadius + deltaRadius);
-        updatePositionFromOrbit();
+        // Get current eye vector and its length
+        float3 eyeVec = getEyeVector();
+        float currentRadius = length(eyeVec);
+        
+        if (currentRadius < 1e-6f) return;
+        
+        // Calculate new radius
+        float newRadius = fmaxf(0.1f, currentRadius + deltaRadius);
+        
+        // Scale the eye vector to new radius while preserving direction
+        float scale = newRadius / currentRadius;
+        float3 newEyeVec = make_float3(
+            eyeVec.x * scale,
+            eyeVec.y * scale,
+            eyeVec.z * scale
+        );
+        
+        // Update position while keeping gaze fixed
+        position.x = gaze.x + newEyeVec.x;
+        position.y = gaze.y + newEyeVec.y;
+        position.z = gaze.z + newEyeVec.z;
+        
         updateBasis();
     }
     
@@ -110,7 +157,10 @@ public:
         gaze.y += panOffset.y;
         gaze.z += panOffset.z;
         
-        updatePositionFromOrbit();
+        position.x += panOffset.x;
+        position.y += panOffset.y;
+        position.z += panOffset.z;
+        
         updateBasis();
     }
     
@@ -197,7 +247,9 @@ public:
     }
 
     // Get orbit parameters (useful for UI/debugging)
-    __host__ float getOrbitRadius() const { return orbitRadius; }
+    __host__ float getOrbitRadius() const { 
+        return length(getEyeVector());
+    }
     __host__ float getOrbitTheta() const { return orbitTheta; }
     __host__ float getOrbitPhi() const { return orbitPhi; }
 
@@ -213,9 +265,9 @@ private:
     
     // Orbit mode state
     bool orbitMode;
-    float orbitRadius;  // Distance from gaze point
-    float orbitTheta;   // Azimuthal angle
-    float orbitPhi;     // Polar angle
+    float orbitRadius;  // Distance from gaze point (cached)
+    float orbitTheta;   // Azimuthal angle (cached)
+    float orbitPhi;     // Polar angle (cached)
     
     // Helper functions
     __host__ __device__ float3 normalize(float3 v) const {
@@ -228,12 +280,35 @@ private:
         return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
     }
     
+    __host__ __device__ float dot(float3 a, float3 b) const {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+    
     __host__ __device__ float3 cross(float3 a, float3 b) const {
         return make_float3(
             a.y * b.z - a.z * b.y,
             a.z * b.x - a.x * b.z,
             a.x * b.y - a.y * b.x
         );
+    }
+    
+    // Rodrigues' rotation formula: rotate vector v around axis by angle theta
+    __host__ __device__ float3 rotateAroundAxis(float3 v, float3 axis, float angle) const {
+        axis = normalize(axis);
+        float cosAngle = cosf(angle);
+        float sinAngle = sinf(angle);
+        
+        // v_rot = v * cos(θ) + (k × v) * sin(θ) + k * (k · v) * (1 - cos(θ))
+        float3 crossProd = cross(axis, v);
+        float dotProd = dot(axis, v);
+        
+        float3 result = make_float3(
+            v.x * cosAngle + crossProd.x * sinAngle + axis.x * dotProd * (1.0f - cosAngle),
+            v.y * cosAngle + crossProd.y * sinAngle + axis.y * dotProd * (1.0f - cosAngle),
+            v.z * cosAngle + crossProd.z * sinAngle + axis.z * dotProd * (1.0f - cosAngle)
+        );
+        
+        return result;
     }
     
     __host__ void updateBasis() {
@@ -258,7 +333,7 @@ private:
         
         if (orbitRadius > 1e-6f) {
             orbitTheta = atan2f(eyeVec.x, eyeVec.z);
-            orbitPhi = acosf(eyeVec.y / orbitRadius);
+            orbitPhi = acosf(fmaxf(-1.0f, fminf(1.0f, eyeVec.y / orbitRadius)));
         } else {
             orbitTheta = 0.0f;
             orbitPhi = 1.5708f; // 90 degrees

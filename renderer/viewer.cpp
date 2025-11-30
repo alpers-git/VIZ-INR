@@ -388,17 +388,14 @@ void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f
         renderer->camera.setOrbitMode(true);
     }
     
-    // Get window size for normalizing delta
-    auto glfw = GLFWHandler::getInstance();
-    glfw_math::vec2i windowSize = glfw->getWindowSize();
+    // Convert screen-space pixel deltas to rotation angles in radians
+    // Sensitivity: how many radians per pixel of mouse movement
+    const float sensitivity_rad_per_pixel = 0.005f;
     
-    // Convert pixel delta to rotation angles
-    // Normalize delta by window size and scale by sensitivity
-    float deltaTheta = -(delta.x / static_cast<float>(windowSize.x)) * sensitivity.degrees_per_drag_fraction * (3.14159f / 180.0f);
-    float deltaPhi = (delta.y / static_cast<float>(windowSize.y)) * sensitivity.degrees_per_drag_fraction * (3.14159f / 180.0f);
+    float deltaScreenX = -delta.x * sensitivity_rad_per_pixel;  // Horizontal drag -> rotation around Y axis
+    float deltaScreenY = delta.y * sensitivity_rad_per_pixel;  // Vertical drag -> rotation around camera-right axis
     
-    // Apply rotation to camera
-    renderer->camera.orbitRotate(deltaTheta, deltaPhi);
+    renderer->camera.orbitRotate(deltaScreenX, deltaScreenY);
 }
 
 void Viewer::CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {

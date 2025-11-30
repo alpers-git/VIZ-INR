@@ -285,7 +285,7 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
           static_cast<unsigned int>(viewPortResolution.x * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f),
           static_cast<unsigned int>(viewPortResolution.y * std::clamp(renderScale, 1e-6f, 1.0f) + 0.5f)
       }),
-      camera(make_float3(0.0f, 0.0f, 10.0f),   // position
+      camera(make_float3(0.0f, 0.0f, 5.0f),   // position
              make_float3(0.0f, 0.0f, 0.0f),    // gaze target
              make_float3(0.0f, 1.0f, 0.0f)),   // up vector
       pimpl_(std::make_unique<Impl>()) {
@@ -391,6 +391,7 @@ void Renderer::setViewPortResolution(uint2 newRes) {
     };
     
     resizeFramebuffers();
+    resetAccumulation();
 }
 
 void Renderer::setFrameResolution(uint2 newRes) {
@@ -406,6 +407,7 @@ void Renderer::setFrameResolution(uint2 newRes) {
     
     // Resize framebuffers (only reallocates if size actually changed)
     resizeFramebuffers();
+    resetAccumulation();
 }
 
 void Renderer::setINRBounds(const AABox<float3>& bounds) {

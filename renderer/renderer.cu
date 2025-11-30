@@ -116,7 +116,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
  * 2. World start position: ray.origin + range.x * ray.direction
  * 3. Grid start: (world_start - bounds.min) * world_to_grid_scale
  * 4. Lambda receives t0, t1 as DDA-local distances in grid space
- * 5. To convert back: world_t = range.x + t_dda * grid_to_world_t
+ * 5. To convert back: world_t = range.x + t_dda * world_per_grid
  * 6. World position: world_pos = ray.origin + world_t * ray.direction
  * 7. INR input: norm_pos = (world_pos - bounds.min) / (bounds.max - bounds.min)
  */
@@ -144,7 +144,14 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
     float grid_dir_length = length_f3(grid_dir_unnormalized);
     float3 grid_direction = grid_dir_unnormalized / grid_dir_length;
-    float grid_to_world_t = 1.0f / grid_dir_length;
+    float world_per_grid = 1.0f / grid_dir_length;
+
+    // before calling dda, ensure world_per_grid is valid
+    const float EPS = 1e-8f;
+    if (grid_dir_length <= EPS) {
+        // degenerate direction in grid space — no traversal
+        return make_float4(0.0f,0.0f,0.0f,0.0f);
+    }
     
     // Lambda for processing each macrocell
     auto process_cell = [&](int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
@@ -166,29 +173,36 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
         {
             // Sample exponential distance (randf updates seed in-place)
             float u = randf(seed);
-            u = fmaxf(u, 1e-7f);
             
             // Step in grid space: -ln(1-u)/mu * dt/grid_dir_length
-            float step_grid = -logf(1.0f - u) / majorant * dt / grid_dir_length;
+            float step_world = -logf(1-u) / majorant * dt;
+            float step_grid  = step_world / world_per_grid;
             t_grid += step_grid;
-            
-            // Check cell boundary
-            if (t_grid >= cell_t1_grid)
+
+            // if we crossed the cell boundary, stop sampling in this cell
+            if (t_grid >= cell_t1_grid) {
+                // we overshot the cell; break so DDA advances to next cell
                 break;
-            
-            // Convert to world t and check volume boundary
-            float t_world = range.x + t_grid * grid_to_world_t;
-            if (t_world >= range.y)
-                return false;
-            
-            // Get world position - INR expects world space coordinates directly
+            }
+
+            // compute world t and check overall volume range
+            float t_world = range.x + t_grid * world_per_grid;
+            if (t_world >= range.y) {
+                return false; // ray left volume
+            }
+
+            // world-space sample position
             float3 world_pos = ray.origin + t_world * ray.direction;
             
-            // Evaluate INR directly with world coordinates (matching ray_march)
+            // Evaluate INR directly with world coordinates 
             float scalar = model->evaluate(world_pos.x, world_pos.y, world_pos.z, launchParams.timeStep);
+            grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)] = 
+                make_float2(
+                    fminf(grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)].x, scalar), 
+                    fmaxf(grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)].y, scalar));
             float4 sample_color = applyTransferFunction(scalar);
             
-            // Collision test: alpha / majorant (randf updates seed in-place)
+            // Collision test: alpha / majorant
             float collision_test = randf(seed);
             
             if (collision_test < sample_color.w / majorant)
