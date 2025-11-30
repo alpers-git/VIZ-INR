@@ -125,87 +125,101 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    MacrocellGrid grid = *grid_ptr;
-    neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+    // Cache frequently accessed values in registers
+    const MacrocellGrid& grid = *grid_ptr;
+    const neural::FCNNModelDevice* __restrict__ model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+    const float3 bounds_min = grid.bounds.min;
+    const float3 bounds_max = grid.bounds.max;
+    const uint3 dims = grid.dims;
+    const float timeStep = launchParams.timeStep;
 
     float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
-    // Compute coordinate conversion factors
-    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
-    float3 world_to_normalized = make_float3(1.0f / world_bounds_size.x, 
-                                             1.0f / world_bounds_size.y, 
-                                             1.0f / world_bounds_size.z);
-    
-    // Scale from world to grid (world_to_grid_scale = dims / bounds_size)
-    float3 grid_dims_f = make_float3(float(grid.dims.x), float(grid.dims.y), float(grid.dims.z));
-    float3 world_to_grid_scale = grid_dims_f * world_to_normalized;
+    // Compute coordinate conversion factors using vectorized operations
+    const float3 world_bounds_size = bounds_max - bounds_min;
+    const float3 world_to_grid_scale = make_float3(
+        float(dims.x) / world_bounds_size.x,
+        float(dims.y) / world_bounds_size.y,
+        float(dims.z) / world_bounds_size.z
+    );
     
     // Compute scaled ray direction in grid space and its length
-    float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
-    float grid_dir_length = length_f3(grid_dir_unnormalized);
-    float3 grid_direction = grid_dir_unnormalized / grid_dir_length;
-    float world_per_grid = 1.0f / grid_dir_length;
-
-    // before calling dda, ensure world_per_grid is valid
-    const float EPS = 1e-8f;
-    if (grid_dir_length <= EPS) {
-        // degenerate direction in grid space — no traversal
-        return make_float4(0.0f,0.0f,0.0f,0.0f);
-    }
+    const float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    const float grid_dir_length = length_f3(grid_dir_unnormalized);
+    
+    // Early exit for degenerate rays
+    if (grid_dir_length <= 1e-8f)
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    
+    const float inv_grid_dir_length = 1.0f / grid_dir_length;
+    const float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    const float world_per_grid = inv_grid_dir_length;
+    
+    // Hoist invariants out of lambda
+    const float range_min = range.x;
+    const float range_max = range.y;
+    const float3 ray_origin = ray.origin;
+    const float3 ray_direction = ray.direction;
+    const int dims_x = (int)dims.x;
+    const int dims_y = (int)dims.y;
+    const int dims_z = (int)dims.z;
     
     // Lambda for processing each macrocell
     auto process_cell = [&](int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
-        // Validate cell indices
-        if (cellIdx.x < 0 || cellIdx.x >= (int)grid.dims.x ||
-            cellIdx.y < 0 || cellIdx.y >= (int)grid.dims.y ||
-            cellIdx.z < 0 || cellIdx.z >= (int)grid.dims.z)
+        // Validate cell indices with single branch
+        if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
+            cellIdx.y < 0 || cellIdx.y >= dims_y ||
+            cellIdx.z < 0 || cellIdx.z >= dims_z)
             return true;
+        
         // Get majorant for this macrocell
-        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
+        const float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
         if (majorant < 1e-6f)
             return true;
+        
+        // Precompute invariants for this cell
+        const float inv_majorant = 1.0f / majorant;
+        const int cell_linear_idx = grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z);
         
         // Delta tracking loop within this cell
         float t_grid = cell_t0_grid;
         
         while (t_grid < cell_t1_grid)
         {
-            // Sample exponential distance (randf updates seed in-place)
-            float u = randf(seed);
-            
-            // Step in grid space: -ln(1-u)/mu * dt/grid_dir_length
-            float step_world = -logf(1-u) / majorant * dt;
-            float step_grid  = step_world / world_per_grid;
+            // Sample exponential distance and advance
+            const float u = randf(seed);
+            const float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
             t_grid += step_grid;
 
-            // if we crossed the cell boundary, stop sampling in this cell
-            if (t_grid >= cell_t1_grid) {
-                // we overshot the cell; break so DDA advances to next cell
+            // Early exit if we crossed cell boundary
+            if (t_grid >= cell_t1_grid)
                 break;
-            }
 
-            // compute world t and check overall volume range
-            float t_world = range.x + t_grid * world_per_grid;
-            if (t_world >= range.y) {
-                return false; // ray left volume
-            }
+            // Compute world t and check overall volume range
+            const float t_world = range_min + t_grid * world_per_grid;
+            if (t_world >= range_max)
+                return false;
 
-            // world-space sample position
-            float3 world_pos = ray.origin + t_world * ray.direction;
+            // World-space sample position using fused multiply-add
+            const float3 world_pos = ray_origin + t_world * ray_direction;
             
             // Evaluate INR directly with world coordinates 
-            float scalar = model->evaluate(world_pos.x, world_pos.y, world_pos.z, launchParams.timeStep);
-            grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)] = 
-                make_float2(
-                    fminf(grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)].x, scalar), 
-                    fmaxf(grid.d_minmax[grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z)].y, scalar));
-            float4 sample_color = applyTransferFunction(scalar);
+            const float scalar = model->evaluate(world_pos.x, world_pos.y, world_pos.z, timeStep);
             
-            // Collision test: alpha / majorant
-            float collision_test = randf(seed);
+            // Update min/max with single memory access
+            float2 current_minmax = grid.d_minmax[cell_linear_idx];
+            grid.d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
             
-            if (collision_test < sample_color.w / majorant)
+            const float4 sample_color = applyTransferFunction(scalar);
+            
+            // Collision test with precomputed reciprocal
+            const float collision_test = randf(seed);
+            
+            if (collision_test < sample_color.w * inv_majorant)
             {
                 result = sample_color;
                 result.w = 1.0f;
@@ -216,11 +230,11 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
         return true;
     };
     
-    // Setup DDA call
-    float3 world_start = ray.origin + range.x * ray.direction;
-    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
-    float t_max_grid = (range.y - range.x) * grid_dir_length;
-    dda::uint3_dda grid_dims_struct = {grid.dims.x, grid.dims.y, grid.dims.z};
+    // Setup DDA call with precomputed values
+    const float3 world_start = ray_origin + range_min * ray_direction;
+    const float3 grid_start = (world_start - bounds_min) * world_to_grid_scale;
+    const float t_max_grid = (range_max - range_min) * grid_dir_length;
+    const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
     
     dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
     
