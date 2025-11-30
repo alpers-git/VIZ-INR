@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <fstream>
+#include <chrono>
 #include <ctime>
 
 // Forward declaration of MacrocellGrid (defined in macrocellGrid.cuh, compiled in macrocellGrid.cu)
@@ -329,6 +330,7 @@ void Renderer::render() {
     // Upload launch parameters to constant memory
     upload_launch_params(&pimpl_->launchParams);
     
+     auto start = std::chrono::high_resolution_clock::now();
     // Render or visualize based on strategy
     if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MACROCELL_VISUALIZER) 
         && pimpl_->launchParams.macrocellGrid) {
@@ -343,7 +345,10 @@ void Renderer::render() {
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
                          static_cast<int>(strategy_), nullptr);
     }
-    
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<float, std::milli> duration = end - start;
+    avgFrameTimeMs = (avgFrameTimeMs*pimpl_->accumID + duration.count()) / (float)(pimpl_->accumID + 1);
+
     pimpl_->accumID++;
     // Increment frame counter for next frame
     pimpl_->frameID++;
@@ -499,6 +504,11 @@ void Renderer::setEnableAccumulation(bool enable) {
 
 void Renderer::resetAccumulation() {
     pimpl_->resetAccumulation();
+    avgFrameTimeMs = 0.0f;
+}
+
+float Renderer::getAvgFrameTime() const {
+    return avgFrameTimeMs;
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {

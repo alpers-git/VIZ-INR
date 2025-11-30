@@ -465,8 +465,10 @@ void Viewer::DrawGUI() {
     }
 
     if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 
-                    1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);//TODO:USE RENDERER FPS
+        {
+            const float frameTimeMs = renderer->getAvgFrameTime();
+            ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", frameTimeMs, 1000.0f / frameTimeMs);
+        }
         
         // Convert render scale to percentage for UI display
         float scalePercent = currentRenderScale * 100.0f;
@@ -526,7 +528,7 @@ void Viewer::DrawGUI() {
     }
 
     // Time Step slider (0-180 degrees) - already resets accumulation
-    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, 0.0f, 1.4f, "%.4f"))
+    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, -0.5f, 1.4f, "%.4f"))
         renderer->resetAccumulation();
 
     ImGui::End();

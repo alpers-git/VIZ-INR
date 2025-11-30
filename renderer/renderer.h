@@ -66,6 +66,8 @@ public:
     void setEnableAccumulation(bool enable);
     void resetAccumulation();
 
+    float getAvgFrameTime() const;
+
     Camera camera;
     float dt = 0.5f;  // Ray marching step size
     float3 backgroundColor = make_float3(0.0f, 0.0f, 0.0f);  // Scene background color (normalized RGB 0-1)
@@ -78,6 +80,7 @@ private:
     RenderStrategy strategy_;
     uint2 viewPortResolution;
     uint2 frameResolution;
+    float avgFrameTimeMs = 0.0f;
     
     // Forward declaration for CUDA implementation
     struct Impl;
