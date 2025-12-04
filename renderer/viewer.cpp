@@ -140,7 +140,7 @@ void Viewer::AddArguments()
         .help("Ray step size for volume rendering (default: 0.5)");
     program->add_argument("-m", "--mode")
         .default_value(std::string("marcher"))
-        .help("Rendering mode: 'marcher', 'tracker', or 'macrocells' (default: marcher)");
+        .help("Rendering mode: 'marcher', 'tracker', or 'dbg_maj' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
         .default_value(std::vector<unsigned int>{16,16,16})
         .scan<'u', unsigned int>()
@@ -361,7 +361,7 @@ void Viewer::ProcessInputs() {
             LeftMouseDrag(mouseState.position, mouseState.delta);
             renderer->resetAccumulation();
         }
-        if (mouseState.middleButtonDown)
+        if (mouseState.middleButtonDown || glfw->key.isDown(GLFW_KEY_LEFT_ALT))
         {
             CenterMouseDrag(mouseState.position, mouseState.delta);
             renderer->resetAccumulation();
@@ -378,6 +378,34 @@ void Viewer::ProcessInputs() {
     }
     if(glfw->key.isPressed(GLFW_KEY_MINUS)){
         renderer->dt *= 0.9f;
+        renderer->resetAccumulation();
+    }
+    // Toggle between orbit and gaze camera modes
+    if(glfw->key.isPressed(GLFW_KEY_O)){
+        bool currentMode = renderer->camera.isOrbitMode();
+        renderer->camera.setOrbitMode(!currentMode);
+        std::cout << "Camera mode: " << (!currentMode ? "Orbit" : "Gaze") << std::endl;
+        // renderer->resetAccumulation();
+    }
+    // Toggle camera up vector along X axis
+    if(glfw->key.isPressed(GLFW_KEY_X)){
+        renderer->camera.toggleUpAxis('X');
+        float3 up = renderer->camera.getUp();
+        std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
+        renderer->resetAccumulation();
+    }
+    // Toggle camera up vector along Y axis
+    if(glfw->key.isPressed(GLFW_KEY_Y)){
+        renderer->camera.toggleUpAxis('Y');
+        float3 up = renderer->camera.getUp();
+        std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
+        renderer->resetAccumulation();
+    }
+    // Toggle camera up vector along Z axis
+    if(glfw->key.isPressed(GLFW_KEY_Z)){
+        renderer->camera.toggleUpAxis('Z');
+        float3 up = renderer->camera.getUp();
+        std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
         renderer->resetAccumulation();
     }
 }

@@ -10,3 +10,6 @@
 [submodule "renderer/submodules/ImTFN"]
 	path = renderer/submodules/ImTFN
 	url = git@github.com:alpers-git/imgui-transfer-function-ext.git
+[submodule "renderer/submodules/tinycudaNN"]
+	path = renderer/submodules/tinycudaNN
+	url = https://github.com/NVlabs/tiny-cuda-nn.git

@@ -73,6 +73,41 @@ public:
         updateBasis();
     }
     
+    // Toggle up vector along a specific axis
+    __host__ void toggleUpAxis(char axis) {
+        float3 currentUp = getUp();
+        float3 targetAxis;
+        
+        // Determine the target axis direction
+        switch(axis) {
+            case 'x': case 'X':
+                targetAxis = make_float3(1.0f, 0.0f, 0.0f);
+                break;
+            case 'y': case 'Y':
+                targetAxis = make_float3(0.0f, 1.0f, 0.0f);
+                break;
+            case 'z': case 'Z':
+                targetAxis = make_float3(0.0f, 0.0f, 1.0f);
+                break;
+            default:
+                return;
+        }
+        
+        // Check if current up is already along this axis (positive or negative)
+        float dotProduct = dot(currentUp, targetAxis);
+        
+        if (dotProduct > 0.9f) {
+            // Currently positive, flip to negative
+            setUp(make_float3(-targetAxis.x, -targetAxis.y, -targetAxis.z));
+        } else if (dotProduct < -0.9f) {
+            // Currently negative, flip to positive
+            setUp(targetAxis);
+        } else {
+            // Not aligned with this axis, set to positive
+            setUp(targetAxis);
+        }
+    }
+    
     // Orbit camera controls - trackball style (rotate around screen-relative axes)
     __host__ void orbitRotate(float deltaScreen_X, float deltaScreen_Y) {
         if (!orbitMode) return;
@@ -84,33 +119,34 @@ public:
         if (radius < 1e-6f) return;
         
         // Get current basis vectors (right and up in screen space)
+        // These must be captured BEFORE any rotation
         float3 screenRight = right;
         float3 screenUp = up;
         
-        // Create rotation axes in world space
-        // Horizontal drag (deltaScreen_X) rotates around the UP axis (world Y)
-        float3 axisY = make_float3(0.0f, 1.0f, 0.0f);
+        // Create rotation axes - use the camera's current up vector
+        // Horizontal drag (deltaScreen_X) rotates around the camera's UP vector
+        float3 axisY = screenUp;
         
         // Vertical drag (deltaScreen_Y) rotates around the RIGHT axis (screen space)
         float3 axisX = screenRight;
         
-        // Accumulate rotations
-        // Rotate around Y axis for horizontal movement
+        // Apply both rotations to the initial eye vector
+        float3 rotatedEye = eyeVec;
+        
+        // Rotate around camera up axis for horizontal movement
         if (fabsf(deltaScreen_X) > 1e-6f) {
-            float3 rotated = rotateAroundAxis(eyeVec, axisY, deltaScreen_X);
-            position.x = gaze.x + rotated.x;
-            position.y = gaze.y + rotated.y;
-            position.z = gaze.z + rotated.z;
+            rotatedEye = rotateAroundAxis(rotatedEye, axisY, deltaScreen_X);
         }
         
         // Rotate around screen-right axis for vertical movement
         if (fabsf(deltaScreen_Y) > 1e-6f) {
-            float3 eyeVecCurrent = getEyeVector();
-            float3 rotated = rotateAroundAxis(eyeVecCurrent, axisX, deltaScreen_Y);
-            position.x = gaze.x + rotated.x;
-            position.y = gaze.y + rotated.y;
-            position.z = gaze.z + rotated.z;
+            rotatedEye = rotateAroundAxis(rotatedEye, axisX, deltaScreen_Y);
         }
+        
+        // Update position based on the final rotated eye vector
+        position.x = gaze.x + rotatedEye.x;
+        position.y = gaze.y + rotatedEye.y;
+        position.z = gaze.z + rotatedEye.z;
         
         updateBasis();
     }
@@ -319,10 +355,24 @@ private:
             gaze.z - position.z
         ));
         
-        // Calculate right vector
-        right = normalize(cross(forward, up));
+        // Use the camera's current up vector as reference (not world up)
+        float3 referenceUp = up;
         
-        // Recalculate up to ensure orthogonality
+        // Check if forward is nearly parallel to the reference up (gimbal lock case)
+        float upDot = fabsf(dot(forward, referenceUp));
+        if (upDot > 0.99f) {
+            // Use an alternative reference that's perpendicular to forward
+            // Try world Z first, then world X if that's also parallel
+            referenceUp = make_float3(0.0f, 0.0f, 1.0f);
+            if (fabsf(dot(forward, referenceUp)) > 0.99f) {
+                referenceUp = make_float3(1.0f, 0.0f, 0.0f);
+            }
+        }
+        
+        // Calculate right vector using reference up
+        right = normalize(cross(forward, referenceUp));
+        
+        // Recalculate up to ensure orthogonality (this maintains the general direction of the original up)
         up = normalize(cross(right, forward));
     }
     
