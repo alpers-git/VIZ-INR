@@ -86,3 +86,27 @@ target_link_libraries(viewer PRIVATE
 
 target_compile_definitions(viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
+
+# Enable OpenMP if available
+find_package(OpenMP)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(viewer PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+# Test executable for batching correctness and performance
+add_executable(test_batching
+    inr.h
+    inr.cpp
+    mathHelpers.h
+    testBatching.cpp)
+target_include_directories(test_batching PRIVATE 
+    ${CUDA_TOOLKIT_ROOT_DIR}/include
+)
+target_link_libraries(test_batching PRIVATE 
+    argparse
+    tiny-cuda-nn
+)
+
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(test_batching PRIVATE OpenMP::OpenMP_CXX)
+endif()

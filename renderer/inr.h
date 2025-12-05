@@ -6,6 +6,10 @@
 #include <fstream>
 #include <iostream>
 #include <cmath>
+#include <cstring>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "mathHelpers.h"
 
 namespace INR {
@@ -416,21 +420,93 @@ float FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::eva
 template<int InputDim, int GaussCols, int HiddenDim, int NumHiddenLayers, int OutputDim>
 std::vector<float> FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim>::evaluateBatch(
     const std::vector<std::vector<float>>& coordinates) const {
-    
-    std::vector<float> results;
-    results.reserve(coordinates.size());
-    
-    for (const auto& coord : coordinates) {
-        if (coord.size() >= 4) {
-            results.push_back(evaluate(coord[0], coord[1], coord[2], coord[3]));
-        } else if (coord.size() >= 3) {
-            results.push_back(evaluate(coord[0], coord[1], coord[2], 0.0f));
-        } else {
-            std::cerr << "Invalid coordinate size: " << coord.size() << std::endl;
-            results.push_back(0.0f);
-        }
+    if (!ready_) {
+        std::cerr << "Model not ready for inference" << std::endl;
+        return {};
     }
-    
+
+    const size_t N = coordinates.size();
+    std::vector<float> results(N, 0.0f);
+    if (N == 0) return results;
+
+    constexpr float TWO_PI = 6.28318530717958647692f;
+
+    // Parallelize across samples; each thread keeps its buffers local
+    #pragma omp parallel for schedule(static)
+    for (long long idx = 0; idx < static_cast<long long>(N); ++idx) {
+        const auto& coord = coordinates[idx];
+        if (coord.size() < 3) {
+            // Invalid; leave result as 0
+            continue;
+        }
+
+        const float x = coord[0];
+        const float y = coord[1];
+        const float z = coord[2];
+        const float t = coord.size() >= 4 ? coord[3] : 0.0f;
+
+        // Local buffers on stack
+        float normalized[InputDim];
+        float ff[GaussCols];
+        float encoded[kEncodedDim];
+        float hidden0[HiddenDim];
+        float buffer_a[HiddenDim];
+        float buffer_b[HiddenDim];
+
+        // Normalize
+        normalizeCoordinates(t, x, y, z, normalized);
+
+        // Fourier features
+        for (int j = 0; j < GaussCols; ++j) {
+            float sum = 0.0f;
+            for (int i = 0; i < InputDim; ++i) {
+                sum += normalized[i] * gaussian_features_[i * GaussCols + j];
+            }
+            ff[j] = sum * TWO_PI;
+        }
+        for (int i = 0; i < GaussCols; ++i) {
+            encoded[i] = std::cos(ff[i]);
+            encoded[i + GaussCols] = std::sin(ff[i]);
+        }
+
+        // Layer 0 + swish
+        matmul<kEncodedDim, HiddenDim>(encoded,
+                                       &weights_[kLayer0WeightOffset],
+                                       &biases_[kLayer0BiasOffset],
+                                       hidden0);
+        for (int i = 0; i < HiddenDim; ++i) {
+            hidden0[i] = swish(hidden0[i]);
+        }
+
+        // Copy to buffer_a
+        for (int i = 0; i < HiddenDim; ++i) buffer_a[i] = hidden0[i];
+
+        // Hidden layers ping-pong
+        for (int layer_idx = 0; layer_idx < NumHiddenLayers - 1; ++layer_idx) {
+            const int weight_offset = getHiddenWeightOffset(layer_idx);
+            const int bias_offset = getHiddenBiasOffset(layer_idx);
+            float* in_buf = ((layer_idx % 2) == 0) ? buffer_a : buffer_b;
+            float* out_buf = ((layer_idx % 2) == 0) ? buffer_b : buffer_a;
+            matmul<HiddenDim, HiddenDim>(in_buf,
+                                         &weights_[weight_offset],
+                                         &biases_[bias_offset],
+                                         out_buf);
+            for (int i = 0; i < HiddenDim; ++i) {
+                out_buf[i] = swish(out_buf[i]);
+            }
+        }
+
+        const bool final_in_b = ((NumHiddenLayers - 1) % 2 == 0);
+        float* final_hidden = final_in_b ? buffer_b : buffer_a;
+
+        float out[OutputDim];
+        matmul<HiddenDim, OutputDim>(final_hidden,
+                                     &weights_[kOutputWeightOffset],
+                                     &biases_[kOutputBiasOffset],
+                                     out);
+        results[idx] = out[0] * scale_lac_;
+    }
+
     return results;
 }
 
