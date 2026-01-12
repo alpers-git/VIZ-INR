@@ -517,7 +517,7 @@ std::string FCNNModel<InputDim, GaussCols, HiddenDim, NumHiddenLayers, OutputDim
     }
     
     std::string info = "FCNNModel Info (Compile-time optimized):\n";
-    info += "Execution Mode: CPU\n";
+    // info += "Execution Mode: CPU\n";
     info += "Model Path: " + getModelPath() + "\n";
     info += "Architecture: [" + std::to_string(InputDim) + " -> " + std::to_string(GaussCols) + "*2";
     for (int i = 0; i < NumHiddenLayers; ++i) {

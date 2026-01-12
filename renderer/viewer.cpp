@@ -10,6 +10,12 @@
 #include <optional>
 #include <type_traits>
 
+// Windows file dialog
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
+
 #include "glfwHandler.h"
 #include "inr.h"
 #include "renderer.h"
@@ -146,6 +152,12 @@ void Viewer::AddArguments()
         .scan<'u', unsigned int>()
         .nargs(3)
         .help("Number of macrocells in the grid (default: 16 16 16)");
+    program->add_argument("-c", "--camera")
+        .nargs(10)
+        .scan<'g', float>()
+        .help("Camera parameters: pos_x pos_y pos_z gaze_x gaze_y gaze_z up_x up_y up_z fov_degrees");
+    program->add_argument("-tf", "--transfer-function")
+        .help("Path to transfer function state file to load");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -259,6 +271,44 @@ void Viewer::Run()
         weights_path = inr_path;
     }
     renderer->loadINRModel(weights_path);
+    
+    // Set camera parameters from command line if provided
+    if (auto cameraArgs = program->present<std::vector<float>>("--camera")) {
+        if (cameraArgs->size() == 10) {
+            float3 pos = make_float3((*cameraArgs)[0], (*cameraArgs)[1], (*cameraArgs)[2]);
+            float3 gaze = make_float3((*cameraArgs)[3], (*cameraArgs)[4], (*cameraArgs)[5]);
+            float3 up = make_float3((*cameraArgs)[6], (*cameraArgs)[7], (*cameraArgs)[8]);
+            float fov = (*cameraArgs)[9];
+            
+            renderer->camera.setPosition(pos);
+            renderer->camera.setGaze(gaze);
+            renderer->camera.setUp(up);
+            renderer->camera.setFov(fov);
+            
+            std::cout << "Camera initialized from command line: " << std::endl;
+            renderer->camera.printCameraArgs();
+        } else {
+            std::cerr << "Warning: Camera argument requires exactly 10 values (pos_x pos_y pos_z gaze_x gaze_y gaze_z up_x up_y up_z fov)" << std::endl;
+        }
+    }
+    
+    // Load transfer function state from command line if provided
+    if (auto tfPath = program->present<std::string>("--transfer-function")) {
+        if (transferFunction->LoadState(*tfPath)) {
+            std::cout << "Transfer function loaded from: " << *tfPath << std::endl;
+            // Update renderer with loaded transfer function
+            auto cm = transferFunction->GetColormapf();
+            std::vector<float4> colorMapVec;
+            for (size_t i = 0; i < cm.size(); i += 4) {
+                colorMapVec.push_back(make_float4(cm[i], cm[i + 1], cm[i + 2], cm[i + 3]));
+            }
+            renderer->SetTFColormap(colorMapVec);
+            renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
+            renderer->SetTFRange(make_float2(transferFunction->GetRange().x, transferFunction->GetRange().y));
+        } else {
+            std::cerr << "Warning: Failed to load transfer function from: " << *tfPath << std::endl;
+        }
+    }
 
     while (!glfw->windowShouldClose())
     {
@@ -412,6 +462,20 @@ void Viewer::ProcessInputs() {
         std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
         renderer->resetAccumulation();
     }
+    // Print camera parameters when 'C' is pressed
+    if(glfw->key.isPressed(GLFW_KEY_C)){
+        renderer->camera.printCameraArgs();
+    }
+    // Save transfer function state when 'T' is pressed
+    if(glfw->key.isPressed(GLFW_KEY_T)){
+        std::string tfFilename = "transfer_function.tf";
+        if (transferFunction->SaveState(tfFilename)) {
+            std::cout << "Transfer function saved to: " << tfFilename << std::endl;
+            std::cout << "Load with: -tf " << tfFilename << std::endl;
+        } else {
+            std::cerr << "Failed to save transfer function" << std::endl;
+        }
+    }
 }
 
 void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
@@ -468,6 +532,50 @@ void Viewer::DrawGUI() {
     // Display colormap and transfer function
     if (ImGui::CollapsingHeader("Transfer Function", ImGuiTreeNodeFlags_DefaultOpen)) {
         transferFunction->DrawColorMap();
+        // Save/Load buttons for transfer function
+        if (ImGui::Button("Save TF")) {
+            std::string tfFilename = "transfer_function.tf";
+            if (transferFunction->SaveState(tfFilename)) {
+                std::cout << "Transfer function saved to: " << tfFilename << std::endl;
+            } else {
+                std::cerr << "Failed to save transfer function" << std::endl;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Load TF")) {
+#ifdef _WIN32
+            char filename[MAX_PATH] = "";
+            OPENFILENAMEA ofn = {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = NULL;
+            ofn.lpstrFilter = "Transfer Function Files (*.tf)\0*.tf\0All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = filename;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrTitle = "Load Transfer Function";
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            
+            if (GetOpenFileNameA(&ofn)) {
+                std::string tfFilename(filename);
+                if (transferFunction->LoadState(tfFilename)) {
+                    std::cout << "Transfer function loaded from: " << tfFilename << std::endl;
+                    // Update renderer with loaded transfer function
+                    auto cm = transferFunction->GetColormapf();
+                    std::vector<float4> colorMapVec;
+                    for (size_t i = 0; i < cm.size(); i += 4) {
+                        colorMapVec.push_back(make_float4(cm[i], cm[i + 1], cm[i + 2], cm[i + 3]));
+                    }
+                    renderer->SetTFColormap(colorMapVec);
+                    renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
+                    renderer->SetTFRange(make_float2(transferFunction->GetRange().x, transferFunction->GetRange().y));
+                    renderer->resetAccumulation();
+                } else {
+                    std::cerr << "Failed to load transfer function from: " << tfFilename << std::endl;
+                }
+            }
+#else
+            std::cerr << "File dialog not supported on this platform" << std::endl;
+#endif
+        }
         transferFunction->DrawOpacityScale();
         transferFunction->DrawRanges();
     }

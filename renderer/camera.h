@@ -2,6 +2,8 @@
 
 #include <vector_types.h>
 #include <vector_functions.h>
+#include <iostream>
+#include <iomanip>
 
 #if !defined(__CUDACC__) && !defined(__host__)
     #define __host__
@@ -16,10 +18,12 @@ public:
     // Constructor
     __host__ Camera(float3 position = {0.0f, 0.0f, 5.0f},
                     float3 gaze = {0.0f, 0.0f, 0.0f},
-                    float3 up = {0.0f, 1.0f, 0.0f})
+                    float3 up = {0.0f, 1.0f, 0.0f},
+                    float fov_degrees = 60.0f)
         : position(position), 
           gaze(gaze), 
           up(up),
+          fov(fov_degrees),
           orbitMode(false),
           orbitRadius(0.0f),
           orbitTheta(0.0f),
@@ -34,6 +38,19 @@ public:
     __host__ __device__ float3 getUp() const { return up; }
     __host__ __device__ float3 getForward() const { return forward; }
     __host__ __device__ float3 getRight() const { return right; }
+    __host__ __device__ float getFov() const { return fov; }
+    
+    __host__ void setFov(float fov_degrees) { fov = fov_degrees; }
+    
+    // Print camera parameters in command-line argument format
+    __host__ void printCameraArgs() const {
+        std::cout << std::fixed << std::setprecision(6);
+        std::cout << "Camera parameters: -c "
+                  << position.x << " " << position.y << " " << position.z << " "
+                  << gaze.x << " " << gaze.y << " " << gaze.z << " "
+                  << up.x << " " << up.y << " " << up.z << " "
+                  << fov << std::endl;
+    }
     
     // Get eye vector (from gaze to position)
     __host__ __device__ float3 getEyeVector() const {
@@ -294,6 +311,7 @@ private:
     float3 position;  // Camera position in world space
     float3 gaze;      // Point the camera is looking at
     float3 up;        // Up vector
+    float fov;        // Field of view in degrees
     
     // Derived basis vectors
     float3 forward;   // Normalized direction from position to gaze
