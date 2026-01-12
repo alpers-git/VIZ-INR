@@ -531,7 +531,7 @@ void Viewer::DrawGUI() {
     
     // Display colormap and transfer function
     if (ImGui::CollapsingHeader("Transfer Function", ImGuiTreeNodeFlags_DefaultOpen)) {
-        transferFunction->DrawColorMap();
+        transferFunction->DrawColorMap(false);
         // Save/Load buttons for transfer function
         if (ImGui::Button("Save TF")) {
             std::string tfFilename = "transfer_function.tf";
