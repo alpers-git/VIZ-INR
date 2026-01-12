@@ -70,6 +70,9 @@ add_executable(viewer
     renderer.cu
     macrocellGrid.cuh
     macrocellGrid.cu
+    batchedDeltaTracker.h
+    batchedDeltaTracker.cuh
+    batchedDeltaTracker.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 
@@ -104,7 +107,6 @@ target_include_directories(test_batching PRIVATE
 )
 target_link_libraries(test_batching PRIVATE 
     argparse
-    tiny-cuda-nn
 )
 
 if (OpenMP_CXX_FOUND)

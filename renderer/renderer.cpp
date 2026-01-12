@@ -2,6 +2,7 @@
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "inr.h"
+#include "batchedDeltaTracker.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -63,6 +64,9 @@ struct Renderer::Impl {
     // Single source of truth for all launch parameters
     LaunchParameters launchParams;
     
+    // Batched delta tracking buffers
+    BatchBuffers* batchBuffers;
+    
     // Current allocated sizes
     uint2 current_render_resolution;
     uint2 current_display_resolution;
@@ -86,6 +90,7 @@ struct Renderer::Impl {
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
              h_transferFunction(nullptr),
+             batchBuffers(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -131,6 +136,12 @@ struct Renderer::Impl {
         if (d_accumulation_buffer) {
             CUDA_CHECK(cudaFree(d_accumulation_buffer));
             d_accumulation_buffer = nullptr;
+        }
+        
+        // Free batched delta tracking buffers
+        if (batchBuffers) {
+            delete batchBuffers;
+            batchBuffers = nullptr;
         }
         
         // Free host-side transfer function cache
@@ -209,6 +220,19 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_accumulation_buffer, new_accum_size));
             CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, new_accum_size));
             launchParams.accumBuffer = d_accumulation_buffer;
+            
+            // Reallocate batched delta tracking buffers
+            if (batchBuffers) {
+                delete batchBuffers;
+                batchBuffers = nullptr;
+            }
+            batchBuffers = new BatchBuffers();
+            int num_pixels = renderRes.x * renderRes.y;
+            // Batch capacity should be able to handle at least all pixels
+            int batch_capacity = std::max(num_pixels, DEFAULT_BATCH_CAPACITY);
+            batchBuffers->allocate(num_pixels, batch_capacity);
+            std::cout << "Allocated batched delta tracking buffers for " << num_pixels 
+                      << " pixels (capacity: " << batch_capacity << " samples)" << std::endl;
         }
         
         // Reallocate display framebuffer if needed
@@ -292,7 +316,13 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
       pimpl_(std::make_unique<Impl>()) {
     
     // Log the selected strategy
-    const char* strategy_name = (strategy == RenderStrategy::RAY_MARCHER) ? "RAY MARCHER" : "DELTA TRACKER";
+    const char* strategy_name = "UNKNOWN";
+    switch (strategy) {
+        case RenderStrategy::RAY_MARCHER: strategy_name = "RAY MARCHER"; break;
+        case RenderStrategy::DELTA_TRACKER: strategy_name = "DELTA TRACKER"; break;
+        case RenderStrategy::MACROCELL_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
+        case RenderStrategy::BATCHED_DELTA_TRACKER: strategy_name = "BATCHED DELTA TRACKER"; break;
+    }
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
     
     // Copy initial camera to device
@@ -332,7 +362,24 @@ void Renderer::render() {
     
      auto start = std::chrono::high_resolution_clock::now();
     // Render or visualize based on strategy
-    if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MACROCELL_VISUALIZER) 
+    if (strategy_ == RenderStrategy::BATCHED_DELTA_TRACKER && pimpl_->launchParams.macrocellGrid) {
+        // Update majorants if transfer function changed
+        pimpl_->updateMacrocellMajorants();
+        
+        // Reset batch buffers for new frame
+        if (pimpl_->batchBuffers) {
+            pimpl_->batchBuffers->resetForNewFrame();
+        }
+        
+        // Launch batched delta tracking pipeline
+        launch_batched_delta_tracking(
+            pimpl_->d_render_framebuffer,
+            frameResolution.x, frameResolution.y,
+            pimpl_->launchParams.macrocellGrid,
+            pimpl_->batchBuffers
+        );
+    }
+    else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MACROCELL_VISUALIZER) 
         && pimpl_->launchParams.macrocellGrid) {
         // Update majorants if transfer function changed
         pimpl_->updateMacrocellMajorants();

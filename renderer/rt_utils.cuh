@@ -9,7 +9,7 @@
  * @return Composited color (float4)
  */
 
- struct Ray{
+struct Ray{
     float3 origin;
     float3 direction;
     float2 range;

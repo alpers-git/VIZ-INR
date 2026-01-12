@@ -140,7 +140,7 @@ void Viewer::AddArguments()
         .help("Ray step size for volume rendering (default: 0.5)");
     program->add_argument("-m", "--mode")
         .default_value(std::string("marcher"))
-        .help("Rendering mode: 'marcher', 'tracker', or 'dbg_maj' (default: marcher)");
+        .help("Rendering mode: 'marcher', 'tracker', 'batched', or 'dbg_maj' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
         .default_value(std::vector<unsigned int>{16,16,16})
         .scan<'u', unsigned int>()
@@ -204,12 +204,16 @@ void Viewer::Run()
     float renderScale = program->get<float>("--renscale");
     std::string strategyStr = program->get<std::string>("--mode");
     
+    std::cout << "Requested rendering mode: '" << strategyStr << "'" << std::endl;
+    
     // Parse rendering strategy
     RenderStrategy strategy = RenderStrategy::RAY_MARCHER;  // default
     if (strategyStr == "marcher") {
         strategy = RenderStrategy::RAY_MARCHER;
     } else if (strategyStr == "tracker") {
         strategy = RenderStrategy::DELTA_TRACKER;
+    } else if (strategyStr == "batched") {
+        strategy = RenderStrategy::BATCHED_DELTA_TRACKER;
     } else if (strategyStr == "dbg_maj") {
         strategy = RenderStrategy::MACROCELL_VISUALIZER;
     } else {
