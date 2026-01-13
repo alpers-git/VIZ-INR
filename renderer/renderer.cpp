@@ -320,7 +320,7 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
     switch (strategy) {
         case RenderStrategy::RAY_MARCHER: strategy_name = "RAY MARCHER"; break;
         case RenderStrategy::DELTA_TRACKER: strategy_name = "DELTA TRACKER"; break;
-        case RenderStrategy::MACROCELL_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
+        case RenderStrategy::MAJORANT_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
         case RenderStrategy::BATCHED_DELTA_TRACKER: strategy_name = "BATCHED DELTA TRACKER"; break;
     }
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
@@ -379,7 +379,7 @@ void Renderer::render() {
             pimpl_->batchBuffers
         );
     }
-    else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MACROCELL_VISUALIZER) 
+    else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MAJORANT_VISUALIZER) 
         && pimpl_->launchParams.macrocellGrid) {
         // Update majorants if transfer function changed
         pimpl_->updateMacrocellMajorants();

@@ -263,58 +263,80 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
 //=============================================================================
 
 /**
- * @brief Macrocell Visualization Strategy
- * Renders macrocell grid by sampling majorant values and applying transfer function
+ * @brief Macrocell Visualization Strategy using DDA traversal
+ * Renders macrocell grid by traversing cells with DDA and compositing
+ * majorant values as white color with alpha = majorant
+ * Similar to OptiX VisualizeMacrocellMajorants shader
  */
-__device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr)
+__device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    MacrocellGrid grid = *grid_ptr;  // Dereference in device code
+    // Cache frequently accessed values in registers
+    const MacrocellGrid& grid = *grid_ptr;
+    const float3 bounds_min = grid.bounds.min;
+    const float3 bounds_max = grid.bounds.max;
+    const uint3 dims = grid.dims;
+
+    float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
-    float t = range.x;
-    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Compute coordinate conversion factors
+    const float3 world_bounds_size = bounds_max - bounds_min;
+    const float3 world_to_grid_scale = make_float3(
+        float(dims.x) / world_bounds_size.x,
+        float(dims.y) / world_bounds_size.y,
+        float(dims.z) / world_bounds_size.z
+    );
     
-    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-    constexpr int MAX_STEPS = 100;
+    // Compute scaled ray direction in grid space
+    const float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    const float grid_dir_length = length_f3(grid_dir_unnormalized);
     
-    int step_count = 0;
-    while (t < range.y && step_count < MAX_STEPS && accumulated_color.w < EARLY_TERMINATION_ALPHA)
-    {
-        float3 sample_pos = ray.origin + t * ray.direction;
+    // Early exit for degenerate rays
+    if (grid_dir_length <= 1e-8f)
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    
+    const float inv_grid_dir_length = 1.0f / grid_dir_length;
+    const float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    
+    // Grid dimensions for bounds checking
+    const int dims_x = (int)dims.x;
+    const int dims_y = (int)dims.y;
+    const int dims_z = (int)dims.z;
+    
+    // Lambda for processing each macrocell - simple compositing like OptiX version
+    auto process_cell = [&](int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
+        // Validate cell indices
+        if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
+            cellIdx.y < 0 || cellIdx.y >= dims_y ||
+            cellIdx.z < 0 || cellIdx.z >= dims_z)
+            return true;
         
-        // Determine which macrocell contains this position
-        int3 cell_idx;
-        cell_idx.x = (int)((sample_pos.x - grid.bounds.min.x) / grid.cellSize.x);
-        cell_idx.y = (int)((sample_pos.y - grid.bounds.min.y) / grid.cellSize.y);
-        cell_idx.z = (int)((sample_pos.z - grid.bounds.min.z) / grid.cellSize.z);
+        // Get majorant for this macrocell
+        const float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
-        // Clamp to grid bounds (safe access)
-        cell_idx.x = max(min(cell_idx.x, (int)grid.dims.x - 1), 0);
-        cell_idx.y = max(min(cell_idx.y, (int)grid.dims.y - 1), 0);
-        cell_idx.z = max(min(cell_idx.z, (int)grid.dims.z - 1), 0);
-        
-        // Get index into device array
-        // int linear_idx = cell_idx.z * grid.dims.x * grid.dims.y + cell_idx.y * grid.dims.x + cell_idx.x;
-        
-        // Safely access majorant value from 3D texture
-        float majorant = grid.getMajorant(cell_idx.x, cell_idx.y, cell_idx.z);
-        
-        // Use majorant opacity for visualization
-        float4 sample_color = applyTransferFunction(majorant);
-        
-        // Apply opacity
-        sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
+        // Create white color with alpha = majorant (matching OptiX behavior)
+        // float4 c = make_float4(1.f, 1.f, 1.f, majorant);
+        float4 c = make_float4(1.0f, 1.0f, 1.0f, majorant);
         
         // Front-to-back compositing
-        accumulated_color = over(accumulated_color, sample_color);
+        result = over(result, c);
         
-        t += dt;
-        step_count++;
-    }
+        return true;  // Keep going through all cells
+    };
     
-    return accumulated_color;
+    // Setup DDA call
+    const float range_min = range.x;
+    const float range_max = range.y;
+    const float3 world_start = ray.origin + range_min * ray.direction;
+    const float3 grid_start = (world_start - bounds_min) * world_to_grid_scale;
+    const float t_max_grid = (range_max - range_min) * grid_dir_length;
+    const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
+    
+    dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
+    
+    return result;
 }
 
 /**
@@ -370,8 +392,8 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
             volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
         }
-        else if constexpr (Strategy == RenderStrategy::MACROCELL_VISUALIZER) {
-            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid);
+        else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
+            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
         }
         
         finalColor = over(volume_color, finalColor);
@@ -468,8 +490,8 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
         render_kernel<RenderStrategy::DELTA_TRACKER>
             <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
-    else if (strat == RenderStrategy::MACROCELL_VISUALIZER) {
-        render_kernel<RenderStrategy::MACROCELL_VISUALIZER>
+    else if (strat == RenderStrategy::MAJORANT_VISUALIZER) {
+        render_kernel<RenderStrategy::MAJORANT_VISUALIZER>
             <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
 

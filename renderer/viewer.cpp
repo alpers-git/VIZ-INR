@@ -9,6 +9,8 @@
 #include <functional>
 #include <optional>
 #include <type_traits>
+#include <chrono>
+#include <ctime>
 
 // Windows file dialog
 #ifdef _WIN32
@@ -24,6 +26,10 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+
+// Image writing
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "submodules/ImTFN/util/stb_image_write.h"
 
 // Utility function for safe file operations with lambda
 template<typename Lambda>
@@ -227,7 +233,7 @@ void Viewer::Run()
     } else if (strategyStr == "batched") {
         strategy = RenderStrategy::BATCHED_DELTA_TRACKER;
     } else if (strategyStr == "dbg_maj") {
-        strategy = RenderStrategy::MACROCELL_VISUALIZER;
+        strategy = RenderStrategy::MAJORANT_VISUALIZER;
     } else {
         std::cerr << "Warning: Unknown strategy '" << strategyStr 
                   << "', defaulting to 'marcher'" << std::endl;
@@ -476,6 +482,111 @@ void Viewer::ProcessInputs() {
             std::cerr << "Failed to save transfer function" << std::endl;
         }
     }
+    // Save current frame as PNG when Shift+1 is pressed
+    // Add colorbar if Left Control is also pressed (Ctrl+Shift+1)
+    if(glfw->key.isPressed(GLFW_KEY_1) && (glfw->key.isDown(GLFW_KEY_LEFT_SHIFT) || glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT))){
+        bool addColorbar = glfw->key.isDown(GLFW_KEY_LEFT_CONTROL) || glfw->key.isDown(GLFW_KEY_RIGHT_CONTROL);
+        TakeSnapshot("frame.png", addColorbar);
+    }
+}
+
+void Viewer::TakeSnapshot(std::string filename, bool overlayColormap) {
+    // Get framebuffer data and resolution
+    // Use viewport resolution since the displayed framebuffer is at viewport size (upscaled from frame resolution)
+    uint2 res = renderer->getViewPortResolution();
+    uint32_t* framebuffer = static_cast<uint32_t*>(renderer->getFramebuffer());
+    
+    // Copy image data (flipped vertically - OpenGL has origin at bottom-left)
+    std::vector<uint32_t> imageData(res.x * res.y);
+    for (unsigned int y = 0; y < res.y; ++y) {
+        memcpy(&imageData[y * res.x], &framebuffer[(res.y - 1 - y) * res.x], res.x * sizeof(uint32_t));
+    }
+    
+    // Add colorbar if requested
+    if (overlayColormap) {
+        // Make scale proportional to image height
+        const float scale = res.y / 600.0f;  // Base scale on 600px reference height
+        
+        // Proportional margins based on image size
+        const int marginRight = static_cast<int>(res.x * 0.06f);   // 6% from right edge
+        const int marginBottom = static_cast<int>(res.y * 0.05f); // 5% from bottom edge
+        const int marginLeft = res.x - marginRight - static_cast<int>(40 * scale);  // Position from left
+        
+        // Position using distance from bottom-left corner
+        ImVec2 pos(static_cast<float>(marginLeft), static_cast<float>(marginBottom));
+        
+        // Data range from transfer function
+        ImVec2 dataRange(transferFunction->GetRange().x, transferFunction->GetRange().y);
+        
+        // Store original image for alpha blending
+        std::vector<uint32_t> originalImage = imageData;
+        
+        // Overlay the colormap bar (flip_vertically = false for correct orientation)
+        transferFunction->OverlayColormapBar(imageData, res.x, res.y, pos, dataRange, scale, false);
+        
+        // Alpha blend the colorbar region with original image based on colormap opacity
+        // But preserve the white outline (don't alpha blend the border pixels)
+        auto colormap = transferFunction->GetColormap();
+        if (!colormap.empty()) {
+            const int barWidth = static_cast<int>(40 * scale);
+            const int barHeight = static_cast<int>(200 * scale);
+            const int barX = marginLeft;
+            const int barY = res.y - marginBottom - barHeight;
+            const int outlineThickness = 2;  // Preserve outline border
+            
+            for (int y = 0; y < barHeight; ++y) {
+                // Get opacity at this y position from colormap
+                float t = 1.0f - static_cast<float>(y) / (barHeight - 1);
+                int cmapIndex = static_cast<int>(t * (colormap.size() / 4 - 1)) * 4;
+                cmapIndex = std::max(0, std::min(cmapIndex, static_cast<int>(colormap.size()) - 4));
+                uint8_t alpha = colormap[cmapIndex + 3];
+                float alphaF = alpha / 255.0f;
+                
+                for (int x = 0; x < barWidth; ++x) {
+                    // Skip outline pixels - keep them fully visible
+                    if (x < outlineThickness || x >= barWidth - outlineThickness ||
+                        y < outlineThickness || y >= barHeight - outlineThickness) {
+                        continue;
+                    }
+                    
+                    int pixelX = barX + x;
+                    int pixelY = barY + y;
+                    
+                    if (pixelX >= 0 && pixelX < static_cast<int>(res.x) && 
+                        pixelY >= 0 && pixelY < static_cast<int>(res.y)) {
+                        int pixelIndex = pixelY * res.x + pixelX;
+                        
+                        // Get colorbar pixel and original pixel
+                        uint32_t cbPixel = imageData[pixelIndex];
+                        uint32_t origPixel = originalImage[pixelIndex];
+                        
+                        uint8_t cbR = (cbPixel >> 0) & 0xFF;
+                        uint8_t cbG = (cbPixel >> 8) & 0xFF;
+                        uint8_t cbB = (cbPixel >> 16) & 0xFF;
+                        
+                        uint8_t origR = (origPixel >> 0) & 0xFF;
+                        uint8_t origG = (origPixel >> 8) & 0xFF;
+                        uint8_t origB = (origPixel >> 16) & 0xFF;
+                        
+                        // Alpha blend: colorbar over original
+                        uint8_t outR = static_cast<uint8_t>(cbR * alphaF + origR * (1.0f - alphaF));
+                        uint8_t outG = static_cast<uint8_t>(cbG * alphaF + origG * (1.0f - alphaF));
+                        uint8_t outB = static_cast<uint8_t>(cbB * alphaF + origB * (1.0f - alphaF));
+                        
+                        imageData[pixelIndex] = (255 << 24) | (outB << 16) | (outG << 8) | outR;
+                    }
+                }
+            }
+        }
+    }
+    
+    // Save as PNG
+    if (stbi_write_png(filename.c_str(), res.x, res.y, 4, imageData.data(), res.x * 4)) {
+        std::cout << "Frame saved to: " << filename << " (" << res.x << "x" << res.y << ")" 
+                  << (overlayColormap ? " with colorbar" : "") << std::endl;
+    } else {
+        std::cerr << "Failed to save frame" << std::endl;
+    }
 }
 
 void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
@@ -605,6 +716,36 @@ void Viewer::DrawGUI() {
     }
 
     if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Display current rendering mode with color coding
+        {
+            RenderStrategy currentStrategy = renderer->getStrategy();
+            const char* modeName = "Unknown";
+            ImVec4 modeColor;
+            
+            switch (currentStrategy) {
+                case RenderStrategy::RAY_MARCHER:
+                    modeName = "Ray Marcher";
+                    modeColor = ImVec4(1.0f, 0.4f, 0.4f, 1.0f);  // Red tint
+                    break;
+                case RenderStrategy::DELTA_TRACKER:
+                    modeName = "Delta Tracker";
+                    modeColor = ImVec4(0.4f, 0.6f, 1.0f, 1.0f);  // Blue tint
+                    break;
+                case RenderStrategy::BATCHED_DELTA_TRACKER:
+                    modeName = "Batched Delta Tracker";
+                    modeColor = ImVec4(0.3f, 0.5f, 0.9f, 1.0f);  // Darker blue tint
+                    break;
+                case RenderStrategy::MAJORANT_VISUALIZER:
+                    modeName = "Majorant Visualizer";
+                    modeColor = ImVec4(0.4f, 0.9f, 0.4f, 1.0f);  // Green
+                    break;
+            }
+            
+            ImGui::Text("Mode: ");
+            ImGui::SameLine();
+            ImGui::TextColored(modeColor, "%s", modeName);
+        }
+        
         {
             const float frameTimeMs = renderer->getAvgFrameTime();
             ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", frameTimeMs, 1000.0f / frameTimeMs);

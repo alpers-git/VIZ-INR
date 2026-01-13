@@ -25,7 +25,7 @@
 enum class RenderStrategy : int {
     RAY_MARCHER = 0,
     DELTA_TRACKER = 1,
-    MACROCELL_VISUALIZER = 2,
+    MAJORANT_VISUALIZER = 2,
     BATCHED_DELTA_TRACKER = 3
 };
 
