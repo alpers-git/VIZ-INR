@@ -532,7 +532,7 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
  * @brief Stage 0: Initialize ray states for all pixels
  */
 __global__ void batched_init_rays_kernel(
-    RayState* ray_states,
+    TraversalState* ray_states,
     int* active_ray_count,
     int width,
     int height,
@@ -545,7 +545,7 @@ __global__ void batched_init_rays_kernel(
         return;
     
     int ray_idx = y * width + x;
-    RayState& state = ray_states[ray_idx];
+    TraversalState& state = ray_states[ray_idx];
     
     // Initialize RNG seed
     state.seed = launchParams.rngSeed;
@@ -559,39 +559,32 @@ __global__ void batched_init_rays_kernel(
     uint2 pixel_id = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
     const Camera& camera = *launchParams.camera;
-    Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
-    
-    state.ray_origin = ray.origin;
-    state.ray_direction = ray.direction;
-    
-    // Initialize result to background
-    float3 bgColor = launchParams.backgroundColor;
-    state.result_color = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    state.ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
     
     // Intersect with volume bounds
     float3 box_min = launchParams.inrBounds->min;
     float3 box_max = launchParams.inrBounds->max;
     
     float t_near, t_far;
-    bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
+    bool hit = intersect_box(state.ray, box_min, box_max, t_near, t_far);
     
     if (!hit || !grid_ptr || !grid_ptr->d_majorants_texture) {
-        state.status = RayStatus::TERMINATED;
+        state.active = false;
         return;
     }
     
     t_near = fmaxf(t_near, 0.0f);
     
-    state.range_min = t_near;
-    state.range_max = t_far;
+    state.ray.range.x = t_near;
+    state.ray.range.y = t_far;
     
     // Cache grid information
     const MacrocellGrid& grid = *grid_ptr;
-    state.bounds_min = grid.bounds.min;
-    state.bounds_max = grid.bounds.max;
+    float3 bounds_min = grid.bounds.min;
+    float3 bounds_max = grid.bounds.max;
     
     // Compute coordinate conversion factors
-    float3 world_bounds_size = state.bounds_max - state.bounds_min;
+    float3 world_bounds_size = bounds_max - bounds_min;
     state.world_to_grid_scale = make_float3(
         float(grid.dims.x) / world_bounds_size.x,
         float(grid.dims.y) / world_bounds_size.y,
@@ -599,21 +592,20 @@ __global__ void batched_init_rays_kernel(
     );
     
     // Compute grid direction
-    float3 grid_dir_unnormalized = ray.direction * state.world_to_grid_scale;
+    float3 grid_dir_unnormalized = state.ray.direction * state.world_to_grid_scale;
     state.grid_dir_length = length_f3(grid_dir_unnormalized);
     
     if (state.grid_dir_length <= 1e-8f) {
-        state.status = RayStatus::TERMINATED;
+        state.active = false;
         return;
     }
     
     float inv_grid_dir_length = 1.0f / state.grid_dir_length;
     state.grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
-    state.world_per_grid = inv_grid_dir_length;
     
     // Setup DDA traversal state
-    float3 world_start = ray.origin + t_near * ray.direction;
-    float3 grid_start = (world_start - state.bounds_min) * state.world_to_grid_scale;
+    float3 world_start = state.ray.origin + t_near * state.ray.direction;
+    float3 grid_start = (world_start - bounds_min) * state.world_to_grid_scale;
     float t_max_grid = (t_far - t_near) * state.grid_dir_length;
     
     // DDA initialization
@@ -641,7 +633,7 @@ __global__ void batched_init_rays_kernel(
     state.ray_t1 = fminf(t_max_grid, fminf(fminf(t_fr.x, t_fr.y), t_fr.z));
     
     if (state.ray_t0 > state.ray_t1) {
-        state.status = RayStatus::TERMINATED;
+        state.active = false;
         return;
     }
     
@@ -666,12 +658,6 @@ __global__ void batched_init_rays_kernel(
         (dir.z == 0.0f) ? 1e30f : (fabsf(f_cell_end.z - org_in_volume.z) * state.t_step.z)
     );
     
-    state.stop = make_int3(
-        dir.x > 0.0f ? (int)grid.dims.x : -1,
-        dir.y > 0.0f ? (int)grid.dims.y : -1,
-        dir.z > 0.0f ? (int)grid.dims.z : -1
-    );
-    
     state.cell_delta = make_int3(
         dir.x > 0.0f ? 1 : -1,
         dir.y > 0.0f ? 1 : -1,
@@ -687,20 +673,18 @@ __global__ void batched_init_rays_kernel(
     state.cell_t1_grid = state.ray_t0 + fminf(t_closest, t_max_grid);
     state.t_grid = state.cell_t0_grid;
     
-    // Get majorant for first cell
-    state.majorant = grid.getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
-    state.inv_majorant = (state.majorant > 1e-6f) ? (1.0f / state.majorant) : 0.0f;
-    state.cell_linear_idx = grid.getIndex(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+    // Initialize sample scalar to NaN (no pending sample, no hit)
+    state.sample = nanf("");
     
     // Set ray as active
-    state.status = RayStatus::ACTIVE;
+    state.active = true;
 }
 
 /**
- * @brief Stage 1: Traverse until sample needed
+ * @brief Stage 1: Traverse until sample needed or process pending sample
  */
 __global__ void batched_traverse_kernel(
-    RayState* ray_states,
+    TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
     int* sample_count,
@@ -716,10 +700,10 @@ __global__ void batched_traverse_kernel(
         return;
     
     int ray_idx = y * width + x;
-    RayState& state = ray_states[ray_idx];
+    TraversalState& state = ray_states[ray_idx];
     
     // Only process active rays
-    if (state.status != RayStatus::ACTIVE)
+    if (!state.active)
         return;
     
     if (!grid_ptr)
@@ -728,6 +712,36 @@ __global__ void batched_traverse_kernel(
     const MacrocellGrid& grid = *grid_ptr;
     const float dt = launchParams.dt;
     const float timeStep = launchParams.timeStep;
+    
+    // Check if we have a pending sample to process (collision test)
+    if (!isnan(state.sample)) {
+        float scalar = state.sample;
+        
+        // Update macrocell min/max statistics
+        if (grid_ptr->d_minmax) {
+            int cell_linear_idx = grid_ptr->getIndex(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+            float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
+            grid_ptr->d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
+        }
+        
+        // Apply transfer function for collision test
+        float4 sample_color = applyTransferFunction(scalar);
+        
+        // Collision test using pre-generated random value
+        float majorant = grid_ptr->getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+        float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+        
+        if (state.collision_threshold < sample_color.w * inv_majorant) {
+            // Hit! sample_scalar already holds the value for TF lookup in finalize
+            state.active = false;
+            return;
+        }
+        // No hit - clear sample and continue traversal
+        state.sample = nanf("");
+    }
     
     // Grid dimensions for bounds checking
     const int dims_x = (int)grid.dims.x;
@@ -751,26 +765,22 @@ __global__ void batched_traverse_kernel(
             if (state.t_next.x == t_closest) {
                 state.t_next.x += state.t_step.x;
                 state.cell_idx.x += state.cell_delta.x;
-                if (state.cell_idx.x == state.stop.x) {
-                    state.status = RayStatus::TERMINATED;
-                    return;
-                }
             }
             if (state.t_next.y == t_closest) {
                 state.t_next.y += state.t_step.y;
                 state.cell_idx.y += state.cell_delta.y;
-                if (state.cell_idx.y == state.stop.y) {
-                    state.status = RayStatus::TERMINATED;
-                    return;
-                }
             }
             if (state.t_next.z == t_closest) {
                 state.t_next.z += state.t_step.z;
                 state.cell_idx.z += state.cell_delta.z;
-                if (state.cell_idx.z == state.stop.z) {
-                    state.status = RayStatus::TERMINATED;
-                    return;
-                }
+            }
+            
+            // Check if we exited the grid
+            if (state.cell_idx.x < 0 || state.cell_idx.x >= dims_x ||
+                state.cell_idx.y < 0 || state.cell_idx.y >= dims_y ||
+                state.cell_idx.z < 0 || state.cell_idx.z >= dims_z) {
+                state.active = false;
+                return;
             }
             
             // Update cell bounds
@@ -778,29 +788,21 @@ __global__ void batched_traverse_kernel(
             state.cell_t0_grid = state.ray_t0 + state.next_cell_begin;
             state.cell_t1_grid = state.ray_t0 + fminf(new_t_closest, state.ray_t1);
             state.t_grid = state.cell_t0_grid;
-            
-            // Get new cell majorant
-            if (state.cell_idx.x < 0 || state.cell_idx.x >= dims_x ||
-                state.cell_idx.y < 0 || state.cell_idx.y >= dims_y ||
-                state.cell_idx.z < 0 || state.cell_idx.z >= dims_z) {
-                state.status = RayStatus::TERMINATED;
-                return;
-            }
-            
-            state.majorant = grid.getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
-            state.inv_majorant = (state.majorant > 1e-6f) ? (1.0f / state.majorant) : 0.0f;
-            state.cell_linear_idx = grid.getIndex(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
         }
         
+        // Get majorant for current cell
+        float majorant = grid.getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+        
         // Skip empty cells
-        if (state.majorant < 1e-6f) {
+        if (majorant < 1e-6f) {
             state.t_grid = state.cell_t1_grid;
             continue;
         }
         
         // Sample exponential distance
         float u = randf(state.seed);
-        float step_grid = -__logf(1.0f - u) * state.inv_majorant * dt * state.grid_dir_length;
+        float inv_majorant = 1.0f / majorant;
+        float step_grid = -__logf(1.0f - u) * inv_majorant * dt * state.grid_dir_length;
         state.t_grid += step_grid;
         
         // Check if we crossed cell boundary
@@ -808,18 +810,18 @@ __global__ void batched_traverse_kernel(
             continue;
         
         // Compute world t and check overall volume range
-        float t_world = state.range_min + state.t_grid * state.world_per_grid;
-        if (t_world >= state.range_max) {
-            state.status = RayStatus::TERMINATED;
+        float world_per_grid = 1.0f / state.grid_dir_length;
+        float t_world = state.ray.range.x + state.t_grid * world_per_grid;
+        if (t_world >= state.ray.range.y) {
+            state.active = false;
             return;
         }
         
         // Compute world position for INR sample
-        float3 world_pos = state.ray_origin + t_world * state.ray_direction;
+        float3 world_pos = state.ray.origin + t_world * state.ray.direction;
         
         // Pre-generate the collision test random number
-        state.collision_test = randf(state.seed);
-        state.sample_world_pos = world_pos;
+        state.collision_threshold = randf(state.seed);
         
         // Atomically allocate a slot in the sample buffer
         int sample_idx = atomicAdd(sample_count, 1);
@@ -828,7 +830,6 @@ __global__ void batched_traverse_kernel(
             // Store sample request
             sample_coords[sample_idx] = make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep);
             sample_ray_indices[sample_idx] = ray_idx;
-            state.status = RayStatus::NEEDS_SAMPLE;
         } else {
             // Buffer overflow - revert and retry next iteration
             state.t_grid -= step_grid;
@@ -842,11 +843,12 @@ __global__ void batched_traverse_kernel(
 }
 
 /**
- * @brief Stage 2: Batch INR evaluation
+ * @brief Stage 2: Batch INR evaluation - writes results directly to ray state
  */
 __global__ void batched_inr_evaluate_kernel(
     float4* sample_coords,
-    float* sample_values,
+    int* sample_ray_indices,
+    TraversalState* ray_states,
     int sample_count)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -863,59 +865,9 @@ __global__ void batched_inr_evaluate_kernel(
     // Evaluate INR
     float value = model->evaluate(coord.x, coord.y, coord.z, coord.w);
     
-    // Store result
-    sample_values[idx] = value;
-}
-
-/**
- * @brief Stage 3: Resolve samples and determine hits
- */
-__global__ void batched_resolve_kernel(
-    RayState* ray_states,
-    float* sample_values,
-    int* sample_ray_indices,
-    int sample_count,
-    int width,
-    int height,
-    MacrocellGrid* grid_ptr)
-{
-    int sample_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    if (sample_idx >= sample_count)
-        return;
-    
-    int ray_idx = sample_ray_indices[sample_idx];
-    RayState& state = ray_states[ray_idx];
-    
-    // Only process rays waiting for samples
-    if (state.status != RayStatus::NEEDS_SAMPLE)
-        return;
-    
-    // Get the INR evaluation result
-    float scalar = sample_values[sample_idx];
-    
-    // Update macrocell min/max statistics
-    if (grid_ptr && grid_ptr->d_minmax) {
-        float2 current_minmax = grid_ptr->d_minmax[state.cell_linear_idx];
-        grid_ptr->d_minmax[state.cell_linear_idx] = make_float2(
-            fminf(current_minmax.x, scalar),
-            fmaxf(current_minmax.y, scalar)
-        );
-    }
-    
-    // Apply transfer function
-    float4 sample_color = applyTransferFunction(scalar);
-    
-    // Collision test using pre-generated random value
-    if (state.collision_test < sample_color.w * state.inv_majorant) {
-        // Hit! Store result color
-        state.result_color = sample_color;
-        state.result_color.w = 1.0f;
-        state.status = RayStatus::HIT;
-    } else {
-        // No hit, continue traversal
-        state.status = RayStatus::ACTIVE;
-    }
+    // Store result directly in ray state
+    int ray_idx = sample_ray_indices[idx];
+    ray_states[ray_idx].sample = value;
 }
 
 /**
@@ -923,7 +875,7 @@ __global__ void batched_resolve_kernel(
  */
 __global__ void batched_finalize_kernel(
     unsigned char* framebuffer,
-    RayState* ray_states,
+    TraversalState* ray_states,
     int width,
     int height)
 {
@@ -934,16 +886,18 @@ __global__ void batched_finalize_kernel(
         return;
     
     int ray_idx = y * width + x;
-    const RayState& state = ray_states[ray_idx];
+    const TraversalState& state = ray_states[ray_idx];
     
     // Composite volume color over background
     float3 bgColor = launchParams.backgroundColor;
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
     float4 finalColor;
     
-    if (state.status == RayStatus::HIT) {
-        // Composite hit color over background using over operator
-        finalColor = over(state.result_color, bg);
+    if (!isnan(state.sample)) {
+        // Hit - apply transfer function and composite over background
+        float4 hit_color = applyTransferFunction(state.sample);
+        hit_color.w = 1.0f;
+        finalColor = over(hit_color, bg);
     } else {
         // Miss - use background
         finalColor = bg;
@@ -977,7 +931,7 @@ __global__ void batched_finalize_kernel(
 //=============================================================================
 
 extern "C" void launch_batched_init_rays(
-    RayState* ray_states,
+    TraversalState* ray_states,
     int* active_ray_count,
     int width,
     int height,
@@ -993,7 +947,7 @@ extern "C" void launch_batched_init_rays(
 }
 
 extern "C" void launch_batched_traverse(
-    RayState* ray_states,
+    TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
     int* sample_count,
@@ -1014,7 +968,8 @@ extern "C" void launch_batched_traverse(
 
 extern "C" void launch_batched_inr_evaluate(
     float4* sample_coords,
-    float* sample_values,
+    int* sample_ray_indices,
+    TraversalState* ray_states,
     int sample_count)
 {
     if (sample_count <= 0) return;
@@ -1023,33 +978,13 @@ extern "C" void launch_batched_inr_evaluate(
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
     batched_inr_evaluate_kernel<<<grid_size, block_size>>>(
-        sample_coords, sample_values, sample_count
-    );
-}
-
-extern "C" void launch_batched_resolve(
-    RayState* ray_states,
-    float* sample_values,
-    int* sample_ray_indices,
-    int sample_count,
-    int width,
-    int height,
-    MacrocellGrid* grid)
-{
-    if (sample_count <= 0) return;
-    
-    dim3 block_size(256);
-    dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
-    
-    batched_resolve_kernel<<<grid_size, block_size>>>(
-        ray_states, sample_values, sample_ray_indices,
-        sample_count, width, height, grid
+        sample_coords, sample_ray_indices, ray_states, sample_count
     );
 }
 
 extern "C" void launch_batched_finalize(
     unsigned char* framebuffer,
-    RayState* ray_states,
+    TraversalState* ray_states,
     int width,
     int height)
 {

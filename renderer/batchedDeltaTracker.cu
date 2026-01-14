@@ -35,7 +35,7 @@ void BatchBuffers::allocate(int pixels, int capacity) {
     cudaMalloc(&d_sample_values, capacity * sizeof(float));
     cudaMalloc(&d_sample_ray_indices, capacity * sizeof(int));
     cudaMalloc(&d_sample_count, sizeof(int));
-    cudaMalloc(&d_ray_states, pixels * sizeof(RayState));
+    cudaMalloc(&d_ray_states, pixels * sizeof(TraversalState));
     cudaMalloc(&d_active_ray_count, sizeof(int));
     
     // Initialize counters
@@ -73,7 +73,7 @@ void BatchBuffers::syncCounters() {
 
 // Forward declarations of kernel launch wrappers defined in renderer.cu
 extern "C" void launch_batched_init_rays(
-    RayState* ray_states,
+    TraversalState* ray_states,
     int* active_ray_count,
     int width,
     int height,
@@ -81,7 +81,7 @@ extern "C" void launch_batched_init_rays(
 );
 
 extern "C" void launch_batched_traverse(
-    RayState* ray_states,
+    TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
     int* sample_count,
@@ -93,23 +93,14 @@ extern "C" void launch_batched_traverse(
 
 extern "C" void launch_batched_inr_evaluate(
     float4* sample_coords,
-    float* sample_values,
-    int sample_count
-);
-
-extern "C" void launch_batched_resolve(
-    RayState* ray_states,
-    float* sample_values,
     int* sample_ray_indices,
-    int sample_count,
-    int width,
-    int height,
-    MacrocellGrid* grid
+    TraversalState* ray_states,
+    int sample_count
 );
 
 extern "C" void launch_batched_finalize(
     unsigned char* framebuffer,
-    RayState* ray_states,
+    TraversalState* ray_states,
     int width,
     int height
 );
@@ -129,7 +120,7 @@ extern "C" void launch_batched_delta_tracking(
         return;
     
     // Cast void* to typed pointers for CUDA calls
-    RayState* ray_states = reinterpret_cast<RayState*>(batch_buffers->d_ray_states);
+    TraversalState* ray_states = reinterpret_cast<TraversalState*>(batch_buffers->d_ray_states);
     int* active_ray_count = reinterpret_cast<int*>(batch_buffers->d_active_ray_count);
     float4* sample_coords = reinterpret_cast<float4*>(batch_buffers->d_sample_coords);
     int* sample_ray_indices = reinterpret_cast<int*>(batch_buffers->d_sample_ray_indices);
@@ -172,21 +163,12 @@ extern "C" void launch_batched_delta_tracking(
         if (sample_count == 0)
             break;
         
-        // Stage 2: Batch INR evaluation
+        // Stage 2: Batch INR evaluation (writes results directly to ray states)
         launch_batched_inr_evaluate(
             sample_coords,
-            sample_values,
-            sample_count
-        );
-        cudaDeviceSynchronize();
-        
-        // Stage 3: Resolve samples (determine hits, continue traversal for misses)
-        launch_batched_resolve(
-            ray_states,
-            sample_values,
             sample_ray_indices,
-            sample_count,
-            width, height, grid
+            ray_states,
+            sample_count
         );
         cudaDeviceSynchronize();
     }
