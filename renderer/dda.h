@@ -130,6 +130,209 @@ struct uint3_dda {
     __device__ uint3_dda(unsigned int vx, unsigned int vy, unsigned int vz) : x(vx), y(vy), z(vz) {}
 };
 
+//=============================================================================
+// RESTARTABLE DDA STATE
+//=============================================================================
+
+/**
+ * @brief Minimal state structure for restartable DDA traversal
+ * 
+ * This struct stores only the essential state needed to pause and resume DDA.
+ * Step direction and stop conditions are computed on-the-fly from the grid
+ * direction passed to dda_step().
+ */
+struct DDAState {
+    // Current cell position
+    int3 cell;
+    
+    // Distance to next cell boundary in each axis (relative to volume entry)
+    float3 t_next;
+    
+    // t value at current cell end (relative to volume entry)  
+    float cell_t1;
+    
+    // Maximum t value (ray exit from grid, relative to volume entry)
+    float t_max;
+};
+
+/**
+ * @brief Initialize DDA state for restartable traversal
+ * 
+ * @param state     Output DDA state
+ * @param org       Ray origin in grid space (after coordinate transform)
+ * @param dir       Normalized ray direction in grid space
+ * @param tMax      Maximum t value (ray length in grid space)
+ * @param gridSize  Grid dimensions
+ * @return true if ray intersects grid, false otherwise
+ */
+inline __device__ bool dda_init(
+    DDAState& state,
+    float3 org,
+    float3 dir,
+    float tMax,
+    uint3_dda gridSize)
+{
+    const float3 f_size = make_float3((float)gridSize.x, (float)gridSize.y, (float)gridSize.z);
+    const float3 rcp_dir = dda_rcp(dir);
+    const float3 abs_rcp_dir = dda_abs(rcp_dir);
+    const float3 zero = make_float3(0.0f, 0.0f, 0.0f);
+    
+    // Compute ray-box intersection
+    float3 t_lo = make_float3(-org.x * rcp_dir.x, -org.y * rcp_dir.y, -org.z * rcp_dir.z);
+    float3 t_hi = make_float3((f_size.x - org.x) * rcp_dir.x, 
+                               (f_size.y - org.y) * rcp_dir.y, 
+                               (f_size.z - org.z) * rcp_dir.z);
+    
+    float3 t_nr = dda_min(t_lo, t_hi);
+    float3 t_fr = dda_max(t_lo, t_hi);
+    
+    // Handle zero direction components
+    if (dir.x == 0.0f) {
+        if (org.x < 0.0f || org.x > f_size.x) {
+            return false;
+        }
+        t_nr.x = -DDA_INF;
+        t_fr.x = +DDA_INF;
+    }
+    if (dir.y == 0.0f) {
+        if (org.y < 0.0f || org.y > f_size.y) {
+            return false;
+        }
+        t_nr.y = -DDA_INF;
+        t_fr.y = +DDA_INF;
+    }
+    if (dir.z == 0.0f) {
+        if (org.z < 0.0f || org.z > f_size.z) {
+            return false;
+        }
+        t_nr.z = -DDA_INF;
+        t_fr.z = +DDA_INF;
+    }
+    
+    float ray_t0 = fmaxf(0.0f, dda_reduce_max(t_nr));
+    float ray_t1 = fminf(tMax, dda_reduce_min(t_fr));
+    
+    if (ray_t0 > ray_t1) {
+        return false;
+    }
+    
+    // Store t_max relative to volume entry
+    state.t_max = ray_t1 - ray_t0;
+    
+    // Compute first cell
+    float3 org_in_volume = org + make_float3(ray_t0 * dir.x, ray_t0 * dir.y, ray_t0 * dir.z);
+    float3 f_cell = dda_max(zero, dda_min(f_size - make_float3(1.0f, 1.0f, 1.0f), dda_floor(org_in_volume)));
+    
+    float3 f_cell_end = make_float3(
+        dir.x > 0.0f ? f_cell.x + 1.0f : f_cell.x,
+        dir.y > 0.0f ? f_cell.y + 1.0f : f_cell.y,
+        dir.z > 0.0f ? f_cell.z + 1.0f : f_cell.z
+    );
+    
+    // t_next relative to volume entry (ray_t0)
+    state.t_next = make_float3(
+        (dir.x == 0.0f) ? DDA_INF : (fabsf(f_cell_end.x - org_in_volume.x) * abs_rcp_dir.x),
+        (dir.y == 0.0f) ? DDA_INF : (fabsf(f_cell_end.y - org_in_volume.y) * abs_rcp_dir.y),
+        (dir.z == 0.0f) ? DDA_INF : (fabsf(f_cell_end.z - org_in_volume.z) * abs_rcp_dir.z)
+    );
+    
+    state.cell = make_int3((int)f_cell.x, (int)f_cell.y, (int)f_cell.z);
+    
+    // Initialize cell end bound (relative to volume entry)
+    float t_closest = dda_reduce_min(state.t_next);
+    state.cell_t1 = fminf(t_closest, state.t_max);
+    
+    return true;
+}
+
+/**
+ * @brief Step to next cell in DDA traversal
+ * 
+ * Call this after processing the current cell. Updates state to point to the
+ * next cell along the ray.
+ * 
+ * @param state     DDA state to update
+ * @param dir       Normalized ray direction in grid space (same as passed to dda_init)
+ * @param gridSize  Grid dimensions (same as passed to dda_init)
+ * @return true if there is another cell to process, false if traversal is complete
+ */
+inline __device__ bool dda_step(DDAState& state, float3 dir, uint3_dda gridSize)
+{
+    float t_closest = dda_reduce_min(state.t_next);
+    
+    // Compute t_step and cell_delta on-the-fly
+    float3 t_step = dda_abs(dda_rcp(dir));
+    
+    // Step to next cell in each axis that hit the boundary
+    if (state.t_next.x == t_closest) {
+        state.t_next.x += t_step.x;
+        state.cell.x += (dir.x > 0.0f) ? 1 : -1;
+        int stop_x = (dir.x > 0.0f) ? (int)gridSize.x : -1;
+        if (state.cell.x == stop_x) {
+            return false;
+        }
+    }
+    if (state.t_next.y == t_closest) {
+        state.t_next.y += t_step.y;
+        state.cell.y += (dir.y > 0.0f) ? 1 : -1;
+        int stop_y = (dir.y > 0.0f) ? (int)gridSize.y : -1;
+        if (state.cell.y == stop_y) {
+            return false;
+        }
+    }
+    if (state.t_next.z == t_closest) {
+        state.t_next.z += t_step.z;
+        state.cell.z += (dir.z > 0.0f) ? 1 : -1;
+        int stop_z = (dir.z > 0.0f) ? (int)gridSize.z : -1;
+        if (state.cell.z == stop_z) {
+            return false;
+        }
+    }
+    
+    // Update cell end bound
+    float new_t_closest = dda_reduce_min(state.t_next);
+    state.cell_t1 = fminf(new_t_closest, state.t_max);
+    
+    return true;
+}
+
+/**
+ * @brief Restartable DDA traversal with lambda callback
+ * 
+ * Similar to dda3() but uses DDAState for persistence. Can be paused and resumed
+ * by saving/restoring the state. The lambda receives:
+ *   - cell: current cell indices
+ *   - t0: cell entry t (relative to volume entry, add ray.range.x for world t)
+ *   - t1: cell exit t (relative to volume entry)
+ * 
+ * Lambda should return true to continue, false to stop.
+ * 
+ * @param state     Initialized DDA state (from dda_init)
+ * @param dir       Normalized ray direction in grid space (same as passed to dda_init)
+ * @param gridSize  Grid dimensions (same as passed to dda_init)
+ * @param lambda    Callback: bool lambda(int3 cell, float t0, float t1)
+ * @return true if traversal was stopped by lambda, false if ray exited grid
+ */
+template <typename Lambda>
+inline __device__ bool dda_traverse(DDAState& state, float3 dir, uint3_dda gridSize, const Lambda& lambda)
+{
+    float cell_t0 = 0.0f;  // Track cell start locally
+    while (true) {
+        bool wantToGoOn = lambda(state.cell, cell_t0, state.cell_t1);
+        if (!wantToGoOn) {
+            return true;  // Stopped by lambda
+        }
+        cell_t0 = dda_reduce_min(state.t_next);  // Next cell starts where current ends
+        if (!dda_step(state, dir, gridSize)) {
+            return false;  // Exited grid
+        }
+    }
+}
+
+//=============================================================================
+// ORIGINAL DDA3 FUNCTION (unchanged for compatibility)
+//=============================================================================
+
 template <typename Lambda>
 inline __device__ void dda3(
     float3 org, float3 dir, float tMax, uint3_dda gridSize, const Lambda &lambda, bool dbg = false)

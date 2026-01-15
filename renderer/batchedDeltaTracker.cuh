@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include "mathHelpers.h"
 #include "ray.cuh"
+#include "dda.h"
 
 // Forward declaration
 struct MacrocellGrid;
@@ -41,25 +42,11 @@ struct TraversalState {
     // Ray geometry and intersection range
     Ray ray;
     
-    // Current traversal state
-    float t_grid;           // Current position in grid space
-    float cell_t0_grid;     // Current cell start in grid space
-    float cell_t1_grid;     // Current cell end in grid space
+    // Current t position within cell (in grid-space units, relative to volume entry)
+    float t_grid;
     
-    
-    // Precomputed coordinate conversion factors
-    float3 world_to_grid_scale;
-    float3 grid_direction;
-    float grid_dir_length;
-    
-    // DDA state for macrocell traversal
-    int3 cell_idx;          // Current cell indices
-    float3 t_next;          // Distance to next cell boundary in each dimension
-    float3 t_step;          // Step size in each dimension
-    int3 cell_delta;        // Direction of traversal (+1 or -1)
-    float next_cell_begin;  // Start of next cell in grid space
-    float ray_t0;           // Ray entry point in grid space
-    float ray_t1;           // Ray exit point in grid space
+    // DDA state for macrocell traversal (cell, t_next, cell bounds, etc.)
+    dda::DDAState dda;
     
     // RNG state
     unsigned int seed;
@@ -67,7 +54,7 @@ struct TraversalState {
     // Status flag
     bool active;         // true = traversing, false = finished (hit or miss)
     
-    // Sample/hit scalar (NaN = no pending sample or miss, valid = pending sample or hit)
+    // Sampled scalar (NaN = no pending sample or miss, valid = pending sample or hit)
     float sample;
     float collision_threshold;   // Random value for collision test
 };

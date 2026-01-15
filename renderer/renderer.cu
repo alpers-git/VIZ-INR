@@ -583,95 +583,42 @@ __global__ void batched_init_rays_kernel(
     float3 bounds_min = grid.bounds.min;
     float3 bounds_max = grid.bounds.max;
     
-    // Compute coordinate conversion factors
+    // Compute coordinate conversion factors (constant for all rays)
     float3 world_bounds_size = bounds_max - bounds_min;
-    state.world_to_grid_scale = make_float3(
+    float3 world_to_grid_scale = make_float3(
         float(grid.dims.x) / world_bounds_size.x,
         float(grid.dims.y) / world_bounds_size.y,
         float(grid.dims.z) / world_bounds_size.z
     );
     
     // Compute grid direction
-    float3 grid_dir_unnormalized = state.ray.direction * state.world_to_grid_scale;
-    state.grid_dir_length = length_f3(grid_dir_unnormalized);
+    float3 grid_dir_unnormalized = state.ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
     
-    if (state.grid_dir_length <= 1e-8f) {
+    if (grid_dir_length <= 1e-8f) {
         state.active = false;
         return;
     }
     
-    float inv_grid_dir_length = 1.0f / state.grid_dir_length;
-    state.grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    float inv_grid_dir_length = 1.0f / grid_dir_length;
+    float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
     
-    // Setup DDA traversal state
+    // Setup DDA traversal using the shared DDA implementation
     float3 world_start = state.ray.origin + t_near * state.ray.direction;
-    float3 grid_start = (world_start - bounds_min) * state.world_to_grid_scale;
-    float t_max_grid = (t_far - t_near) * state.grid_dir_length;
+    float3 grid_start = (world_start - bounds_min) * world_to_grid_scale;
+    float t_max_grid = (t_far - t_near) * grid_dir_length;
     
-    // DDA initialization
-    float3 f_size = make_float3((float)grid.dims.x, (float)grid.dims.y, (float)grid.dims.z);
-    float3 dir = state.grid_direction;
-    float3 org = grid_start;
+    // Initialize DDA state using the dda.h implementation
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    bool valid = dda::dda_init(state.dda, grid_start, grid_direction, t_max_grid, gridSize);
     
-    float3 rcp_dir = make_float3(1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z);
-    float3 abs_rcp_dir = make_float3(fabsf(rcp_dir.x), fabsf(rcp_dir.y), fabsf(rcp_dir.z));
-    
-    float3 t_lo = make_float3(-org.x * rcp_dir.x, -org.y * rcp_dir.y, -org.z * rcp_dir.z);
-    float3 t_hi = make_float3((f_size.x - org.x) * rcp_dir.x, 
-                               (f_size.y - org.y) * rcp_dir.y, 
-                               (f_size.z - org.z) * rcp_dir.z);
-    
-    float3 t_nr = make_float3(fminf(t_lo.x, t_hi.x), fminf(t_lo.y, t_hi.y), fminf(t_lo.z, t_hi.z));
-    float3 t_fr = make_float3(fmaxf(t_lo.x, t_hi.x), fmaxf(t_lo.y, t_hi.y), fmaxf(t_lo.z, t_hi.z));
-    
-    // Handle zero direction components
-    if (dir.x == 0.0f) { t_nr.x = -1e30f; t_fr.x = 1e30f; }
-    if (dir.y == 0.0f) { t_nr.y = -1e30f; t_fr.y = 1e30f; }
-    if (dir.z == 0.0f) { t_nr.z = -1e30f; t_fr.z = 1e30f; }
-    
-    state.ray_t0 = fmaxf(0.0f, fmaxf(fmaxf(t_nr.x, t_nr.y), t_nr.z));
-    state.ray_t1 = fminf(t_max_grid, fminf(fminf(t_fr.x, t_fr.y), t_fr.z));
-    
-    if (state.ray_t0 > state.ray_t1) {
+    if (!valid) {
         state.active = false;
         return;
     }
     
-    // Compute first cell
-    float3 org_in_volume = org + make_float3(state.ray_t0 * dir.x, state.ray_t0 * dir.y, state.ray_t0 * dir.z);
-    float3 f_cell = make_float3(
-        fmaxf(0.0f, fminf(f_size.x - 1.0f, floorf(org_in_volume.x))),
-        fmaxf(0.0f, fminf(f_size.y - 1.0f, floorf(org_in_volume.y))),
-        fmaxf(0.0f, fminf(f_size.z - 1.0f, floorf(org_in_volume.z)))
-    );
-    
-    float3 f_cell_end = make_float3(
-        dir.x > 0.0f ? f_cell.x + 1.0f : f_cell.x,
-        dir.y > 0.0f ? f_cell.y + 1.0f : f_cell.y,
-        dir.z > 0.0f ? f_cell.z + 1.0f : f_cell.z
-    );
-    
-    state.t_step = abs_rcp_dir;
-    state.t_next = make_float3(
-        (dir.x == 0.0f) ? 1e30f : (fabsf(f_cell_end.x - org_in_volume.x) * state.t_step.x),
-        (dir.y == 0.0f) ? 1e30f : (fabsf(f_cell_end.y - org_in_volume.y) * state.t_step.y),
-        (dir.z == 0.0f) ? 1e30f : (fabsf(f_cell_end.z - org_in_volume.z) * state.t_step.z)
-    );
-    
-    state.cell_delta = make_int3(
-        dir.x > 0.0f ? 1 : -1,
-        dir.y > 0.0f ? 1 : -1,
-        dir.z > 0.0f ? 1 : -1
-    );
-    
-    state.cell_idx = make_int3((int)f_cell.x, (int)f_cell.y, (int)f_cell.z);
-    state.next_cell_begin = 0.0f;
-    
-    // Initialize cell-level state
-    float t_closest = fminf(fminf(state.t_next.x, state.t_next.y), state.t_next.z);
-    state.cell_t0_grid = state.ray_t0 + state.next_cell_begin;
-    state.cell_t1_grid = state.ray_t0 + fminf(t_closest, t_max_grid);
-    state.t_grid = state.cell_t0_grid;
+    // Initialize t_grid to start of first cell (always 0 relative to volume entry)
+    state.t_grid = 0.0f;
     
     // Initialize sample scalar to NaN (no pending sample, no hit)
     state.sample = nanf("");
@@ -713,13 +660,28 @@ __global__ void batched_traverse_kernel(
     const float dt = launchParams.dt;
     const float timeStep = launchParams.timeStep;
     
+    // Compute coordinate conversion factors from grid (constant for all rays)
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+    
+    // Compute grid direction and length for this ray
+    float3 grid_dir_unnormalized = state.ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+    float inv_grid_dir_length = 1.0f / grid_dir_length;
+    float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    
     // Check if we have a pending sample to process (collision test)
     if (!isnan(state.sample)) {
         float scalar = state.sample;
         
         // Update macrocell min/max statistics
         if (grid_ptr->d_minmax) {
-            int cell_linear_idx = grid_ptr->getIndex(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+            int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
             float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
             grid_ptr->d_minmax[cell_linear_idx] = make_float2(
                 fminf(current_minmax.x, scalar),
@@ -731,7 +693,7 @@ __global__ void batched_traverse_kernel(
         float4 sample_color = applyTransferFunction(scalar);
         
         // Collision test using pre-generated random value
-        float majorant = grid_ptr->getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+        float majorant = grid_ptr->getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
         float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
         
         if (state.collision_threshold < sample_color.w * inv_majorant) {
@@ -743,75 +705,46 @@ __global__ void batched_traverse_kernel(
         state.sample = nanf("");
     }
     
-    // Grid dimensions for bounds checking
-    const int dims_x = (int)grid.dims.x;
-    const int dims_y = (int)grid.dims.y;
-    const int dims_z = (int)grid.dims.z;
-    
     // Maximum steps per kernel launch to prevent timeout
     constexpr int MAX_STEPS_PER_LAUNCH = 64;
     int steps = 0;
     
-    while (steps < MAX_STEPS_PER_LAUNCH) {
+    while (steps < MAX_STEPS_PER_LAUNCH && state.active) {
         steps++;
         
         // Check if we need to move to the next macrocell
-        while (state.t_grid >= state.cell_t1_grid) {
-            // Move to next cell (DDA step)
-            float t_closest = fminf(fminf(state.t_next.x, state.t_next.y), state.t_next.z);
-            state.next_cell_begin = t_closest;
+        while (state.t_grid >= state.dda.cell_t1 && state.active) {
+            // Update t_grid to cell boundary before stepping
+            state.t_grid = state.dda.cell_t1;
             
-            // Step to next cell
-            if (state.t_next.x == t_closest) {
-                state.t_next.x += state.t_step.x;
-                state.cell_idx.x += state.cell_delta.x;
-            }
-            if (state.t_next.y == t_closest) {
-                state.t_next.y += state.t_step.y;
-                state.cell_idx.y += state.cell_delta.y;
-            }
-            if (state.t_next.z == t_closest) {
-                state.t_next.z += state.t_step.z;
-                state.cell_idx.z += state.cell_delta.z;
-            }
-            
-            // Check if we exited the grid
-            if (state.cell_idx.x < 0 || state.cell_idx.x >= dims_x ||
-                state.cell_idx.y < 0 || state.cell_idx.y >= dims_y ||
-                state.cell_idx.z < 0 || state.cell_idx.z >= dims_z) {
+            // Step to next cell using DDA
+            if (!dda::dda_step(state.dda, grid_direction, gridSize)) {
                 state.active = false;
                 return;
             }
-            
-            // Update cell bounds
-            float new_t_closest = fminf(fminf(state.t_next.x, state.t_next.y), state.t_next.z);
-            state.cell_t0_grid = state.ray_t0 + state.next_cell_begin;
-            state.cell_t1_grid = state.ray_t0 + fminf(new_t_closest, state.ray_t1);
-            state.t_grid = state.cell_t0_grid;
         }
         
         // Get majorant for current cell
-        float majorant = grid.getMajorant(state.cell_idx.x, state.cell_idx.y, state.cell_idx.z);
+        float majorant = grid.getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
         
         // Skip empty cells
         if (majorant < 1e-6f) {
-            state.t_grid = state.cell_t1_grid;
+            state.t_grid = state.dda.cell_t1;
             continue;
         }
         
         // Sample exponential distance
         float u = randf(state.seed);
         float inv_majorant = 1.0f / majorant;
-        float step_grid = -__logf(1.0f - u) * inv_majorant * dt * state.grid_dir_length;
+        float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
         state.t_grid += step_grid;
         
         // Check if we crossed cell boundary
-        if (state.t_grid >= state.cell_t1_grid)
+        if (state.t_grid >= state.dda.cell_t1)
             continue;
         
         // Compute world t and check overall volume range
-        float world_per_grid = 1.0f / state.grid_dir_length;
-        float t_world = state.ray.range.x + state.t_grid * world_per_grid;
+        float t_world = state.ray.range.x + state.t_grid * inv_grid_dir_length;
         if (t_world >= state.ray.range.y) {
             state.active = false;
             return;
