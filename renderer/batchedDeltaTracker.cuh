@@ -57,6 +57,36 @@ struct TraversalState {
     // Sampled scalar (NaN = no pending sample or miss, valid = pending sample or hit)
     float sample;
     float collision_threshold;   // Random value for collision test
+    
+    // Default constructor - inactive state
+    __device__ __host__ TraversalState() :
+        ray(),
+        t_grid(0.0f),
+        dda(),
+        seed(0),
+        active(false),
+        sample(nanf("")),
+        collision_threshold(0.0f) {}
+    
+    // Constructor for inactive ray (miss or invalid)
+    __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
+        ray(r),
+        t_grid(0.0f),
+        dda(),
+        seed(s),
+        active(false),
+        sample(nanf("")),
+        collision_threshold(0.0f) {}
+    
+    // Constructor for active ray with initialized DDA
+    __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
+        ray(r),
+        t_grid(0.0f),
+        dda(d),
+        seed(s),
+        active(true),
+        sample(nanf("")),
+        collision_threshold(0.0f) {}
 };
 
 #endif // BATCHED_DELTA_TRACKER_CUH

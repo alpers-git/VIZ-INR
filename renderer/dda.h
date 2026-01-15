@@ -153,6 +153,13 @@ struct DDAState {
     
     // Maximum t value (ray exit from grid, relative to volume entry)
     float t_max;
+    
+    // Default constructor - zero initialize
+    __device__ __host__ DDAState() : 
+        cell(make_int3(0, 0, 0)),
+        t_next(make_float3(0.0f, 0.0f, 0.0f)),
+        cell_t1(0.0f),
+        t_max(0.0f) {}
 };
 
 /**
@@ -296,36 +303,69 @@ inline __device__ bool dda_step(DDAState& state, float3 dir, uint3_dda gridSize)
     return true;
 }
 
+//=============================================================================
+// RESUMABLE DDA TRAVERSAL FOR BATCHED RENDERING
+//=============================================================================
+
 /**
- * @brief Restartable DDA traversal with lambda callback
+ * @brief Result codes for resumable DDA traversal
+ */
+enum class TraverseAction {
+    CONTINUE,   // Continue to next cell
+    PAUSE,      // Pause traversal (e.g., need async INR evaluation)
+    STOP        // Stop traversal (hit found or ray exited)
+};
+
+/**
+ * @brief Resumable DDA traversal with position tracking
  * 
- * Similar to dda3() but uses DDAState for persistence. Can be paused and resumed
- * by saving/restoring the state. The lambda receives:
+ * Like dda_traverse() but tracks position within cells via t_current, allowing
+ * traversal to pause mid-cell and resume later. Ideal for batched rendering
+ * where INR evaluation happens asynchronously between kernel launches.
+ * 
+ * The lambda receives:
  *   - cell: current cell indices
- *   - t0: cell entry t (relative to volume entry, add ray.range.x for world t)
- *   - t1: cell exit t (relative to volume entry)
+ *   - t_current: reference to current t position (can be modified by lambda)
+ *   - cell_t1: cell exit t value
  * 
- * Lambda should return true to continue, false to stop.
+ * Lambda should return:
+ *   - CONTINUE: done with this cell, move to next
+ *   - PAUSE: pause traversal, will resume from current t_current
+ *   - STOP: stop traversal completely (hit or exit)
  * 
- * @param state     Initialized DDA state (from dda_init)
- * @param dir       Normalized ray direction in grid space (same as passed to dda_init)
- * @param gridSize  Grid dimensions (same as passed to dda_init)
- * @param lambda    Callback: bool lambda(int3 cell, float t0, float t1)
- * @return true if traversal was stopped by lambda, false if ray exited grid
+ * @param state      DDA state (from dda_init, modified in place)
+ * @param t_current  Current t position within traversal (modified in place)
+ * @param dir        Normalized ray direction in grid space
+ * @param gridSize   Grid dimensions
+ * @param lambda     Callback: TraverseAction lambda(int3 cell, float& t_current, float cell_t1)
+ * @return The action that caused traversal to end (PAUSE or STOP)
  */
 template <typename Lambda>
-inline __device__ bool dda_traverse(DDAState& state, float3 dir, uint3_dda gridSize, const Lambda& lambda)
+inline __device__ TraverseAction dda3(
+    DDAState& state,
+    float& t_current,
+    float3 dir,
+    uint3_dda gridSize,
+    const Lambda& lambda)
 {
-    float cell_t0 = 0.0f;  // Track cell start locally
     while (true) {
-        bool wantToGoOn = lambda(state.cell, cell_t0, state.cell_t1);
-        if (!wantToGoOn) {
-            return true;  // Stopped by lambda
+        // Advance to next cell if we've crossed the boundary
+        while (t_current >= state.cell_t1) {
+            t_current = state.cell_t1;
+            if (!dda_step(state, dir, gridSize)) {
+                return TraverseAction::STOP;  // Exited grid
+            }
         }
-        cell_t0 = dda_reduce_min(state.t_next);  // Next cell starts where current ends
-        if (!dda_step(state, dir, gridSize)) {
-            return false;  // Exited grid
+        
+        // Process current cell
+        TraverseAction action = lambda(state.cell, t_current, state.cell_t1);
+        
+        if (action != TraverseAction::CONTINUE) {
+            return action;  // PAUSE or STOP
         }
+        
+        // Lambda returned CONTINUE - advance t_current to cell boundary
+        t_current = state.cell_t1;
     }
 }
 

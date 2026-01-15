@@ -545,46 +545,29 @@ __global__ void batched_init_rays_kernel(
         return;
     
     int ray_idx = y * width + x;
-    TraversalState& state = ray_states[ray_idx];
     
     // Initialize RNG seed
-    state.seed = launchParams.rngSeed;
-    state.seed ^= launchParams.frameID;
-    state.seed ^= (x * 73856093u) ^ (y * 19349663u);
+    unsigned int seed = launchParams.rngSeed ^ launchParams.frameID ^ (x * 73856093u) ^ (y * 19349663u);
     
-    // Generate jitter
-    float2 jitter = make_float2(randf(state.seed), randf(state.seed));
-    
-    // Generate camera ray
-    uint2 pixel_id = make_uint2(x, y);
-    uint2 resolution = make_uint2(width, height);
-    const Camera& camera = *launchParams.camera;
-    state.ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
+    // Generate camera ray with jitter
+    float2 jitter = make_float2(randf(seed), randf(seed));
+    Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y), make_uint2(width, height), jitter);
     
     // Intersect with volume bounds
-    float3 box_min = launchParams.inrBounds->min;
-    float3 box_max = launchParams.inrBounds->max;
-    
     float t_near, t_far;
-    bool hit = intersect_box(state.ray, box_min, box_max, t_near, t_far);
+    bool hit = intersect_box(ray, launchParams.inrBounds->min, launchParams.inrBounds->max, t_near, t_far);
     
     if (!hit || !grid_ptr || !grid_ptr->d_majorants_texture) {
-        state.active = false;
+        ray_states[ray_idx] = TraversalState(ray, seed);
         return;
     }
     
     t_near = fmaxf(t_near, 0.0f);
-    
-    state.ray.range.x = t_near;
-    state.ray.range.y = t_far;
+    ray.range = make_float2(t_near, t_far);
     
     // Cache grid information
     const MacrocellGrid& grid = *grid_ptr;
-    float3 bounds_min = grid.bounds.min;
-    float3 bounds_max = grid.bounds.max;
-    
-    // Compute coordinate conversion factors (constant for all rays)
-    float3 world_bounds_size = bounds_max - bounds_min;
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
     float3 world_to_grid_scale = make_float3(
         float(grid.dims.x) / world_bounds_size.x,
         float(grid.dims.y) / world_bounds_size.y,
@@ -592,43 +575,38 @@ __global__ void batched_init_rays_kernel(
     );
     
     // Compute grid direction
-    float3 grid_dir_unnormalized = state.ray.direction * world_to_grid_scale;
+    float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
     float grid_dir_length = length_f3(grid_dir_unnormalized);
     
     if (grid_dir_length <= 1e-8f) {
-        state.active = false;
+        ray_states[ray_idx] = TraversalState(ray, seed);
         return;
     }
     
-    float inv_grid_dir_length = 1.0f / grid_dir_length;
-    float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    float3 grid_direction = grid_dir_unnormalized * (1.0f / grid_dir_length);
     
-    // Setup DDA traversal using the shared DDA implementation
-    float3 world_start = state.ray.origin + t_near * state.ray.direction;
-    float3 grid_start = (world_start - bounds_min) * world_to_grid_scale;
+    // Setup DDA traversal
+    float3 world_start = ray.origin + t_near * ray.direction;
+    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
     float t_max_grid = (t_far - t_near) * grid_dir_length;
     
-    // Initialize DDA state using the dda.h implementation
+    // Initialize DDA state
+    dda::DDAState dda_state;
     dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
-    bool valid = dda::dda_init(state.dda, grid_start, grid_direction, t_max_grid, gridSize);
-    
-    if (!valid) {
-        state.active = false;
+    if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
+        ray_states[ray_idx] = TraversalState(ray, seed);
         return;
     }
     
-    // Initialize t_grid to start of first cell (always 0 relative to volume entry)
-    state.t_grid = 0.0f;
-    
-    // Initialize sample scalar to NaN (no pending sample, no hit)
-    state.sample = nanf("");
-    
-    // Set ray as active
-    state.active = true;
+    // Ray is valid and active - use full constructor
+    ray_states[ray_idx] = TraversalState(ray, seed, dda_state);
 }
 
 /**
  * @brief Stage 1: Traverse until sample needed or process pending sample
+ * 
+ * Uses dda3(resumabble) with a lambda for delta tracking within cells.
+ * The lambda handles exponential sampling and pauses when INR evaluation is needed.
  */
 __global__ void batched_traverse_kernel(
     TraversalState* ray_states,
@@ -660,7 +638,7 @@ __global__ void batched_traverse_kernel(
     const float dt = launchParams.dt;
     const float timeStep = launchParams.timeStep;
     
-    // Compute coordinate conversion factors from grid (constant for all rays)
+    // Compute coordinate conversion factors from grid
     float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
     float3 world_to_grid_scale = make_float3(
         float(grid.dims.x) / world_bounds_size.x,
@@ -697,7 +675,7 @@ __global__ void batched_traverse_kernel(
         float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
         
         if (state.collision_threshold < sample_color.w * inv_majorant) {
-            // Hit! sample_scalar already holds the value for TF lookup in finalize
+            // Hit! sample holds the value for TF lookup in finalize
             state.active = false;
             return;
         }
@@ -705,74 +683,86 @@ __global__ void batched_traverse_kernel(
         state.sample = nanf("");
     }
     
-    // Maximum steps per kernel launch to prevent timeout
-    constexpr int MAX_STEPS_PER_LAUNCH = 64;
+    // Capture variables for lambda
+    const float range_x = state.ray.range.x;
+    const float range_y = state.ray.range.y;
+    const float3 ray_origin = state.ray.origin;
+    const float3 ray_direction = state.ray.direction;
+    unsigned int& seed = state.seed;
     int steps = 0;
+    constexpr int MAX_STEPS_PER_LAUNCH = 64;
+    bool need_sample = false;
+    float3 sample_world_pos;
     
-    while (steps < MAX_STEPS_PER_LAUNCH && state.active) {
-        steps++;
-        
-        // Check if we need to move to the next macrocell
-        while (state.t_grid >= state.dda.cell_t1 && state.active) {
-            // Update t_grid to cell boundary before stepping
-            state.t_grid = state.dda.cell_t1;
-            
-            // Step to next cell using DDA
-            if (!dda::dda_step(state.dda, grid_direction, gridSize)) {
-                state.active = false;
-                return;
-            }
-        }
-        
+    // Lambda for delta tracking within each macrocell
+    auto process_cell = [&](int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
         // Get majorant for current cell
-        float majorant = grid.getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
+        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
         // Skip empty cells
         if (majorant < 1e-6f) {
-            state.t_grid = state.dda.cell_t1;
-            continue;
+            return dda::TraverseAction::CONTINUE;
         }
         
-        // Sample exponential distance
-        float u = randf(state.seed);
         float inv_majorant = 1.0f / majorant;
-        float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
-        state.t_grid += step_grid;
         
-        // Check if we crossed cell boundary
-        if (state.t_grid >= state.dda.cell_t1)
-            continue;
-        
-        // Compute world t and check overall volume range
-        float t_world = state.ray.range.x + state.t_grid * inv_grid_dir_length;
-        if (t_world >= state.ray.range.y) {
-            state.active = false;
-            return;
+        // Delta tracking loop within this cell
+        while (t_grid < cell_t1) {
+            if (++steps > MAX_STEPS_PER_LAUNCH) {
+                return dda::TraverseAction::PAUSE;  // Yield to prevent timeout
+            }
+            
+            // Sample exponential distance
+            float u = randf(seed);
+            float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
+            t_grid += step_grid;
+            
+            // Check if we crossed cell boundary
+            if (t_grid >= cell_t1)
+                break;
+            
+            // Compute world t and check overall volume range
+            float t_world = range_x + t_grid * inv_grid_dir_length;
+            if (t_world >= range_y) {
+                return dda::TraverseAction::STOP;  // Exited volume
+            }
+            
+            // Compute world position for INR sample
+            sample_world_pos = ray_origin + t_world * ray_direction;
+            
+            // Pre-generate the collision test random number
+            state.collision_threshold = randf(seed);
+            
+            // Atomically allocate a slot in the sample buffer
+            int sample_idx = atomicAdd(sample_count, 1);
+            
+            if (sample_idx < batch_capacity) {
+                // Store sample request
+                sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
+                sample_ray_indices[sample_idx] = ray_idx;
+                need_sample = true;
+                return dda::TraverseAction::PAUSE;  // Wait for INR evaluation
+            } else {
+                // Buffer overflow - revert and retry next iteration
+                t_grid -= step_grid;
+                atomicSub(sample_count, 1);
+                return dda::TraverseAction::PAUSE;
+            }
         }
         
-        // Compute world position for INR sample
-        float3 world_pos = state.ray.origin + t_world * state.ray.direction;
-        
-        // Pre-generate the collision test random number
-        state.collision_threshold = randf(state.seed);
-        
-        // Atomically allocate a slot in the sample buffer
-        int sample_idx = atomicAdd(sample_count, 1);
-        
-        if (sample_idx < batch_capacity) {
-            // Store sample request
-            sample_coords[sample_idx] = make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep);
-            sample_ray_indices[sample_idx] = ray_idx;
-        } else {
-            // Buffer overflow - revert and retry next iteration
-            state.t_grid -= step_grid;
-            atomicSub(sample_count, 1);
-        }
-        
-        return;  // Exit kernel, wait for batch evaluation
-    }
+        return dda::TraverseAction::CONTINUE;  // Move to next cell
+    };
     
-    // Reached max steps, will continue in next launch
+    // Run resumable DDA traversal
+    dda::TraverseAction result = dda::dda3(
+        state.dda, state.t_grid, grid_direction, gridSize, process_cell
+    );
+    
+    // Handle traversal result
+    if (result == dda::TraverseAction::STOP && !need_sample) {
+        state.active = false;  // Ray exited grid without hit
+    }
+    // PAUSE means we're waiting for INR eval or yielded for timeout prevention
 }
 
 /**
