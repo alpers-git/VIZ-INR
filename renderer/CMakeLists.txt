@@ -70,8 +70,6 @@ add_executable(viewer
     renderer.cu
     macrocellGrid.cuh
     macrocellGrid.cu
-    temporalMacrocellGrid.cuh
-    temporalMacrocellGrid.cu
     batchedDeltaTracker.h
     batchedDeltaTracker.cuh
     batchedDeltaTracker.cu

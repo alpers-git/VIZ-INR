@@ -13,26 +13,18 @@
 
 // Forward declaration of MacrocellGrid (defined in macrocellGrid.cuh, compiled in macrocellGrid.cu)
 struct MacrocellGrid;
-struct TemporalMacrocellGrid;
 
 // External C functions from inr_loader.cu
 extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
 extern "C" void free_inr_model(void* model_ptr);
 
-// External C function from macrocellGrid.cu for cleanup
+// External C functions from macrocellGrid.cu
 extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid);
-extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax);
+extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
+                                                   unsigned int numGrids, float2 timeRange);
 extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
+extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time);
 extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
-
-// External C functions from temporalMacrocellGrid.cu
-extern "C" TemporalMacrocellGrid* allocate_temporal_macrocell_grid(
-    uint3 gridDims, float3 boundsMin, float3 boundsMax,
-    unsigned int numGrids, float2 timeRange);
-extern "C" void launch_compute_temporal_grids(TemporalMacrocellGrid* d_grid, void* d_model);
-extern "C" void launch_reset_current_to_time(TemporalMacrocellGrid* d_grid, float time);
-extern "C" void launch_update_temporal_majorants(TemporalMacrocellGrid* d_grid, TransferFunction* h_tf);
-extern "C" void cleanup_temporal_macrocell_grid(TemporalMacrocellGrid* d_grid);
 
 // Forward declaration for neural model
 namespace neural {
@@ -99,10 +91,8 @@ struct Renderer::Impl {
     unsigned int numTemporalGrids = 0;       // 0 = disabled, only build timestep 0
     float2 temporalRange = {-0.5f, 1.0f};    // Time range for temporal grids
     
-    // Temporal macrocell grid (used when numTemporalGrids > 1)
-    TemporalMacrocellGrid* d_temporalMacrocellGrid = nullptr;
-    float lastTimeStep = 0.0f;               // Track time changes for grid reset
-    bool useTemporalGrid = false;            // Flag to track which grid type is active
+    // Track time changes for grid reset
+    float lastTimeStep = 0.0f;
     
     Impl() : d_render_framebuffer(nullptr), 
              d_display_framebuffer(nullptr),
@@ -184,14 +174,7 @@ struct Renderer::Impl {
         // Clean up macrocell grid if allocated
         if (launchParams.macrocellGrid) {
             cleanup_macrocell_grid(launchParams.macrocellGrid);
-            CUDA_CHECK(cudaFree(launchParams.macrocellGrid));
             launchParams.macrocellGrid = nullptr;
-        }
-        
-        // Clean up temporal macrocell grid if allocated
-        if (d_temporalMacrocellGrid) {
-            cleanup_temporal_macrocell_grid(d_temporalMacrocellGrid);
-            d_temporalMacrocellGrid = nullptr;
         }
         
         current_render_resolution = {0, 0};
@@ -291,47 +274,27 @@ struct Renderer::Impl {
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
         
-        // Check if we should use temporal grids (more than 1 grid requested)
+        std::cout << "Initializing macrocell grid..." << std::endl;
+        std::cout << "  Spatial dimensions: " << macrocellGridDims.x << " x " 
+                  << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
+        
         if (numTemporalGrids > 1) {
-            std::cout << "Initializing TEMPORAL macrocell grid..." << std::endl;
-            std::cout << "  Spatial dimensions: " << macrocellGridDims.x << " x " 
-                      << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
             std::cout << "  Temporal grids: " << numTemporalGrids << std::endl;
             std::cout << "  Time range: [" << temporalRange.x << ", " << temporalRange.y << "]" << std::endl;
-            
-            // Allocate temporal macrocell grid
-            d_temporalMacrocellGrid = allocate_temporal_macrocell_grid(
-                macrocellGridDims, h_bounds.min, h_bounds.max,
-                numTemporalGrids, temporalRange
-            );
-            
-            // Compute all temporal grids
-            launch_compute_temporal_grids(d_temporalMacrocellGrid, d_model);
-            
-            // Store in launch parameters (cast to MacrocellGrid* for compatibility)
-            // The temporal grid has the same memory layout for the current grid
-            launchParams.macrocellGrid = reinterpret_cast<MacrocellGrid*>(d_temporalMacrocellGrid);
-            
-            useTemporalGrid = true;
-            lastTimeStep = temporalRange.x;
-            
-            std::cout << "Temporal macrocell grid initialized successfully!" << std::endl;
-        } else {
-            // Use legacy single grid
-            std::cout << "Initializing macrocell grid (single timestep)..." << std::endl;
-            
-            MacrocellGrid* d_grid = allocate_macrocell_grid(macrocellGridDims, h_bounds.min, h_bounds.max);
-            launchParams.macrocellGrid = d_grid;
-            
-            std::cout << "  Grid dimensions: " << macrocellGridDims.x << " x " 
-                      << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
-            
-            launch_compute_macrocells(d_grid, d_model, 0.0f);
-            
-            useTemporalGrid = false;
-            
-            std::cout << "Macrocell grid initialized successfully!" << std::endl;
         }
+        
+        // Allocate unified macrocell grid (handles both single and temporal modes)
+        launchParams.macrocellGrid = allocate_macrocell_grid(
+            macrocellGridDims, h_bounds.min, h_bounds.max,
+            numTemporalGrids, temporalRange
+        );
+        
+        // Compute grids (temporal or single based on numTemporalGrids)
+        launch_compute_macrocells(launchParams.macrocellGrid, d_model, 0.0f);
+        
+        lastTimeStep = temporalRange.x;
+        
+        std::cout << "Macrocell grid initialized successfully!" << std::endl;
         
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
@@ -342,30 +305,29 @@ struct Renderer::Impl {
             return;
         }
         
+        if (!launchParams.macrocellGrid) {
+            return;
+        }
+        
         // Copy transfer function from device to host
         CUDA_CHECK(cudaMemcpy(h_transferFunction, launchParams.transferFunction, 
                              sizeof(TransferFunction), cudaMemcpyDeviceToHost));
         
-        if (useTemporalGrid && d_temporalMacrocellGrid) {
-            // Use temporal grid majorant update
-            launch_update_temporal_majorants(d_temporalMacrocellGrid, h_transferFunction);
-        } else if (launchParams.macrocellGrid) {
-            // Use legacy grid majorant update
-            launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
-        }
+        // Update majorants (unified call works for both single and temporal modes)
+        launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
         
         majorants_need_update = false;
     }
     
     void checkTimeStepChange(float currentTimeStep) {
-        if (!useTemporalGrid || !d_temporalMacrocellGrid) {
+        if (!launchParams.macrocellGrid || numTemporalGrids <= 1) {
             return;
         }
         
         // Check if time changed significantly
         if (std::abs(currentTimeStep - lastTimeStep) > 1e-6f) {
             // Reset current grid to interpolated state at new time
-            launch_reset_current_to_time(d_temporalMacrocellGrid, currentTimeStep);
+            launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
             lastTimeStep = currentTimeStep;
             majorants_need_update = true;
         }

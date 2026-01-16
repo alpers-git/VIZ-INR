@@ -14,62 +14,75 @@ struct MacrocellGrid;
 
 // Forward declaration of kernel (defined in macrocellGrid.cu)
 template<typename INRModel>
-__global__ void computeMacrocellGrid(MacrocellGrid grid, INRModel* model, float time);
+__global__ void computeMacrocellGridKernel(float2* d_output, uint3 dims, AABox<float3> bounds, 
+                                            float3 cellSize, INRModel* model, float time);
 
 /**
- * @brief Macrocell grid structure for delta tracking
+ * @brief Unified macrocell grid structure for delta tracking with optional temporal support
  * 
  * Stores min/max extinction coefficients for each macrocell in a 3D grid,
  * as well as majorant values computed from the transfer function.
- * This enables fast bounds checking during volume rendering.
+ * 
+ * When numTemporalGrids > 1, the grid stores M pre-computed temporal slices
+ * and maintains a current working grid that interpolates between them.
+ * When numTemporalGrids <= 1, it operates as a simple single-timestep grid.
  */
 struct MacrocellGrid {
-    float2* d_minmax;      // Device pointer to min/max values [gridSize.x * gridSize.y * gridSize.z]
-    cudaTextureObject_t d_majorants_texture; // 3D texture for majorant lookups (single allocation behind it)
-    uint3 dims;            // Grid dimensions (number of macrocells in each direction)
-    AABox<float3> bounds;  // World-space bounding box
-    float3 cellSize;       // Size of each macrocell in world space
+    //=========================================================================
+    // CORE GRID DATA (always used)
+    //=========================================================================
+    float2* d_minmax;                    // Current working grid [dims.x * dims.y * dims.z]
+    cudaTextureObject_t d_majorants_texture; // 3D texture for majorant lookups
+    uint3 dims;                          // Spatial grid dimensions (X, Y, Z)
+    AABox<float3> bounds;                // World-space bounding box
+    float3 cellSize;                     // Size of each macrocell in world space
     
-        MacrocellGrid() 
-                : d_minmax(nullptr), 
-                    d_majorants_texture(0),
-                    dims({0, 0, 0}), 
-                    bounds({make_float3(0,0,0), make_float3(0,0,0)}),
-                    cellSize(make_float3(0,0,0)) {}
+    //=========================================================================
+    // TEMPORAL GRID DATA (only used when numTemporalGrids > 1)
+    //=========================================================================
+    float2* d_temporal_minmax;           // [numTemporalGrids][Z][Y][X] - all temporal grids
+    unsigned int numTemporalGrids;       // Number of temporal grids (1 = single grid, no temporal)
+    float2 temporalRange;                // Time range [min, max] for temporal grids
+    float currentTime;                   // Current time the working grid is set to
+    
+    MacrocellGrid() 
+        : d_minmax(nullptr), 
+          d_majorants_texture(0),
+          dims({0, 0, 0}), 
+          bounds({make_float3(0,0,0), make_float3(0,0,0)}),
+          cellSize(make_float3(0,0,0)),
+          d_temporal_minmax(nullptr),
+          numTemporalGrids(1),
+          temporalRange({0.0f, 1.0f}),
+          currentTime(0.0f) {}
 
+    //=========================================================================
+    // Device-side accessor methods (for use in kernels)
+    //=========================================================================
+    
     /**
      * @brief Get majorant value from 3D texture for a grid cell
-     * 
-     * DEVICE ONLY - Accesses the majorant texture at the given grid indices.
-     * The texture uses normalized coordinates with texel centers at integer offsets.
-     * Only callable from GPU kernels.
      */
     __device__ inline float getMajorant(int x, int y, int z) const {
-        // Sample from texture using normalized coords at texel center
         float nx = (x + 0.5f) / dims.x;
         float ny = (y + 0.5f) / dims.y;
         float nz = (z + 0.5f) / dims.z;
         return tex3D<float>(d_majorants_texture, nx, ny, nz);
     }
-
-    __host__ void allocate(uint3 gridDims, const AABox<float3>& worldBounds);
     
     /**
      * @brief Get linear index for a 3D grid cell
      */
-    __device__ 
-    inline int getIndex(int x, int y, int z) const {
+    __device__ inline int getIndex(int x, int y, int z) const {
         return z * dims.x * dims.y + y * dims.x + x;
     }
     
     /**
      * @brief Get min/max values for a macrocell (with bounds checking)
      */
-    __device__ 
-    inline float2 getMinMax(int x, int y, int z) const {
+    __device__ inline float2 getMinMax(int x, int y, int z) const {
         if (d_minmax == nullptr) return make_float2(0.0f, 0.0f);
         
-        // Safe bounds checking
         if (x < 0 || x >= (int)dims.x || 
             y < 0 || y >= (int)dims.y || 
             z < 0 || z >= (int)dims.z) {
@@ -82,9 +95,7 @@ struct MacrocellGrid {
     /**
      * @brief Get cell containing a world-space point
      */
-    __device__ 
-    inline int3 worldToCell(float3 pos) const {
-        // Normalize position to [0, 1] range
+    __device__ inline int3 worldToCell(float3 pos) const {
         float3 extent = bounds.max - bounds.min;
         float3 normalized = make_float3(
             (pos.x - bounds.min.x) / extent.x,
@@ -92,7 +103,6 @@ struct MacrocellGrid {
             (pos.z - bounds.min.z) / extent.z
         );
         
-        // Clamp and scale to grid coordinates
         return make_int3(
             fminf(fmaxf(normalized.x * dims.x, 0.0f), (float)dims.x - 1.0f),
             fminf(fmaxf(normalized.y * dims.y, 0.0f), (float)dims.y - 1.0f),
@@ -101,38 +111,105 @@ struct MacrocellGrid {
     }
     
     /**
-     * @brief Host-side function to compute macrocell min/max bounds
+     * @brief Atomically update current grid cell if new value expands the range
+     */
+    __device__ inline void updateIfBetter(int x, int y, int z, float newValue) {
+        if (d_minmax == nullptr) return;
+        if (x < 0 || x >= (int)dims.x || 
+            y < 0 || y >= (int)dims.y || 
+            z < 0 || z >= (int)dims.z) return;
+        
+        int idx = getIndex(x, y, z);
+        float2* cell = &d_minmax[idx];
+        
+        // Atomic compare-and-swap for float min
+        float old_min = cell->x;
+        while (newValue < old_min) {
+            float assumed = old_min;
+            old_min = __int_as_float(atomicCAS((int*)&cell->x, 
+                                                __float_as_int(assumed),
+                                                __float_as_int(newValue)));
+            if (old_min == assumed) break;
+        }
+        
+        // Atomic compare-and-swap for float max
+        float old_max = cell->y;
+        while (newValue > old_max) {
+            float assumed = old_max;
+            old_max = __int_as_float(atomicCAS((int*)&cell->y,
+                                                __float_as_int(assumed),
+                                                __float_as_int(newValue)));
+            if (old_max == assumed) break;
+        }
+    }
+
+    //=========================================================================
+    // Host-side methods (defined in macrocellGrid.cu)
+    //=========================================================================
+    
+    /**
+     * @brief Allocate grid resources
      * 
-     * Launches the computeMacrocellGrid kernel with shared memory optimization.
-     * Each block processes 4x4x4 macrocells using a 5x5x5 vertex grid cached in shared memory.
+     * @param gridDims Spatial dimensions (X, Y, Z)
+     * @param worldBounds World-space bounding box
+     * @param numGrids Number of temporal grids (1 = single grid mode)
+     * @param timeRange Temporal range [min, max] (only used if numGrids > 1)
+     */
+    __host__ void allocate(uint3 gridDims, const AABox<float3>& worldBounds,
+                           unsigned int numGrids = 1, float2 timeRange = {0.0f, 1.0f});
+    
+    /**
+     * @brief Compute a single grid slice at the specified time
+     * 
+     * @param output Device pointer to output buffer for this slice
+     * @param model Device pointer to INR model
+     * @param time Time value for model evaluation
+     */
+    __host__ void computeGridForTime(float2* output, neural::FCNNModelDevice* model, float time=0.0f);
+    
+    /**
+     * @brief Compute all grids based on configuration
+     * 
+     * If numTemporalGrids > 1: computes M temporal grids across temporalRange
+     * If numTemporalGrids <= 1: computes single grid at specified time
      * 
      * @param model Device pointer to INR model
-     * @param time Time coordinate for model evaluation
+     * @param time Time value for single grid mode (ignored if numTemporalGrids > 1)
      */
-    __host__ void launchComputeMacrocells(neural::FCNNModelDevice* model, float time);
+    __host__ void computeGrids(neural::FCNNModelDevice* model);
     
     /**
-     * @brief Host-side function to clean up majorant texture and array
+     * @brief Reset current grid to interpolated state at given time
      * 
-     * Must be called before destroying the MacrocellGrid to properly free GPU resources.
-     */
-    __host__ void cleanupMajorants();
-    
-    /**
-     * @brief Host-side function to clean up all grid resources
-     */
-    __host__ void cleanup();
-    
-    /**
-     * @brief Host-side function to update majorant values
+     * Only has effect when numTemporalGrids > 1. Prints debug info about
+     * which timesteps contributed to the interpolation.
      * 
-     * Launches the UpdateMajorants kernel to compute majorant opacity values from min/max bounds.
+     * @param time Target time value
+     */
+    __host__ void resetToTime(float time);
+    
+    /**
+     * @brief Update majorant values from current grid using transfer function
      * 
      * @param tf Transfer function to use for majorant computation
      */
-    __host__ void launchUpdateMajorants(const TransferFunction& tf);
-
-
+    __host__ void updateMajorants(const TransferFunction& tf);
     
-    
+    /**
+     * @brief Clean up all GPU resources
+     */
+    __host__ void cleanup();
 };
+
+//=============================================================================
+// C WRAPPER FUNCTION DECLARATIONS
+//=============================================================================
+
+extern "C" {
+    MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
+                                           unsigned int numGrids, float2 timeRange);
+    void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
+    void launch_reset_to_time(MacrocellGrid* d_grid, float time);
+    void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
+    void cleanup_macrocell_grid(MacrocellGrid* d_grid);
+}

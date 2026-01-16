@@ -1,14 +1,13 @@
 #include <cuda_runtime.h>
 #include <iostream>
+#include <cmath>
+#include <vector>
 #include "macrocellGrid.cuh"
 #include "transferFunction.h"
 #include "INR/fcnn_model.cuh"
 
 // Static storage for the single majorants array used by the texture
 static cudaArray* s_majorants_array = nullptr;
-
-// Forward declaration of UpdateMajorants kernel (defined later in this file)
-__global__ void UpdateMajorants(MacrocellGrid grid, const TransferFunction tf, cudaSurfaceObject_t surface);
 
 //=============================================================================
 // ERROR HANDLING
@@ -23,165 +22,33 @@ __global__ void UpdateMajorants(MacrocellGrid grid, const TransferFunction tf, c
     } while(0)
 
 //=============================================================================
-// MACROCELL GRID LAUNCH IMPLEMENTATION
+// KERNELS - Macrocell Grid Computation
 //=============================================================================
 
 /**
- * @brief Host function implementation for launchComputeMacrocells
- * 
- * This is defined in the .cu file so it can use kernel launch syntax.
- */
-void MacrocellGrid::launchComputeMacrocells(neural::FCNNModelDevice* model, float time) {
-    if (d_minmax == nullptr) {
-        printf("ERROR: Macrocell grid not allocated. Call allocate() first.\n");
-        return;
-    }
-    
-    // Launch configuration: 4x4x4 block size (64 threads per block processing 4x4x4 macrocells)
-    dim3 block_size(4, 4, 4);
-    dim3 grid_size(
-        (dims.x + 3) / 4,  // Round up division for 4x4x4 blocks
-        (dims.y + 3) / 4,
-        (dims.z + 3) / 4
-    );
-    
-    printf("Computing macrocell grid: %u x %u x %u cells\n", dims.x, dims.y, dims.z);
-    printf("  Kernel launch: grid(%u, %u, %u) block(%u, %u, %u)\n", 
-           grid_size.x, grid_size.y, grid_size.z,
-           block_size.x, block_size.y, block_size.z);
-    
-    // Launch the kernel - pass this by value to allow proper kernel parameter marshalling
-    computeMacrocellGrid<<<grid_size, block_size>>>(*this, model, time);
-    
-    // Synchronize and check for errors
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
-        printf("ERROR: Macrocell computation kernel failed: %s\n", cudaGetErrorString(err));
-    } else {
-        printf("  Macrocell grid computation complete!\n");
-    }
-}
-
-/**
- * @brief Allocate grid resources including the majorants texture bound to a single CUDA array
- */
-void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds) {
-    dims = gridDims;
-    bounds = worldBounds;
-
-    // Compute cell size
-    float3 extent = bounds.size();
-    cellSize = make_float3(
-        extent.x / dims.x,
-        extent.y / dims.y,
-        extent.z / dims.z
-    );
-
-    // Allocate device memory for min/max
-    size_t numCells = size_t(dims.x) * size_t(dims.y) * size_t(dims.z);
-    CUDA_CHECK(cudaMalloc(&d_minmax, numCells * sizeof(float2)));
-
-    // Allocate a single 3D CUDA array for majorant storage (enable surface writes)
-    cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float>();
-    CUDA_CHECK(cudaMalloc3DArray(&s_majorants_array, &channelDesc,
-                                 make_cudaExtent(dims.x, dims.y, dims.z), cudaArraySurfaceLoadStore));
-
-    // Create texture object for read-only access to the array
-    cudaResourceDesc resDesc{};
-    resDesc.resType = cudaResourceTypeArray;
-    resDesc.res.array.array = s_majorants_array;
-
-    cudaTextureDesc texDesc{};
-    texDesc.filterMode = cudaFilterModePoint;
-    texDesc.addressMode[0] = cudaAddressModeClamp;
-    texDesc.addressMode[1] = cudaAddressModeClamp;
-    texDesc.addressMode[2] = cudaAddressModeClamp;
-    texDesc.readMode = cudaReadModeElementType;
-    texDesc.normalizedCoords = 1;
-
-    CUDA_CHECK(cudaCreateTextureObject(&d_majorants_texture, &resDesc, &texDesc, nullptr));
-}
-
-/**
- * @brief Host function implementation for launchUpdateMajorants
- * 
- * Launches the UpdateMajorants kernel which writes directly to the single 3D CUDA array via a transient surface.
- */
-void MacrocellGrid::launchUpdateMajorants(const TransferFunction& tf) {
-    if (d_minmax == nullptr) {
-        printf("ERROR: Macrocell grid not allocated. Call allocate() first.\n");
-        return;
-    }
-    
-    if (s_majorants_array == nullptr || d_majorants_texture == 0) {
-        printf("ERROR: Majorant array/texture not allocated. Call allocate() first.\n");
-        return;
-    }
-    
-    // Launch configuration: one thread per macrocell
-    dim3 block_size(8, 8, 2);  // 128 threads per block
-    dim3 grid_size(
-        (dims.x + block_size.x - 1) / block_size.x,
-        (dims.y + block_size.y - 1) / block_size.y,
-        (dims.z + block_size.z - 1) / block_size.z
-    );
-    
-    // Create a transient surface object bound to the array for kernel writes
-    cudaResourceDesc surfResDesc{};
-    surfResDesc.resType = cudaResourceTypeArray;
-    surfResDesc.res.array.array = s_majorants_array;
-    cudaSurfaceObject_t surface = 0;
-    CUDA_CHECK(cudaCreateSurfaceObject(&surface, &surfResDesc));
-
-    // Launch the update kernel - writes to s_majorants_array via surface
-    UpdateMajorants<<<grid_size, block_size>>>(*this, tf, surface);
-    
-    // Synchronize and check for errors
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
-        printf("ERROR: Majorant update kernel failed: %s\n", cudaGetErrorString(err));
-    }
-
-    // Destroy transient surface
-    if (surface) CUDA_CHECK(cudaDestroySurfaceObject(surface));
-}
-
-//=============================================================================
-// MACROCELL GRID COMPUTATION KERNEL
-//=============================================================================
-
-/**
- * @brief Optimized shared-memory kernel for computing macrocell grid
- * 
- * This version uses shared memory to cache vertex values and share
- * computations between adjacent cells for better efficiency.
+ * @brief Optimized shared-memory kernel for computing macrocell grid slice
  * 
  * Each block processes a 4x4x4 region of macrocells (64 cells) and evaluates
  * a 5x5x5 grid of vertices (125 points total).
- * 
- * @param grid Output grid structure
- * @param model INR model pointer
- * @param time Time coordinate
  */
 template<typename INRModel>
-__global__ void computeMacrocellGrid(
-    MacrocellGrid grid,
+__global__ void computeMacrocellGridKernel(
+    float2* d_output,
+    uint3 dims,
+    AABox<float3> bounds,
+    float3 cellSize,
     INRModel* model,
     float time)
 {
-    // Block processes 4x4x4 macrocells
     constexpr int BLOCK_CELLS = 4;
-    constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;  // 5x5x5 vertices
+    constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;
     
-    // Shared memory for vertex values
     __shared__ float vertex_values[5][5][5];
     
-    // Global macrocell indices for this block
     int block_cx = blockIdx.x * BLOCK_CELLS;
     int block_cy = blockIdx.y * BLOCK_CELLS;
     int block_cz = blockIdx.z * BLOCK_CELLS;
     
-    // Each thread evaluates multiple vertices
     int tid = threadIdx.z * (BLOCK_CELLS * BLOCK_CELLS) + 
               threadIdx.y * BLOCK_CELLS + 
               threadIdx.x;
@@ -194,26 +61,21 @@ __global__ void computeMacrocellGrid(
         int vy = (v / BLOCK_VERTS) % BLOCK_VERTS;
         int vx = v % BLOCK_VERTS;
         
-        // World position of this vertex
-        float3 pos = grid.bounds.min + make_float3(
-            (block_cx + vx) * grid.cellSize.x,
-            (block_cy + vy) * grid.cellSize.y,
-            (block_cz + vz) * grid.cellSize.z
+        float3 pos = bounds.min + make_float3(
+            (block_cx + vx) * cellSize.x,
+            (block_cy + vy) * cellSize.y,
+            (block_cz + vz) * cellSize.z
         );
         
-        // Clamp to bounds
-        pos.x = fminf(pos.x, grid.bounds.max.x);
-        pos.y = fminf(pos.y, grid.bounds.max.y);
-        pos.z = fminf(pos.z, grid.bounds.max.z);
+        pos.x = fminf(pos.x, bounds.max.x);
+        pos.y = fminf(pos.y, bounds.max.y);
+        pos.z = fminf(pos.z, bounds.max.z);
         
-        // Evaluate INR at this vertex
         vertex_values[vz][vy][vx] = model->evaluate(pos.x, pos.y, pos.z, time);
     }
     
-    // Synchronize all threads to ensure shared memory is filled
     __syncthreads();
     
-    // Now compute min/max for this thread's macrocell
     int local_cx = threadIdx.x;
     int local_cy = threadIdx.y;
     int local_cz = threadIdx.z;
@@ -222,7 +84,7 @@ __global__ void computeMacrocellGrid(
     int global_cy = block_cy + local_cy;
     int global_cz = block_cz + local_cz;
     
-    if (global_cx >= grid.dims.x || global_cy >= grid.dims.y || global_cz >= grid.dims.z)
+    if (global_cx >= dims.x || global_cy >= dims.y || global_cz >= dims.z)
         return;
     
     // Get 8 corner values from shared memory
@@ -236,13 +98,13 @@ __global__ void computeMacrocellGrid(
     corners[6] = vertex_values[local_cz + 1][local_cy + 1][local_cx    ];
     corners[7] = vertex_values[local_cz + 1][local_cy + 1][local_cx + 1];
     
-    // Evaluate center point (not in shared memory to avoid bank conflicts)
-    float3 cell_min = grid.bounds.min + make_float3(
-        global_cx * grid.cellSize.x,
-        global_cy * grid.cellSize.y,
-        global_cz * grid.cellSize.z
+    // Evaluate center point
+    float3 cell_min = bounds.min + make_float3(
+        global_cx * cellSize.x,
+        global_cy * cellSize.y,
+        global_cz * cellSize.z
     );
-    float3 center = cell_min + grid.cellSize * 0.5f;
+    float3 center = cell_min + cellSize * 0.5f;
     float center_val = model->evaluate(center.x, center.y, center.z, time);
     
     // Compute min/max
@@ -259,53 +121,90 @@ __global__ void computeMacrocellGrid(
     max_val = fmaxf(max_val, center_val);
     
     // Store result
-    int idx = grid.getIndex(global_cx, global_cy, global_cz);
-    grid.d_minmax[idx] = make_float2(min_val, max_val);
+    int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
+    d_output[idx] = make_float2(min_val, max_val);
 }
 
 //=============================================================================
-// MAJORANT UPDATE KERNEL
+// KERNELS - Temporal Grid Interpolation
+//=============================================================================
+
+/**
+ * @brief Kernel to interpolate between two temporal grids and reset current grid
+ * 
+ * Each thread handles one spatial cell. Takes conservative bounds (min of mins,
+ * max of maxes) between the two closest temporal grids.
+ */
+__global__ void interpolateTemporalGrids(
+    float2* d_minmax,                    // Output: current working grid
+    const float2* d_temporal_minmax,     // Input: all temporal grids
+    uint3 dims,                          // Spatial dimensions
+    unsigned int numGrids,               // Number of temporal grids
+    float targetTime,                    // Target time to interpolate to
+    float2 temporalRange)                // Time range [min, max]
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+    
+    size_t spatialSize = (size_t)dims.x * dims.y * dims.z;
+    int spatialIdx = z * dims.x * dims.y + y * dims.x + x;
+    
+    // Find the two closest temporal grids
+    float normalizedTime = (targetTime - temporalRange.x) / (temporalRange.y - temporalRange.x);
+    normalizedTime = fmaxf(0.0f, fminf(1.0f, normalizedTime));
+    
+    // Map to grid indices
+    float gridIndexFloat = normalizedTime * (numGrids - 1);
+    int lowerIdx = (int)floorf(gridIndexFloat);
+    int upperIdx = (int)ceilf(gridIndexFloat);
+    
+    // Clamp indices
+    lowerIdx = max(0, min(lowerIdx, (int)numGrids - 1));
+    upperIdx = max(0, min(upperIdx, (int)numGrids - 1));
+    
+    // Get min/max from both grids
+    float2 lower = d_temporal_minmax[lowerIdx * spatialSize + spatialIdx];
+    float2 upper = d_temporal_minmax[upperIdx * spatialSize + spatialIdx];
+    
+    // Conservative bounds - ensures interpolated bounds are always safe
+    float2 result;
+    result.x = fminf(lower.x, upper.x);  // Conservative min
+    result.y = fmaxf(lower.y, upper.y);  // Conservative max
+    
+    d_minmax[spatialIdx] = result;
+}
+
+//=============================================================================
+// KERNELS - Majorant Update
 //=============================================================================
 
 /**
  * @brief Update majorant values from macrocell min/max bounds using transfer function
- * 
- * For each macrocell, iterates over the transfer function texels between the min and max
- * values stored in d_minmax, finding the maximum opacity (alpha) value.
- * 
- * Each thread processes one macrocell:
- * 1. Get the [min, max] range from d_minmax[cellID]
- * 2. Map the range to transfer function texture coordinates
- * 3. Iterate over texels in the mapped range
- * 4. Find the maximum opacity value
- * 5. Store via surface into 3D array
  */
 __global__ void UpdateMajorants(
-    MacrocellGrid grid,
-    const TransferFunction tf,
-    cudaSurfaceObject_t surface)
+    const float2* d_minmax,
+    cudaSurfaceObject_t surface,
+    uint3 dims,
+    const TransferFunction tf)
 {
-    // One thread per macrocell in the grid
     int cx = blockIdx.x * blockDim.x + threadIdx.x;
     int cy = blockIdx.y * blockDim.y + threadIdx.y;
     int cz = blockIdx.z * blockDim.z + threadIdx.z;
     
-    // Bounds check
-    if (cx >= grid.dims.x || cy >= grid.dims.y || cz >= grid.dims.z)
+    if (cx >= dims.x || cy >= dims.y || cz >= dims.z)
         return;
     
-    // Get linear index for this cell
-    int cell_idx = grid.getIndex(cx, cy, cz);
-    
-    // Get min/max values for this macrocell
-    float2 minmax = grid.d_minmax[cell_idx];
+    int cell_idx = cz * dims.x * dims.y + cy * dims.x + cx;
+    float2 minmax = d_minmax[cell_idx];
     float min_val = minmax.x;
     float max_val = minmax.y;
     
-    // Compute majorant opacity value
     float majorant = 0.0f;
     
-    // Handle empty/degenerate cases
     if (max_val < min_val) {
         majorant = 0.0f;
     }
@@ -314,15 +213,12 @@ __global__ void UpdateMajorants(
     }
     else {
         // Map value range to transfer function normalized space [0, 1]
-        // First, normalize values to tf's value range
         float norm_min = (min_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
         float norm_max = (max_val - tf.valueRange.x) / (tf.valueRange.y - tf.valueRange.x);
         
-        // Clamp to [0, 1]
         norm_min = fmaxf(0.0f, fminf(1.0f, norm_min));
         norm_max = fmaxf(0.0f, fminf(1.0f, norm_max));
         
-        // Ensure min <= max after normalization
         if (norm_min > norm_max) {
             float temp = norm_min;
             norm_min = norm_max;
@@ -331,21 +227,17 @@ __global__ void UpdateMajorants(
         
         // Sample the transfer function across the range
         float max_opacity = 0.0f;
-        float texel_count = 256.0f;  // Assume 256 texels in the transfer function (typical resolution)
+        float texel_count = 256.0f;
         
-        // Calculate starting and ending texel indices
         int addr_min = max(0, (int)floor(norm_min * texel_count));
         int addr_max = min((int)ceil(norm_max * texel_count) - 1, (int)(texel_count - 1));
         
-        // Iterate through all texels in the range
         for (int i = addr_min; i <= addr_max; ++i) {
-            // Sample at texel center: (i + 0.5) / texel_count
             float4 color = tex1D<float4>(tf.colormapTexture, (float(i) + 0.5f) / texel_count);
             float opacity = color.w * tf.opacityScale;
             max_opacity = fmaxf(max_opacity, opacity);
         }
         
-        // Also sample at the boundary points for accuracy
         float4 color_min = tf.sample(norm_min);
         max_opacity = fmaxf(max_opacity, color_min.w * tf.opacityScale);
         
@@ -355,88 +247,292 @@ __global__ void UpdateMajorants(
         majorant = max_opacity;
     }
     
-    // Write majorant value directly to 3D array via provided surface
-    // Note: x coordinate is in bytes for surf3Dwrite
     surf3Dwrite(majorant, surface, cx * sizeof(float), cy, cz);
 }
 
 //=============================================================================
-// MACROCELL GRID CLEANUP
+// HOST METHOD IMPLEMENTATIONS
 //=============================================================================
 
 /**
- * @brief Host implementation for cleanupMajorants
- * 
- * Properly destroys the texture object and frees the 3D CUDA array.
+ * @brief Allocate grid resources including optional temporal grids
  */
-void MacrocellGrid::cleanupMajorants() {
-    // Destroy texture
-    if (d_majorants_texture) {
-        CUDA_CHECK(cudaDestroyTextureObject(d_majorants_texture));
-        d_majorants_texture = 0;
+void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
+                             unsigned int numGrids, float2 timeRange) {
+    dims = gridDims;
+    bounds = worldBounds;
+    numTemporalGrids = numGrids;
+    temporalRange = timeRange;
+    
+    // Compute cell size
+    float3 extent = bounds.size();
+    cellSize = make_float3(
+        extent.x / dims.x,
+        extent.y / dims.y,
+        extent.z / dims.z
+    );
+    
+    size_t spatialCells = (size_t)dims.x * dims.y * dims.z;
+    
+    // Allocate current working grid
+    CUDA_CHECK(cudaMalloc(&d_minmax, spatialCells * sizeof(float2)));
+    
+    // If using temporal grids, allocate the temporal storage
+    if (numTemporalGrids > 1) {
+        size_t temporalSize = spatialCells * numTemporalGrids;
+        CUDA_CHECK(cudaMalloc(&d_temporal_minmax, temporalSize * sizeof(float2)));
+        
+        printf("Macrocell grid allocated (temporal mode):\n");
+        printf("  Spatial dims: %u x %u x %u (%zu cells)\n", dims.x, dims.y, dims.z, spatialCells);
+        printf("  Temporal grids: %u over range [%.3f, %.3f]\n", 
+               numTemporalGrids, temporalRange.x, temporalRange.y);
+        printf("  Total memory: %.2f MB\n", 
+               (temporalSize * sizeof(float2) + spatialCells * sizeof(float2)) / (1024.0f * 1024.0f));
+    } else {
+        d_temporal_minmax = nullptr;
+        printf("Macrocell grid allocated (single grid mode):\n");
+        printf("  Dims: %u x %u x %u (%zu cells)\n", dims.x, dims.y, dims.z, spatialCells);
     }
-    // Free the single array if allocated
-    if (s_majorants_array) {
-        CUDA_CHECK(cudaFreeArray(s_majorants_array));
-        s_majorants_array = nullptr;
+    
+    // Allocate 3D CUDA array for majorants
+    cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float>();
+    CUDA_CHECK(cudaMalloc3DArray(&s_majorants_array, &channelDesc,
+                                 make_cudaExtent(dims.x, dims.y, dims.z), 
+                                 cudaArraySurfaceLoadStore));
+    
+    // Create texture object
+    cudaResourceDesc resDesc{};
+    resDesc.resType = cudaResourceTypeArray;
+    resDesc.res.array.array = s_majorants_array;
+    
+    cudaTextureDesc texDesc{};
+    texDesc.filterMode = cudaFilterModePoint;
+    texDesc.addressMode[0] = cudaAddressModeClamp;
+    texDesc.addressMode[1] = cudaAddressModeClamp;
+    texDesc.addressMode[2] = cudaAddressModeClamp;
+    texDesc.readMode = cudaReadModeElementType;
+    texDesc.normalizedCoords = 1;
+    
+    CUDA_CHECK(cudaCreateTextureObject(&d_majorants_texture, &resDesc, &texDesc, nullptr));
+    
+    currentTime = temporalRange.x;
+}
+
+/**
+ * @brief Compute a single grid slice at the specified time
+ */
+void MacrocellGrid::computeGridForTime(float2* output, neural::FCNNModelDevice* model, float time) {
+    if (!output || !model) {
+        printf("ERROR: Output buffer or model is null\n");
+        return;
+    }
+    
+    dim3 block_size(4, 4, 4);
+    dim3 grid_size(
+        (dims.x + 3) / 4,
+        (dims.y + 3) / 4,
+        (dims.z + 3) / 4
+    );
+    
+    computeMacrocellGridKernel<<<grid_size, block_size>>>(
+        output, dims, bounds, cellSize, model, time
+    );
+    
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        printf("ERROR: Grid slice computation failed at t=%.4f: %s\n", time, cudaGetErrorString(err));
     }
 }
 
 /**
- * @brief Host implementation for cleanup
+ * @brief Compute all grids based on configuration
+ */
+void MacrocellGrid::computeGrids(neural::FCNNModelDevice* model) {
+    if (!d_minmax || !model) {
+        printf("ERROR: Grid not allocated or model is null\n");
+        return;
+    }
+    
+    if (numTemporalGrids > 1) {
+        // TEMPORAL MODE: Compute all M temporal grids
+        if (!d_temporal_minmax) {
+            printf("ERROR: Temporal storage not allocated\n");
+            return;
+        }
+        
+        size_t spatialCells = (size_t)dims.x * dims.y * dims.z;
+        
+        printf("Computing %u temporal macrocell grids...\n", numTemporalGrids);
+        
+        for (unsigned int t = 0; t < numTemporalGrids; ++t) {
+            float timestamp = temporalRange.x + 
+                (float)t / (float)(numTemporalGrids - 1) * 
+                (temporalRange.y - temporalRange.x);
+            
+            float2* d_slice = d_temporal_minmax + t * spatialCells;
+            
+            computeGridForTime(d_slice, model, timestamp);
+            
+            printf("  Grid %u/%u at t=%.4f complete\n", t + 1, numTemporalGrids, timestamp);
+        }
+        
+        printf("All temporal grids computed successfully!\n");
+        
+        // Initialize current grid to first timestamp
+        resetToTime(temporalRange.x);
+    } else {
+        // SINGLE GRID MODE: Compute at t=0 (use computeGridForTime directly for custom time)
+        printf("Computing macrocell grid at t=0.0...\n");
+        computeGridForTime(d_minmax, model, 0.0f);
+        printf("Macrocell grid computation complete!\n");
+    }
+}
+
+/**
+ * @brief Reset current grid to interpolated state at given time
  * 
- * Cleans up all device memory associated with the MacrocellGrid,
- * including minmax buffer and majorant texture.
+ * Prints debug information about which timesteps contributed.
+ */
+void MacrocellGrid::resetToTime(float time) {
+    // Only meaningful in temporal mode
+    if (numTemporalGrids <= 1) {
+        return;
+    }
+    
+    if (!d_minmax || !d_temporal_minmax) {
+        printf("ERROR: Grids not allocated\n");
+        return;
+    }
+    
+    currentTime = time;
+    
+    // Compute which grids contribute and by how much (for debug output)
+    float normalizedTime = (time - temporalRange.x) / (temporalRange.y - temporalRange.x);
+    normalizedTime = fmaxf(0.0f, fminf(1.0f, normalizedTime));
+    
+    float gridIndexFloat = normalizedTime * (numTemporalGrids - 1);
+    int lowerIdx = (int)floorf(gridIndexFloat);
+    int upperIdx = (int)ceilf(gridIndexFloat);
+    
+    lowerIdx = std::max(0, std::min(lowerIdx, (int)numTemporalGrids - 1));
+    upperIdx = std::max(0, std::min(upperIdx, (int)numTemporalGrids - 1));
+    
+    // Compute timestamps for debug output
+    float lowerTime = temporalRange.x + (float)lowerIdx / (float)(numTemporalGrids - 1) * 
+                      (temporalRange.y - temporalRange.x);
+    float upperTime = temporalRange.x + (float)upperIdx / (float)(numTemporalGrids - 1) * 
+                      (temporalRange.y - temporalRange.x);
+    
+    float t = gridIndexFloat - floorf(gridIndexFloat);
+    if (lowerIdx == upperIdx) t = 0.0f;
+    
+    // Debug print showing which timesteps contribute
+    printf("[MacrocellGrid] Time slider changed to t=%.4f\n", time);
+    if (lowerIdx == upperIdx) {
+        printf("  -> Using grid %d (t=%.4f) with 100%% contribution\n", lowerIdx, lowerTime);
+    } else {
+        printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", lowerIdx, lowerTime, (1.0f - t) * 100.0f);
+        printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", upperIdx, upperTime, t * 100.0f);
+        printf("  -> Taking conservative bounds (min of mins, max of maxes)\n");
+    }
+    
+    // Launch interpolation kernel
+    dim3 block_size(8, 8, 2);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    interpolateTemporalGrids<<<grid_size, block_size>>>(
+        d_minmax,
+        d_temporal_minmax,
+        dims,
+        numTemporalGrids,
+        time,
+        temporalRange
+    );
+    
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        printf("ERROR: Grid interpolation failed: %s\n", cudaGetErrorString(err));
+    }
+}
+
+/**
+ * @brief Update majorant values from current grid using transfer function
+ */
+void MacrocellGrid::updateMajorants(const TransferFunction& tf) {
+    if (!d_minmax || !s_majorants_array) {
+        printf("ERROR: Grid or majorants array not allocated\n");
+        return;
+    }
+    
+    // Create surface for writing
+    cudaResourceDesc surfResDesc{};
+    surfResDesc.resType = cudaResourceTypeArray;
+    surfResDesc.res.array.array = s_majorants_array;
+    cudaSurfaceObject_t surface = 0;
+    CUDA_CHECK(cudaCreateSurfaceObject(&surface, &surfResDesc));
+    
+    dim3 block_size(8, 8, 2);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    UpdateMajorants<<<grid_size, block_size>>>(
+        d_minmax, surface, dims, tf
+    );
+    
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        printf("ERROR: Majorant update failed: %s\n", cudaGetErrorString(err));
+    }
+    
+    if (surface) CUDA_CHECK(cudaDestroySurfaceObject(surface));
+}
+
+/**
+ * @brief Clean up all GPU resources
  */
 void MacrocellGrid::cleanup() {
+    if (d_temporal_minmax) {
+        CUDA_CHECK(cudaFree(d_temporal_minmax));
+        d_temporal_minmax = nullptr;
+    }
     if (d_minmax) {
         CUDA_CHECK(cudaFree(d_minmax));
         d_minmax = nullptr;
     }
-    cleanupMajorants();
+    if (d_majorants_texture) {
+        CUDA_CHECK(cudaDestroyTextureObject(d_majorants_texture));
+        d_majorants_texture = 0;
+    }
+    if (s_majorants_array) {
+        CUDA_CHECK(cudaFreeArray(s_majorants_array));
+        s_majorants_array = nullptr;
+    }
+    
+    numTemporalGrids = 0;
 }
 
 //=============================================================================
 // C WRAPPER FUNCTIONS FOR HOST CODE
 //=============================================================================
 
-/**
- * @brief C wrapper to clean up a MacrocellGrid from host code
- * 
- * This function allows renderer.cpp (compiled as C++) to clean up the MacrocellGrid
- * without needing to include the full CUDA header.
- * 
- * @param d_grid Device pointer to the MacrocellGrid to clean up
- */
-extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid) {
-    if (!d_grid) return;
-    
-    // Copy grid from device to host
-    MacrocellGrid h_grid;
-    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
-    
-    // Call the cleanup method
-    h_grid.cleanup();
-}
-
-/**
- * @brief C wrapper to allocate and initialize a MacrocellGrid on device
- * 
- * @param gridDims Dimensions of the grid (x, y, z)
- * @param boundsMin Minimum corner of world bounds
- * @param boundsMax Maximum corner of world bounds
- * @return Device pointer to allocated MacrocellGrid
- */
-extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax) {
+extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
+                                                   unsigned int numGrids, float2 timeRange) {
     AABox<float3> bounds;
     bounds.min = boundsMin;
     bounds.max = boundsMax;
     
     // Create on host
     MacrocellGrid h_grid;
-    h_grid.allocate(gridDims, bounds);
+    h_grid.allocate(gridDims, bounds, numGrids, timeRange);
     
-    // Allocate on device
+    // Allocate on device and copy
     MacrocellGrid* d_grid = nullptr;
     CUDA_CHECK(cudaMalloc(&d_grid, sizeof(MacrocellGrid)));
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
@@ -444,13 +540,6 @@ extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsM
     return d_grid;
 }
 
-/**
- * @brief C wrapper to launch macrocell computation
- * 
- * @param d_grid Device pointer to MacrocellGrid
- * @param d_model Device pointer to INR model
- * @param time Time coordinate for model evaluation
- */
 extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time) {
     if (!d_grid) return;
     
@@ -458,19 +547,35 @@ extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, 
     MacrocellGrid h_grid;
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
     
-    // Launch computation
-    h_grid.launchComputeMacrocells(reinterpret_cast<neural::FCNNModelDevice*>(d_model), time);
+    // Compute grids based on mode
+    if (h_grid.numTemporalGrids > 1) {
+        // Temporal mode: compute all grids (time parameter ignored)
+        h_grid.computeGrids(reinterpret_cast<neural::FCNNModelDevice*>(d_model));
+    } else {
+        // Single grid mode: compute at specified time
+        printf("Computing macrocell grid at t=%.4f...\n", time);
+        h_grid.computeGridForTime(h_grid.d_minmax, reinterpret_cast<neural::FCNNModelDevice*>(d_model), time);
+        printf("Macrocell grid computation complete!\n");
+    }
     
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }
 
-/**
- * @brief C wrapper to launch majorant update
- * 
- * @param d_grid Device pointer to MacrocellGrid
- * @param h_tf Host pointer to TransferFunction
- */
+extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time) {
+    if (!d_grid) return;
+    
+    // Copy grid from device to host
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    
+    // Reset to interpolated time
+    h_grid.resetToTime(time);
+    
+    // Copy back to device
+    CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+}
+
 extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf) {
     if (!d_grid || !h_tf) return;
     
@@ -478,9 +583,23 @@ extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction*
     MacrocellGrid h_grid;
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
     
-    // Launch update
-    h_grid.launchUpdateMajorants(*h_tf);
+    // Update majorants
+    h_grid.updateMajorants(*h_tf);
     
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
+}
+
+extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid) {
+    if (!d_grid) return;
+    
+    // Copy grid from device to host
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    
+    // Cleanup
+    h_grid.cleanup();
+    
+    // Free the device struct
+    CUDA_CHECK(cudaFree(d_grid));
 }
