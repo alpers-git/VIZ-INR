@@ -452,11 +452,11 @@ void Viewer::ProcessInputs() {
             renderer->resetAccumulation();
         }
     }
-    if(glfw->key.isPressed(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)){
+    if(glfw->key.isDown(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)){
         renderer->dt *= 1.1f;
         renderer->resetAccumulation();
     }
-    if(glfw->key.isPressed(GLFW_KEY_MINUS)){
+    if(glfw->key.isDown(GLFW_KEY_MINUS)){
         renderer->dt *= 0.9f;
         renderer->resetAccumulation();
     }
@@ -652,6 +652,22 @@ void Viewer::RightMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2
     renderer->camera.zoom(zoomAmount);
 }
 
+// Helper function to get render strategy display info
+std::pair<const char*, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy strategy) {
+    switch (strategy) {
+        case RenderStrategy::RAY_MARCHER:
+            return {"Ray Marcher", ImVec4(1.0f, 0.4f, 0.4f, 1.0f)};  // Red tint
+        case RenderStrategy::DELTA_TRACKER:
+            return {"Delta Tracker", ImVec4(0.4f, 0.6f, 1.0f, 1.0f)};  // Blue tint
+        case RenderStrategy::BATCHED_DELTA_TRACKER:
+            return {"Batched Delta Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)};  // Darker blue tint
+        case RenderStrategy::MAJORANT_VISUALIZER:
+            return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)};  // Green
+        default:
+            return {"Unknown", ImVec4(1.0f, 1.0f, 1.0f, 1.0f)};
+    }
+}
+
 void Viewer::DrawGUI() {
     // Start ImGui frame
     RequestImGuiFrame();
@@ -738,29 +754,7 @@ void Viewer::DrawGUI() {
     if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
         // Display current rendering mode with color coding
         {
-            RenderStrategy currentStrategy = renderer->getStrategy();
-            const char* modeName = "Unknown";
-            ImVec4 modeColor;
-            
-            switch (currentStrategy) {
-                case RenderStrategy::RAY_MARCHER:
-                    modeName = "Ray Marcher";
-                    modeColor = ImVec4(1.0f, 0.4f, 0.4f, 1.0f);  // Red tint
-                    break;
-                case RenderStrategy::DELTA_TRACKER:
-                    modeName = "Delta Tracker";
-                    modeColor = ImVec4(0.4f, 0.6f, 1.0f, 1.0f);  // Blue tint
-                    break;
-                case RenderStrategy::BATCHED_DELTA_TRACKER:
-                    modeName = "Batched Delta Tracker";
-                    modeColor = ImVec4(0.3f, 0.5f, 0.9f, 1.0f);  // Darker blue tint
-                    break;
-                case RenderStrategy::MAJORANT_VISUALIZER:
-                    modeName = "Majorant Visualizer";
-                    modeColor = ImVec4(0.4f, 0.9f, 0.4f, 1.0f);  // Green
-                    break;
-            }
-            
+            auto [modeName, modeColor] = GetRenderStrategyDisplayInfo(renderer->getStrategy());
             ImGui::Text("Mode: ");
             ImGui::SameLine();
             ImGui::TextColored(modeColor, "%s", modeName);
@@ -781,6 +775,7 @@ void Viewer::DrawGUI() {
         ImGui::Text("Frame Resolution: %u x %u", 
                     renderer->getFrameResolution().x,
                     renderer->getFrameResolution().y);
+        
         if(ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
         {
             // Update the stored render scale
@@ -831,6 +826,95 @@ void Viewer::DrawGUI() {
     // Time Step slider - uses temporal range from command line
     if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
         renderer->resetAccumulation();
+    
+    // Memory Statistics - separate collapsing header with tabs
+    if (ImGui::CollapsingHeader("Memory Stats")) {
+        MemoryStats stats = renderer->getMemoryStats();
+        RenderStrategy currentStrategy = renderer->getStrategy();
+        bool isTrackerMode = (currentStrategy == RenderStrategy::DELTA_TRACKER ||
+                              currentStrategy == RenderStrategy::BATCHED_DELTA_TRACKER ||
+                              currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
+        
+        auto formatBytes = [](size_t bytes) -> std::string {
+            if (bytes >= 1024 * 1024) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%.2f MB", bytes / (1024.0f * 1024.0f));
+                return buf;
+            } else if (bytes >= 1024) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%.2f KB", bytes / 1024.0f);
+                return buf;
+            }
+            return std::to_string(bytes) + " B";
+        };
+        
+        if (ImGui::BeginTabBar("MemoryStatsTabs")) {
+            // INR Model Tab
+            if (ImGui::BeginTabItem("INR Model")) {
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+                                   formatBytes(stats.getINRTotalBytes()).c_str());
+                ImGui::Separator();
+                ImGui::Text("Hidden Layers: %d", stats.inrHiddenLayerCount);
+                ImGui::Text("Hidden Layer Size: %d", stats.inrHiddenLayerSize);
+                ImGui::EndTabItem();
+            }
+            
+            // Macrocell Grid Tab (only for tracker modes)
+            if (isTrackerMode) {
+                if (ImGui::BeginTabItem("Macrocell Grid")) {
+                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+                                       formatBytes(stats.getMacrocellTotalBytes()).c_str());
+                    ImGui::Separator();
+                    
+                    unsigned int T = stats.numTemporalGrids > 0 ? stats.numTemporalGrids : 1;
+                    ImGui::Text("Grid Size: %u x %u x %u x %u", 
+                                stats.macrocellDims.x, stats.macrocellDims.y, 
+                                stats.macrocellDims.z, T);
+                    
+                    size_t gridCells = (size_t)stats.macrocellDims.x * stats.macrocellDims.y * stats.macrocellDims.z;
+                    
+                    ImGui::Text("Majorants: %u x %u x %u x %zu = %s",
+                                stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
+                                sizeof(float), formatBytes(stats.macrocellMajorantBytes).c_str());
+                    
+                    if (stats.numTemporalGrids > 1) {
+                        ImGui::Text("Macrocells: %u x %u x %u x %u x %zu = %s",
+                                    stats.macrocellDims.x, stats.macrocellDims.y, 
+                                    stats.macrocellDims.z, stats.numTemporalGrids,
+                                    sizeof(float2), formatBytes(stats.macrocellTemporalBytes).c_str());
+                    } else {
+                        ImGui::Text("Macrocells: %u x %u x %u x %zu = %s",
+                                    stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
+                                    sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
+                    }
+                    
+                    ImGui::Text("Interp. Macrocell Grid: %u x %u x %u x %zu = %s",
+                                stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
+                                sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
+                    
+                    ImGui::EndTabItem();
+                }
+            }
+            
+            // Framebuffer Tab
+            if (ImGui::BeginTabItem("Framebuffer")) {
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+                                   formatBytes(stats.getFramebufferTotalBytes()).c_str());
+                ImGui::Separator();
+                ImGui::Text("Display: %s", formatBytes(stats.displayFramebufferBytes).c_str());
+                ImGui::Text("Accumulation: %s", formatBytes(stats.accumulationBufferBytes).c_str());
+                if (stats.batchBuffersBytes > 0) {
+                    ImGui::Text("Batch Buffers: %s", formatBytes(stats.batchBuffersBytes).c_str());
+                }
+                ImGui::EndTabItem();
+            }
+            
+            ImGui::EndTabBar();
+        }
+        
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total GPU Memory: %.2f MB", stats.getTotalMB());
+    }
 
     ImGui::End();
 }

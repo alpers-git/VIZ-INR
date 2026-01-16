@@ -604,6 +604,74 @@ float Renderer::getAvgFrameTime() const {
     return avgFrameTimeMs;
 }
 
+MemoryStats Renderer::getMemoryStats() const {
+    MemoryStats stats;
+    
+    // INR Model - using standard architecture sizes
+    // 4 inputs, 128 Gaussian columns, 256 hidden dim, 5 hidden layers, 1 output
+    constexpr int kInputDim = 4;
+    constexpr int kGaussCols = 128;
+    constexpr int kHiddenDim = 256;
+    constexpr int kNumHiddenLayers = 5;
+    constexpr int kOutputDim = 1;
+    constexpr int kEncodedDim = kGaussCols * 2;  // cos + sin
+    
+    // Store architecture info
+    stats.inrHiddenLayerCount = kNumHiddenLayers;
+    stats.inrHiddenLayerSize = kHiddenDim;
+    
+    constexpr size_t gaussParams = kInputDim * kGaussCols;
+    constexpr size_t layer0Params = kEncodedDim * kHiddenDim + kHiddenDim;
+    constexpr size_t hiddenParams = (kNumHiddenLayers - 1) * (kHiddenDim * kHiddenDim + kHiddenDim);
+    constexpr size_t outputParams = kHiddenDim * kOutputDim + kOutputDim;
+    constexpr size_t totalParams = gaussParams + layer0Params + hiddenParams + outputParams;
+    stats.inrModelBytes = totalParams * sizeof(float);
+    
+    // Macrocell Grid
+    stats.macrocellDims = pimpl_->macrocellGridDims;
+    stats.numTemporalGrids = pimpl_->numTemporalGrids;
+    
+    size_t gridCells = static_cast<size_t>(pimpl_->macrocellGridDims.x) * 
+                       pimpl_->macrocellGridDims.y * pimpl_->macrocellGridDims.z;
+    
+    // Working grid: float2 per cell (min/max)
+    stats.macrocellMinMaxBytes = gridCells * sizeof(float2);
+    
+    // Temporal grids (if multiple)
+    if (pimpl_->numTemporalGrids > 1) {
+        stats.macrocellTemporalBytes = gridCells * sizeof(float2) * pimpl_->numTemporalGrids;
+    }
+    
+    // Majorant 3D texture (float per cell)
+    stats.macrocellMajorantBytes = gridCells * sizeof(float);
+    
+    // Framebuffers
+    stats.renderFramebufferBytes = pimpl_->render_framebuffer_size;
+    stats.displayFramebufferBytes = pimpl_->display_framebuffer_size;
+    
+    // Accumulation buffer (float4 per pixel at render resolution)
+    size_t renderPixels = static_cast<size_t>(pimpl_->current_render_resolution.x) * 
+                          pimpl_->current_render_resolution.y;
+    stats.accumulationBufferBytes = renderPixels * sizeof(float4);
+    
+    // Batch buffers (if allocated, for batched delta tracking)
+    if (pimpl_->batchBuffers) {
+        // Estimate batch buffer memory:
+        // - sample_coords: batch_capacity * sizeof(float4)
+        // - sample_values: batch_capacity * sizeof(float)
+        // - sample_ray_indices: batch_capacity * sizeof(int)
+        // - sample_count: sizeof(int)
+        // - ray_states: num_pixels * (approx 32 bytes per RayState)
+        // - active_ray_count: sizeof(int)
+        size_t batchCapacity = pimpl_->batchBuffers->batch_capacity;
+        size_t numPixels = pimpl_->batchBuffers->num_pixels;
+        stats.batchBuffersBytes = batchCapacity * (sizeof(float4) + sizeof(float) + sizeof(int)) +
+                                  numPixels * 32 + 2 * sizeof(int);
+    }
+    
+    return stats;
+}
+
 void Renderer::loadINRModel(const std::string& weightsPath) {
     std::cout << "Loading INR model weights from: " << weightsPath << std::endl;
     

@@ -381,9 +381,11 @@ void MacrocellGrid::computeGrids(neural::FCNNModelDevice* model) {
         // Initialize current grid to first timestamp
         resetToTime(temporalRange.x);
     } else {
-        // SINGLE GRID MODE: Compute at t=0 (use computeGridForTime directly for custom time)
-        printf("Computing macrocell grid at t=0.0...\n");
+        // SINGLE GRID MODE: Compute just the one grid
+        printf("Computing macrocell grid at t=%.4f...\n", 0.0f);
+        
         computeGridForTime(d_minmax, model, 0.0f);
+        
         printf("Macrocell grid computation complete!\n");
     }
 }
@@ -547,16 +549,8 @@ extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, 
     MacrocellGrid h_grid;
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
     
-    // Compute grids based on mode
-    if (h_grid.numTemporalGrids > 1) {
-        // Temporal mode: compute all grids (time parameter ignored)
-        h_grid.computeGrids(reinterpret_cast<neural::FCNNModelDevice*>(d_model));
-    } else {
-        // Single grid mode: compute at specified time
-        printf("Computing macrocell grid at t=%.4f...\n", time);
-        h_grid.computeGridForTime(h_grid.d_minmax, reinterpret_cast<neural::FCNNModelDevice*>(d_model), time);
-        printf("Macrocell grid computation complete!\n");
-    }
+    // Compute grids (time parameter is used internally based on temporal config)
+    h_grid.computeGrids(reinterpret_cast<neural::FCNNModelDevice*>(d_model));
     
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));

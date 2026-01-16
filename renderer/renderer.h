@@ -19,6 +19,50 @@
 #endif
 
 //=============================================================================
+// MEMORY STATS STRUCTURE
+//=============================================================================
+
+struct MemoryStats {
+    // INR Model Architecture
+    int inrHiddenLayerCount = 0;       // Number of hidden layers
+    int inrHiddenLayerSize = 0;        // Hidden layer dimension
+    size_t inrModelBytes = 0;          // Total INR model memory (weights, biases, etc.)
+    
+    // Macrocell Grid
+    uint3 macrocellDims = {0, 0, 0};   // Grid dimensions
+    unsigned int numTemporalGrids = 0; // Number of temporal grids
+    size_t macrocellMinMaxBytes = 0;   // Current working grid memory (interpolated)
+    size_t macrocellTemporalBytes = 0; // All temporal grids memory
+    size_t macrocellMajorantBytes = 0; // 3D texture for majorants
+    
+    // Framebuffers
+    size_t renderFramebufferBytes = 0;   // Internal render framebuffer
+    size_t displayFramebufferBytes = 0;  // Display framebuffer
+    size_t accumulationBufferBytes = 0;  // Monte Carlo accumulation buffer
+    
+    // Batch Buffers (for batched delta tracking)
+    size_t batchBuffersBytes = 0;
+    
+    // Totals by category
+    size_t getINRTotalBytes() const { return inrModelBytes; }
+    size_t getMacrocellTotalBytes() const { 
+        return macrocellMinMaxBytes + macrocellTemporalBytes + macrocellMajorantBytes; 
+    }
+    size_t getFramebufferTotalBytes() const { 
+        return renderFramebufferBytes + displayFramebufferBytes + accumulationBufferBytes + batchBuffersBytes; 
+    }
+    
+    // Total
+    size_t getTotalBytes() const {
+        return inrModelBytes + macrocellMinMaxBytes + macrocellTemporalBytes + 
+               macrocellMajorantBytes + renderFramebufferBytes + 
+               displayFramebufferBytes + accumulationBufferBytes + batchBuffersBytes;
+    }
+    
+    float getTotalMB() const { return getTotalBytes() / (1024.0f * 1024.0f); }
+};
+
+//=============================================================================
 // RENDERING STRATEGY ENUM
 //=============================================================================
 
@@ -73,6 +117,9 @@ public:
     void resetAccumulation();
 
     float getAvgFrameTime() const;
+    
+    // Get GPU memory statistics
+    MemoryStats getMemoryStats() const;
 
     Camera camera;
     float dt = 0.5f;  // Ray marching step size
