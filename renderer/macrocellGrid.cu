@@ -170,10 +170,14 @@ __global__ void interpolateTemporalGrids(
     float2 lower = d_temporal_minmax[lowerIdx * spatialSize + spatialIdx];
     float2 upper = d_temporal_minmax[upperIdx * spatialSize + spatialIdx];
     
-    // Conservative bounds - ensures interpolated bounds are always safe
+    // Compute interpolation weight
+    float t = gridIndexFloat - floorf(gridIndexFloat);
+    if (lowerIdx == upperIdx) t = 0.0f;
+    
+    // Linear interpolation between the two grids
     float2 result;
-    result.x = fminf(lower.x, upper.x);  // Conservative min
-    result.y = fmaxf(lower.y, upper.y);  // Conservative max
+    result.x = lower.x * (1.0f - t) + upper.x * t;  // Lerp min
+    result.y = lower.y * (1.0f - t) + upper.y * t;  // Lerp max
     
     d_minmax[spatialIdx] = result;
 }
@@ -435,7 +439,6 @@ void MacrocellGrid::resetToTime(float time) {
     } else {
         printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", lowerIdx, lowerTime, (1.0f - t) * 100.0f);
         printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", upperIdx, upperTime, t * 100.0f);
-        printf("  -> Taking conservative bounds (min of mins, max of maxes)\n");
     }
     
     // Launch interpolation kernel
