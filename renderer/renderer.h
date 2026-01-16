@@ -55,6 +55,11 @@ public:
     // Set macrocell grid dimensions
     void setMacrocellGridDimensions(uint3 gridDims);
     
+    // Set temporal macrocell grid parameters
+    // numGrids: number of temporal grids (0 = disabled, builds only timestep 0)
+    // timeRange: min/max time values for grids distribution (e.g., -0.5 to 1.0)
+    void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange);
+    
     // Load INR model weights to GPU
     void loadINRModel(const std::string& weightsPath);
     

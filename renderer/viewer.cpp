@@ -118,6 +118,8 @@ private:
     float currentRenderScale = 1.0f;
     // INR model bounding box
     AABox<float3> inrBoundingBox;
+    // Temporal range for time slider
+    float2 temporalRange = {-0.5f, 1.0f};
 };
 
 void Viewer::AddArguments()
@@ -154,10 +156,17 @@ void Viewer::AddArguments()
         .default_value(std::string("marcher"))
         .help("Rendering mode: 'marcher', 'tracker', 'batched', or 'dbg_maj' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
-        .default_value(std::vector<unsigned int>{16,16,16})
+        .default_value(std::vector<unsigned int>{16,16,16,1})
         .scan<'u', unsigned int>()
-        .nargs(3)
-        .help("Number of macrocells in the grid (default: 16 16 16)");
+        .nargs(argparse::nargs_pattern::at_least_one)
+        .help("Number of macrocells in the grid: X Y Z [T]. "
+              "If 3 values given: spatial dimensions (default: 16 16 16). "
+              "If 4th value given: number of temporal grids (1 = single grid at t=0).");
+    program->add_argument("-tr", "--temporal-range")
+        .nargs(2)
+        .default_value(std::vector<float>{-0.5f, 1.0f})
+        .scan<'g', float>()
+        .help("Time range for temporal macrocell grids (default: -0.5 1.0)");
     program->add_argument("-c", "--camera")
         .nargs(10)
         .scan<'g', float>()
@@ -261,7 +270,18 @@ void Viewer::Run()
     
     // Set macrocell grid dimensions from command line arguments
     auto mcDims = program->get<std::vector<unsigned int>>("--macrocells");
+    // Validate and extract spatial dimensions (require at least 3)
+    if (mcDims.size() < 3) {
+        std::cerr << "Error: --macrocells requires at least 3 values (X Y Z)" << std::endl;
+        exit(1);
+    }
     renderer->setMacrocellGridDimensions({mcDims[0], mcDims[1], mcDims[2]});
+    
+    // Set temporal macrocell grid parameters - 4th value is temporal grid count (default: 1)
+    unsigned int numTemporalGrids = (mcDims.size() >= 4) ? mcDims[3] : 1;
+    auto trArgs = program->get<std::vector<float>>("--temporal-range");
+    temporalRange = make_float2(trArgs[0], trArgs[1]);  // Store for UI slider
+    renderer->setTemporalMacrocellParams(numTemporalGrids, temporalRange);
     
     // Set background color from command line arguments
     auto bgColor = program->get<std::vector<float>>("--background");
@@ -808,8 +828,8 @@ void Viewer::DrawGUI() {
         }
     }
 
-    // Time Step slider (0-180 degrees) - already resets accumulation
-    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, -0.5f, 1.4f, "%.4f"))
+    // Time Step slider - uses temporal range from command line
+    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
         renderer->resetAccumulation();
 
     ImGui::End();
