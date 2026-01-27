@@ -2,7 +2,7 @@
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "inr.h"
-#include "batchedDeltaTracker.h"
+#include "wavefrontTracker.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -66,8 +66,8 @@ struct Renderer::Impl {
     // Single source of truth for all launch parameters
     LaunchParameters launchParams;
     
-    // Batched delta tracking buffers
-    BatchBuffers* batchBuffers;
+    // Wavefront tracking buffers
+    WavefrontBuffers* wavefrontBuffers;
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -99,7 +99,7 @@ struct Renderer::Impl {
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
              h_transferFunction(nullptr),
-             batchBuffers(nullptr),
+             wavefrontBuffers(nullptr),
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -147,10 +147,10 @@ struct Renderer::Impl {
             d_accumulation_buffer = nullptr;
         }
         
-        // Free batched delta tracking buffers
-        if (batchBuffers) {
-            delete batchBuffers;
-            batchBuffers = nullptr;
+        // Free wavefront tracking buffers
+        if (wavefrontBuffers) {
+            delete wavefrontBuffers;
+            wavefrontBuffers = nullptr;
         }
         
         // Free host-side transfer function cache
@@ -229,18 +229,17 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, new_accum_size));
             launchParams.accumBuffer = d_accumulation_buffer;
             
-            // Reallocate batched delta tracking buffers
-            if (batchBuffers) {
-                delete batchBuffers;
-                batchBuffers = nullptr;
+            // Reallocate wavefront tracking buffers
+            if (wavefrontBuffers) {
+                delete wavefrontBuffers;
+                wavefrontBuffers = nullptr;
             }
-            batchBuffers = new BatchBuffers();
+            wavefrontBuffers = new WavefrontBuffers();
             int num_pixels = renderRes.x * renderRes.y;
-            // Batch capacity should be able to handle at least all pixels
-            int batch_capacity = std::max(num_pixels, DEFAULT_BATCH_CAPACITY);
-            batchBuffers->allocate(num_pixels, batch_capacity);
-            std::cout << "Allocated batched delta tracking buffers for " << num_pixels 
-                      << " pixels (capacity: " << batch_capacity << " samples)" << std::endl;
+            int wavefront_capacity = std::max(num_pixels, DEFAULT_BATCH_CAPACITY);
+            wavefrontBuffers->allocate(num_pixels, wavefront_capacity);
+            std::cout << "Allocated wavefront tracking buffers for " << num_pixels 
+                      << " pixels (capacity: " << wavefront_capacity << " samples)" << std::endl;
         }
         
         // Reallocate display framebuffer if needed
@@ -352,7 +351,7 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
         case RenderStrategy::RAY_MARCHER: strategy_name = "RAY MARCHER"; break;
         case RenderStrategy::DELTA_TRACKER: strategy_name = "DELTA TRACKER"; break;
         case RenderStrategy::MAJORANT_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
-        case RenderStrategy::BATCHED_DELTA_TRACKER: strategy_name = "BATCHED DELTA TRACKER"; break;
+        case RenderStrategy::WAVEFRONT_TRACKER: strategy_name = "WAVEFRONT TRACKING"; break;
     }
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
     
@@ -396,21 +395,21 @@ void Renderer::render() {
     
      auto start = std::chrono::high_resolution_clock::now();
     // Render or visualize based on strategy
-    if (strategy_ == RenderStrategy::BATCHED_DELTA_TRACKER && pimpl_->launchParams.macrocellGrid) {
+    if (strategy_ == RenderStrategy::WAVEFRONT_TRACKER && pimpl_->launchParams.macrocellGrid) {
         // Update majorants if transfer function changed
         pimpl_->updateMacrocellMajorants();
         
-        // Reset batch buffers for new frame
-        if (pimpl_->batchBuffers) {
-            pimpl_->batchBuffers->resetForNewFrame();
+        // Reset wavefront buffers for new frame
+        if (pimpl_->wavefrontBuffers) {
+            pimpl_->wavefrontBuffers->resetForNewFrame();
         }
         
-        // Launch batched delta tracking pipeline
-        launch_batched_delta_tracking(
+        // Launch wavefront tracking pipeline
+        launch_wavefront_tracking(
             pimpl_->d_render_framebuffer,
             frameResolution.x, frameResolution.y,
             pimpl_->launchParams.macrocellGrid,
-            pimpl_->batchBuffers
+            pimpl_->wavefrontBuffers
         );
     }
     else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MAJORANT_VISUALIZER) 
@@ -654,19 +653,19 @@ MemoryStats Renderer::getMemoryStats() const {
                           pimpl_->current_render_resolution.y;
     stats.accumulationBufferBytes = renderPixels * sizeof(float4);
     
-    // Batch buffers (if allocated, for batched delta tracking)
-    if (pimpl_->batchBuffers) {
-        // Estimate batch buffer memory:
-        // - sample_coords: batch_capacity * sizeof(float4)
-        // - sample_values: batch_capacity * sizeof(float)
-        // - sample_ray_indices: batch_capacity * sizeof(int)
+    // Wavefront buffers (if allocated, for wavefront tracking)
+    if (pimpl_->wavefrontBuffers) {
+        // Estimate wavefront buffer memory:
+        // - sample_coords: wavefront_capacity * sizeof(float4)
+        // - sample_values: wavefront_capacity * sizeof(float)
+        // - sample_ray_indices: wavefront_capacity * sizeof(int)
         // - sample_count: sizeof(int)
         // - ray_states: num_pixels * (approx 32 bytes per RayState)
         // - active_ray_count: sizeof(int)
-        size_t batchCapacity = pimpl_->batchBuffers->batch_capacity;
-        size_t numPixels = pimpl_->batchBuffers->num_pixels;
-        stats.batchBuffersBytes = batchCapacity * (sizeof(float4) + sizeof(float) + sizeof(int)) +
-                                  numPixels * 32 + 2 * sizeof(int);
+        size_t wavefrontCapacity = pimpl_->wavefrontBuffers->wavefront_capacity;
+        size_t numPixels = pimpl_->wavefrontBuffers->num_pixels;
+        stats.wavefrontBuffersBytes = wavefrontCapacity * (sizeof(float4) + sizeof(float) + sizeof(int)) +
+                                     numPixels * 32 + 2 * sizeof(int);
     }
     
     return stats;

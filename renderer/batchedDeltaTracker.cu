@@ -1,6 +1,6 @@
 /**
- * @file batchedDeltaTracker.cu
- * @brief Host-side implementation for batched delta tracking
+ * @file wavefrontTracker.cu
+ * @brief Host-side implementation for wavefront tracking
  * 
  * This file contains host-side memory management and launch functions.
  * The actual CUDA kernels are in renderer.cu where they can access
@@ -9,27 +9,27 @@
 
 #include <cuda_runtime.h>
 #include <stdio.h>
-#include "batchedDeltaTracker.h"
-#include "batchedDeltaTracker.cuh"
+#include "wavefrontTracker.h"
+#include "wavefrontTracker.cuh"
 
 //=============================================================================
 // BATCH BUFFERS IMPLEMENTATION
 //=============================================================================
 
-BatchBuffers::BatchBuffers() 
+WavefrontBuffers::WavefrontBuffers() 
     : d_sample_coords(nullptr), d_sample_values(nullptr),
       d_sample_ray_indices(nullptr), d_sample_count(nullptr),
       d_ray_states(nullptr), d_active_ray_count(nullptr),
-      batch_capacity(0), num_pixels(0),
+      wavefront_capacity(0), num_pixels(0),
       h_sample_count(0), h_active_ray_count(0) {}
 
-BatchBuffers::~BatchBuffers() {
+WavefrontBuffers::~WavefrontBuffers() {
     free();
 }
 
-void BatchBuffers::allocate(int pixels, int capacity) {
+void WavefrontBuffers::allocate(int pixels, int capacity) {
     num_pixels = pixels;
-    batch_capacity = capacity;
+    wavefront_capacity = capacity;
     
     cudaMalloc(&d_sample_coords, capacity * sizeof(float4));
     cudaMalloc(&d_sample_values, capacity * sizeof(float));
@@ -45,7 +45,7 @@ void BatchBuffers::allocate(int pixels, int capacity) {
     cudaMemcpy(d_active_ray_count, &h_active_ray_count, sizeof(int), cudaMemcpyHostToDevice);
 }
 
-void BatchBuffers::free() {
+void WavefrontBuffers::free() {
     if (d_sample_coords) { cudaFree(d_sample_coords); d_sample_coords = nullptr; }
     if (d_sample_values) { cudaFree(d_sample_values); d_sample_values = nullptr; }
     if (d_sample_ray_indices) { cudaFree(d_sample_ray_indices); d_sample_ray_indices = nullptr; }
@@ -54,25 +54,25 @@ void BatchBuffers::free() {
     if (d_active_ray_count) { cudaFree(d_active_ray_count); d_active_ray_count = nullptr; }
 }
 
-void BatchBuffers::resetForNewFrame() {
+void WavefrontBuffers::resetForNewFrame() {
     h_sample_count = 0;
     h_active_ray_count = num_pixels;
     cudaMemset(d_sample_count, 0, sizeof(int));
     cudaMemcpy(d_active_ray_count, &h_active_ray_count, sizeof(int), cudaMemcpyHostToDevice);
 }
 
-void BatchBuffers::resetSampleCounter() {
+void WavefrontBuffers::resetSampleCounter() {
     h_sample_count = 0;
     cudaMemset(d_sample_count, 0, sizeof(int));
 }
 
-void BatchBuffers::syncCounters() {
+void WavefrontBuffers::syncCounters() {
     cudaMemcpy(&h_sample_count, d_sample_count, sizeof(int), cudaMemcpyDeviceToHost);
     cudaMemcpy(&h_active_ray_count, d_active_ray_count, sizeof(int), cudaMemcpyDeviceToHost);
 }
 
 // Forward declarations of kernel launch wrappers defined in renderer.cu
-extern "C" void launch_batched_init_rays(
+extern "C" void launch_wavefront_init_rays(
     TraversalState* ray_states,
     int* active_ray_count,
     int width,
@@ -80,25 +80,25 @@ extern "C" void launch_batched_init_rays(
     MacrocellGrid* grid
 );
 
-extern "C" void launch_batched_traverse(
+extern "C" void launch_wavefront_traverse(
     TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
     int* sample_count,
-    int batch_capacity,
+    int wavefront_capacity,
     int width,
     int height,
     MacrocellGrid* grid
 );
 
-extern "C" void launch_batched_inr_evaluate(
+extern "C" void launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
     int sample_count
 );
 
-extern "C" void launch_batched_finalize(
+extern "C" void launch_wavefront_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,
@@ -109,14 +109,14 @@ extern "C" void launch_batched_finalize(
 // MAIN PIPELINE ORCHESTRATION
 //=============================================================================
 
-extern "C" void launch_batched_delta_tracking(
+extern "C" void launch_wavefront_tracking(
     unsigned char* framebuffer,
     int width,
     int height,
     MacrocellGrid* grid,
-    BatchBuffers* batch_buffers)
+    WavefrontBuffers* wavefront_buffers)
 {
-    if (!batch_buffers || !batch_buffers->d_ray_states)
+    if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
     
     // Cast void* to typed pointers for CUDA calls

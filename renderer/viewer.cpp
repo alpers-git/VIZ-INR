@@ -154,7 +154,7 @@ void Viewer::AddArguments()
         .help("Ray step size for volume rendering (default: 0.5)");
     program->add_argument("-m", "--mode")
         .default_value(std::string("marcher"))
-        .help("Rendering mode: 'marcher', 'tracker', 'batched', or 'dbg_maj' (default: marcher)");
+        .help("Rendering mode: 'marcher', 'tracker', 'wavefront', or 'dbg_maj' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
         .default_value(std::vector<unsigned int>{16,16,16,1})
         .scan<'u', unsigned int>()
@@ -239,8 +239,8 @@ void Viewer::Run()
         strategy = RenderStrategy::RAY_MARCHER;
     } else if (strategyStr == "tracker") {
         strategy = RenderStrategy::DELTA_TRACKER;
-    } else if (strategyStr == "batched") {
-        strategy = RenderStrategy::BATCHED_DELTA_TRACKER;
+    } else if (strategyStr == "wavefront") {
+        strategy = RenderStrategy::WAVEFRONT_TRACKER;
     } else if (strategyStr == "dbg_maj") {
         strategy = RenderStrategy::MAJORANT_VISUALIZER;
     } else {
@@ -659,8 +659,8 @@ std::pair<const char*, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy strat
             return {"Ray Marcher", ImVec4(1.0f, 0.4f, 0.4f, 1.0f)};  // Red tint
         case RenderStrategy::DELTA_TRACKER:
             return {"Delta Tracker", ImVec4(0.4f, 0.6f, 1.0f, 1.0f)};  // Blue tint
-        case RenderStrategy::BATCHED_DELTA_TRACKER:
-            return {"Batched Delta Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)};  // Darker blue tint
+        case RenderStrategy::WAVEFRONT_TRACKER:
+            return {"Wavefront Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)};  // Darker blue tint
         case RenderStrategy::MAJORANT_VISUALIZER:
             return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)};  // Green
         default:
@@ -832,8 +832,8 @@ void Viewer::DrawGUI() {
         MemoryStats stats = renderer->getMemoryStats();
         RenderStrategy currentStrategy = renderer->getStrategy();
         bool isTrackerMode = (currentStrategy == RenderStrategy::DELTA_TRACKER ||
-                              currentStrategy == RenderStrategy::BATCHED_DELTA_TRACKER ||
-                              currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
+                      currentStrategy == RenderStrategy::WAVEFRONT_TRACKER ||
+                      currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
         
         auto formatBytes = [](size_t bytes) -> std::string {
             if (bytes >= 1024 * 1024) {
@@ -903,8 +903,8 @@ void Viewer::DrawGUI() {
                 ImGui::Separator();
                 ImGui::Text("Display: %s", formatBytes(stats.displayFramebufferBytes).c_str());
                 ImGui::Text("Accumulation: %s", formatBytes(stats.accumulationBufferBytes).c_str());
-                if (stats.batchBuffersBytes > 0) {
-                    ImGui::Text("Batch Buffers: %s", formatBytes(stats.batchBuffersBytes).c_str());
+                if (stats.wavefrontBuffersBytes > 0) {
+                    ImGui::Text("Wavefront Buffers: %s", formatBytes(stats.wavefrontBuffersBytes).c_str());
                 }
                 ImGui::EndTabItem();
             }

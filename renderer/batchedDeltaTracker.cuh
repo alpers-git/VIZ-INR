@@ -1,5 +1,5 @@
-#ifndef BATCHED_DELTA_TRACKER_CUH
-#define BATCHED_DELTA_TRACKER_CUH
+ #ifndef WAVEFRONT_TRACKER_CUH
+ #define WAVEFRONT_TRACKER_CUH
 
 #include <cuda_runtime.h>
 #include "mathHelpers.h"
@@ -10,15 +10,15 @@
 struct MacrocellGrid;
 
 /**
- * @file batchedDeltaTracker.cuh
- * @brief CUDA-specific definitions for batched delta tracking
+ * @file wavefrontTracker.cuh
+ * @brief CUDA-specific definitions for wavefront tracking
  * 
  * This header provides:
  * - RayState struct for per-ray persistent state
  * - Ray status constants
  * - Maximum iteration constant
  * 
- * The BatchBuffers struct is defined in batchedDeltaTracker.h
+ * The WavefrontBuffers struct is defined in wavefrontTracker.h
  */
 
 //=============================================================================
@@ -26,16 +26,16 @@ struct MacrocellGrid;
 //=============================================================================
 
 // Maximum iterations per frame to prevent infinite loops
-constexpr int BATCHED_MAX_ITERATIONS = 256;
+constexpr int WAVEFRONT_MAX_ITERATIONS = 256;
 
 //=============================================================================
 // TRAVERSAL STATE
 //=============================================================================
 
 /**
- * @brief Per-ray persistent state for batched delta tracking
+ * @brief Per-ray persistent state for wavefront tracking
  * 
- * Stores all information needed to pause and resume delta tracking.
+ * Stores all information needed to pause and resume wavefront tracking.
  * This struct is stored per-pixel and persists across kernel launches.
  */
 struct TraversalState {
@@ -89,4 +89,4 @@ struct TraversalState {
         collision_threshold(0.0f) {}
 };
 
-#endif // BATCHED_DELTA_TRACKER_CUH
+#endif // WAVEFRONT_TRACKER_CUH

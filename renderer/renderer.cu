@@ -526,7 +526,7 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
 // BATCHED DELTA TRACKING KERNELS
 //=============================================================================
 
-#include "batchedDeltaTracker.cuh"
+#include "wavefrontTracker.cuh"
 
 /**
  * @brief Stage 0: Initialize ray states for all pixels
@@ -853,7 +853,7 @@ __global__ void batched_finalize_kernel(
 // BATCHED KERNEL LAUNCH WRAPPERS
 //=============================================================================
 
-extern "C" void launch_batched_init_rays(
+extern "C" void launch_wavefront_init_rays(
     TraversalState* ray_states,
     int* active_ray_count,
     int width,
@@ -869,7 +869,7 @@ extern "C" void launch_batched_init_rays(
     );
 }
 
-extern "C" void launch_batched_traverse(
+extern "C" void launch_wavefront_traverse(
     TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
@@ -889,7 +889,7 @@ extern "C" void launch_batched_traverse(
     );
 }
 
-extern "C" void launch_batched_inr_evaluate(
+extern "C" void launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
@@ -905,7 +905,7 @@ extern "C" void launch_batched_inr_evaluate(
     );
 }
 
-extern "C" void launch_batched_finalize(
+extern "C" void launch_wavefront_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,

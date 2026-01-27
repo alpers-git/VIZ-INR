@@ -40,8 +40,8 @@ struct MemoryStats {
     size_t displayFramebufferBytes = 0;  // Display framebuffer
     size_t accumulationBufferBytes = 0;  // Monte Carlo accumulation buffer
     
-    // Batch Buffers (for batched delta tracking)
-    size_t batchBuffersBytes = 0;
+    // Wavefront Buffers (for wavefront tracking)
+    size_t wavefrontBuffersBytes = 0;
     
     // Totals by category
     size_t getINRTotalBytes() const { return inrModelBytes; }
@@ -49,14 +49,14 @@ struct MemoryStats {
         return macrocellMinMaxBytes + macrocellTemporalBytes + macrocellMajorantBytes; 
     }
     size_t getFramebufferTotalBytes() const { 
-        return renderFramebufferBytes + displayFramebufferBytes + accumulationBufferBytes + batchBuffersBytes; 
+        return renderFramebufferBytes + displayFramebufferBytes + accumulationBufferBytes + wavefrontBuffersBytes; 
     }
     
     // Total
     size_t getTotalBytes() const {
         return inrModelBytes + macrocellMinMaxBytes + macrocellTemporalBytes + 
                macrocellMajorantBytes + renderFramebufferBytes + 
-               displayFramebufferBytes + accumulationBufferBytes + batchBuffersBytes;
+               displayFramebufferBytes + accumulationBufferBytes + wavefrontBuffersBytes;
     }
     
     float getTotalMB() const { return getTotalBytes() / (1024.0f * 1024.0f); }
@@ -70,7 +70,7 @@ enum class RenderStrategy : int {
     RAY_MARCHER = 0,
     DELTA_TRACKER = 1,
     MAJORANT_VISUALIZER = 2,
-    BATCHED_DELTA_TRACKER = 3
+    WAVEFRONT_TRACKER = 3
 };
 
 //=============================================================================

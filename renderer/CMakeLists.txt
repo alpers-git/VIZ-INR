@@ -109,9 +109,9 @@ add_executable(viewer
     renderer.cu
     macrocellGrid.cuh
     macrocellGrid.cu
-    batchedDeltaTracker.h
-    batchedDeltaTracker.cuh
-    batchedDeltaTracker.cu
+    wavefrontTracker.h
+    wavefrontTracker.cuh
+    wavefrontTracker.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE 
@@ -156,16 +156,3 @@ target_link_libraries(test_batching PRIVATE
 if (OpenMP_CXX_FOUND)
     target_link_libraries(test_batching PRIVATE OpenMP::OpenMP_CXX)
 endif()
-
-#=============================================================================
-# BUILD PERFORMANCE TIPS (printed during configuration)
-#=============================================================================
-message(STATUS "")
-message(STATUS "=== BUILD ACCELERATION ENABLED ===")
-message(STATUS "CUDA Architecture: ${CMAKE_CUDA_ARCHITECTURES} (targeting your RTX 4070)")
-message(STATUS "CUDA Parallel Threads: enabled (--threads 0)")
-message(STATUS "MSVC Multi-Processor: enabled (/MP)")
-message(STATUS "")
-message(STATUS "For fastest incremental builds, use:")
-message(STATUS "  cmake --build . --config Release --parallel")
-message(STATUS "==================================")
