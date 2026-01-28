@@ -205,8 +205,8 @@ Viewer::Viewer(int argc, char *argv[])
         std::cout << "Loading INR model: " << inr_path << std::endl;
         model = INR::createINRModel(inr_path, inrBoundingBox);
         
-        // Initialize the model
-        if (model && model->initialize(INR::INRModelBase::ExecutionMode::CUDA)) {
+        // Initialize the model for GPU operations
+        if (model && model->initialize(INR::INRModelBase::ExecutionMode::GPU)) {
             std::cout << "\n" << model->getModelInfo() << std::endl;
         }
     });
