@@ -70,14 +70,11 @@ public:
     virtual std::string getModelInfo() const = 0;
 
     /**
-     * GPU-based single coordinate evaluation
-     * @param x X spatial coordinate
-     * @param y Y spatial coordinate
-     * @param z Z spatial coordinate
-     * @param t Time coordinate
+     * GPU-based single coordinate evaluation using float4
+     * @param coords float4 containing (x, y, z, t) coordinates
      * @return Evaluated value at the given coordinates
      */
-    virtual float evaluate(float x, float y, float z, float t) const = 0;
+    virtual float evaluate(float4 coords) const = 0;
 
     /**
      * GPU-based batch evaluation with parallel execution
@@ -85,7 +82,7 @@ public:
      * @param count Number of coordinates to evaluate
      * @return Device pointer to array of results (must be freed by caller)
      */
-    virtual float* evaluateBatch(const float4* d_coordinates, size_t count) const = 0;
+    virtual float* evaluate(const float4* d_coordinates, size_t count) const = 0;
 
     /**
      * Get the raw device pointer to the GPU model
@@ -140,8 +137,8 @@ public:
         return "FCNNModel: 4D Fourier-encoded FCNN (128 features, 5 hidden layers, 256 dim)"; 
     }
 
-    float evaluate(float x, float y, float z, float t) const override;
-    float* evaluateBatch(const float4* d_coordinates, size_t count) const override;
+    float evaluate(float4 coords) const override;
+    float* evaluate(const float4* d_coordinates, size_t count) const override;
     void* getDeviceModel() const override { return device_model_; }
 
 private:

@@ -114,9 +114,10 @@ struct FCNNModel {
     
     /**
      * Convenience method for single coordinate evaluation
+     * @param coords float4 containing (x, y, z, t) in order: {t, z, y, x}
      */
-    __device__ float evaluate(float x, float y, float z, float t) const {
-        float input[NumInputs] = {t, z, y, x};
+    __device__ float evaluate(float4 coords) const {
+        float input[NumInputs] = {coords.w, coords.z, coords.y, coords.x};  // t, z, y, x
         float output;
         forward(input, &output);
         return output;
@@ -151,11 +152,12 @@ struct FCNNModelDevice {
     
     /**
      * Evaluate the INR at given coordinates
+     * @param coords float4 containing (x, y, z, t) coordinates
      */
-    __device__ float evaluate(float x, float y, float z, float t) const {
-        // Normalize input coordinates
+    __device__ float evaluate(float4 coords) const {
+        // Normalize input coordinates - note order: t, z, y, x
         float normalized[4];
-        normalize_coordinates(t, x, y, z, normalized);
+        normalize_coordinates(coords.w, coords.x, coords.y, coords.z, normalized);
         
         // Create model instance
         FCNNModel<4, 128, 256, 5> model(
@@ -170,7 +172,7 @@ struct FCNNModelDevice {
         );
         
         // Run inference
-        return model.evaluate(x, y, z, t);
+        return model.evaluate(coords);
     }
 };
 

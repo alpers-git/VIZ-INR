@@ -100,7 +100,7 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     while (t < range.y && step_count < MAX_STEPS)
     {
         float3 sample_pos = ray.origin + t * ray.direction;
-        float value = model->evaluate(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep);
+        float value = model->evaluate(make_float4(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep));
         
         float4 sample_color = applyTransferFunction(value);
         sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
@@ -227,7 +227,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
             const float3 world_pos = ray_origin + t_world * ray_direction;
             
             // Evaluate INR directly with world coordinates 
-            const float scalar = model->evaluate(world_pos.x, world_pos.y, world_pos.z, timeStep);
+            const float scalar = model->evaluate(make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep));
             
             // Update min/max with single memory access
             float2 current_minmax = grid.d_minmax[cell_linear_idx];
@@ -472,56 +472,118 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 }
 
 //=============================================================================
-// KERNEL LAUNCH FUNCTIONS
+// KERNEL LAUNCH FUNCTIONS - X-MACRO DISPATCH SYSTEM
 //=============================================================================
 
 /**
- * @brief Dispatch kernel based on strategy and model type
- * CPU-side dispatch happens once per frame, not per pixel
- * Template instantiation determined at compile time for all strategy/model combinations
- * 
- * @param modelType INR model type (0 = FCNN, add more as needed)
+ * X-Macro definitions for all supported model types and strategies.
+ * Adding a new model type or strategy only requires updating these lists.
+ * All template instantiations are generated at compile time.
  */
-extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr)
+
+// X-Macro: List of all INR model types (ID, Type)
+// To add a new model: add entry here and include its header
+#define INR_MODEL_TYPES(X) \
+    X(0, neural::FCNNModelDevice)
+    /* X(1, neural::TriplaneModelDevice) */
+    /* X(2, neural::HashGridModelDevice) */
+
+// X-Macro: List of all render strategies (ID, Enum, NeedsGrid)
+#define RENDER_STRATEGIES(X) \
+    X(0, RenderStrategy::RAY_MARCHER,         false) \
+    X(1, RenderStrategy::DELTA_TRACKER,       true)  \
+    X(2, RenderStrategy::MAJORANT_VISUALIZER, true)
+
+// Generate all render_kernel instantiations at compile time
+// This creates a 2D dispatch table indexed by [strategy][modelType]
+namespace dispatch {
+
+// Function pointer type for render kernel launchers
+using RenderLauncher = void(*)(unsigned char*, int, int, dim3, dim3, MacrocellGrid*);
+
+// Template wrapper that captures kernel launch
+template<RenderStrategy Strategy, typename INRModel>
+__host__ void launch_render_kernel_impl(
+    unsigned char* fb, int w, int h, dim3 grid, dim3 block, MacrocellGrid* mc)
+{
+    render_kernel<Strategy, INRModel><<<grid, block>>>(fb, w, h, mc);
+}
+
+// Generate launcher for each (Strategy, Model) combination
+#define INSTANTIATE_RENDER_LAUNCHER(ModelID, ModelType) \
+    template __host__ void launch_render_kernel_impl<RenderStrategy::RAY_MARCHER, ModelType>( \
+        unsigned char*, int, int, dim3, dim3, MacrocellGrid*); \
+    template __host__ void launch_render_kernel_impl<RenderStrategy::DELTA_TRACKER, ModelType>( \
+        unsigned char*, int, int, dim3, dim3, MacrocellGrid*); \
+    template __host__ void launch_render_kernel_impl<RenderStrategy::MAJORANT_VISUALIZER, ModelType>( \
+        unsigned char*, int, int, dim3, dim3, MacrocellGrid*);
+
+INR_MODEL_TYPES(INSTANTIATE_RENDER_LAUNCHER)
+#undef INSTANTIATE_RENDER_LAUNCHER
+
+// Build dispatch table at compile time
+// Table[strategy][modelType] -> function pointer
+#define COUNT_MODELS(ID, Type) +1
+constexpr int NUM_MODEL_TYPES = 0 INR_MODEL_TYPES(COUNT_MODELS);
+#undef COUNT_MODELS
+
+#define COUNT_STRATEGIES(ID, Enum, Grid) +1
+constexpr int NUM_STRATEGIES = 0 RENDER_STRATEGIES(COUNT_STRATEGIES);
+#undef COUNT_STRATEGIES
+
+// Dispatch table initialization
+#define MAKE_TABLE_ENTRY_MODEL(ModelID, ModelType) \
+    &launch_render_kernel_impl<CURRENT_STRATEGY, ModelType>,
+
+#define CURRENT_STRATEGY RenderStrategy::RAY_MARCHER
+static const RenderLauncher ray_march_table[] = { INR_MODEL_TYPES(MAKE_TABLE_ENTRY_MODEL) };
+#undef CURRENT_STRATEGY
+
+#define CURRENT_STRATEGY RenderStrategy::DELTA_TRACKER
+static const RenderLauncher delta_track_table[] = { INR_MODEL_TYPES(MAKE_TABLE_ENTRY_MODEL) };
+#undef CURRENT_STRATEGY
+
+#define CURRENT_STRATEGY RenderStrategy::MAJORANT_VISUALIZER
+static const RenderLauncher majorant_viz_table[] = { INR_MODEL_TYPES(MAKE_TABLE_ENTRY_MODEL) };
+#undef CURRENT_STRATEGY
+
+#undef MAKE_TABLE_ENTRY_MODEL
+
+// Master dispatch table indexed by strategy
+static const RenderLauncher* const strategy_tables[] = {
+    ray_march_table,      // 0: RAY_MARCHER
+    delta_track_table,    // 1: DELTA_TRACKER  
+    majorant_viz_table    // 2: MAJORANT_VISUALIZER
+};
+
+} // namespace dispatch
+
+/**
+ * @brief Single-branch dispatch using compile-time generated tables
+ * O(1) lookup - no runtime if/else chains
+ */
+extern "C" void launch_render_2D(
+    unsigned char *framebuffer, int width, int height, 
+    int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    RenderStrategy strat = static_cast<RenderStrategy>(strategy);
-    
-    // Template specialization occurs at compile time
-    // CPU-side dispatch for both strategy AND model type
-    // Macro to reduce code duplication for model type dispatch
-    #define DISPATCH_RENDER_KERNEL(Strategy, Grid) \
-        switch (modelType) { \
-            case 0: /* FCNN */ \
-                render_kernel<Strategy, neural::FCNNModelDevice> \
-                    <<<grid_size, block_size>>>(framebuffer, width, height, Grid); \
-                break; \
-            /* Add more model types here: */ \
-            /* case 1: render_kernel<Strategy, neural::TriplaneModelDevice><<<...>>>; break; */ \
-            default: \
-                printf("Unknown model type: %d\n", modelType); \
-                break; \
-        }
-    
-    if (strat == RenderStrategy::RAY_MARCHER) {
-        DISPATCH_RENDER_KERNEL(RenderStrategy::RAY_MARCHER, nullptr)
+    // Bounds check (single branch, predictable)
+    if (strategy < 0 || strategy >= dispatch::NUM_STRATEGIES ||
+        modelType < 0 || modelType >= dispatch::NUM_MODEL_TYPES) {
+        printf("Invalid strategy(%d) or modelType(%d)\n", strategy, modelType);
+        return;
     }
-    else if (strat == RenderStrategy::DELTA_TRACKER) {
-        DISPATCH_RENDER_KERNEL(RenderStrategy::DELTA_TRACKER, macrocellGrid)
-    }
-    else if (strat == RenderStrategy::MAJORANT_VISUALIZER) {
-        DISPATCH_RENDER_KERNEL(RenderStrategy::MAJORANT_VISUALIZER, macrocellGrid)
-    }
-    
-    #undef DISPATCH_RENDER_KERNEL
 
-    // Synchronize and check for errors
+    // O(1) table lookup - no branching on strategy/model combinations
+    dispatch::strategy_tables[strategy][modelType](
+        framebuffer, width, height, grid_size, block_size, macrocellGrid
+    );
+
     cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess)
-    {
+    if (err != cudaSuccess) {
         printf("CUDA Error after render_kernel: %s\n", cudaGetErrorString(err));
     }
 }
@@ -546,7 +608,7 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
 }
 
 //=============================================================================
-// BATCHED DELTA TRACKING KERNELS
+// Wavefront DELTA TRACKING KERNELS
 //=============================================================================
 
 #include "wavefrontTracker.cuh"
@@ -554,7 +616,7 @@ extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
 /**
  * @brief Stage 0: Initialize ray states for all pixels
  */
-__global__ void batched_init_rays_kernel(
+__global__ void wf_init_rays_kernel(
     TraversalState* ray_states,
     int* active_ray_count,
     int width,
@@ -631,7 +693,7 @@ __global__ void batched_init_rays_kernel(
  * Uses dda3(resumabble) with a lambda for delta tracking within cells.
  * The lambda handles exponential sampling and pauses when INR evaluation is needed.
  */
-__global__ void batched_traverse_kernel(
+__global__ void wf_traverse_kernel(
     TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
@@ -793,7 +855,7 @@ __global__ void batched_traverse_kernel(
  * @tparam INRModel Device-side INR model type (must have evaluate(x,y,z,t) method)
  */
 template<typename INRModel>
-__global__ void batched_inr_evaluate_kernel(
+__global__ void wf_inr_evaluate_kernel(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
@@ -811,7 +873,7 @@ __global__ void batched_inr_evaluate_kernel(
     float4 coord = sample_coords[idx];
     
     // Evaluate INR
-    float value = model->evaluate(coord.x, coord.y, coord.z, coord.w);
+    float value = model->evaluate(coord);
     
     // Store result directly in ray state
     int ray_idx = sample_ray_indices[idx];
@@ -821,7 +883,7 @@ __global__ void batched_inr_evaluate_kernel(
 /**
  * @brief Final: Write results to framebuffer
  */
-__global__ void batched_finalize_kernel(
+__global__ void wf_finalize_kernel(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,
@@ -875,8 +937,36 @@ __global__ void batched_finalize_kernel(
 }
 
 //=============================================================================
-// BATCHED KERNEL LAUNCH WRAPPERS
+// BATCHED KERNEL LAUNCH WRAPPERS - X-MACRO DISPATCH
 //=============================================================================
+
+namespace wavefront_dispatch {
+
+// Function pointer type for batched INR evaluate launchers
+using INREvaluateLauncher = void(*)(float4*, int*, TraversalState*, int, dim3, dim3);
+
+// Template wrapper for batched INR evaluation
+template<typename INRModel>
+__host__ void launch_batched_inr_impl(
+    float4* coords, int* indices, TraversalState* states, int count, dim3 grid, dim3 block)
+{
+    wf_inr_evaluate_kernel<INRModel><<<grid, block>>>(coords, indices, states, count);
+}
+
+// Generate instantiations for all model types
+#define INSTANTIATE_INR_LAUNCHER(ModelID, ModelType) \
+    template __host__ void launch_batched_inr_impl<ModelType>( \
+        float4*, int*, TraversalState*, int, dim3, dim3);
+
+INR_MODEL_TYPES(INSTANTIATE_INR_LAUNCHER)
+#undef INSTANTIATE_INR_LAUNCHER
+
+// Build dispatch table for INR evaluation
+#define MAKE_INR_TABLE_ENTRY(ModelID, ModelType) &launch_batched_inr_impl<ModelType>,
+static const INREvaluateLauncher inr_evaluate_table[] = { INR_MODEL_TYPES(MAKE_INR_TABLE_ENTRY) };
+#undef MAKE_INR_TABLE_ENTRY
+
+} // namespace wavefront_dispatch
 
 extern "C" void launch_wavefront_init_rays(
     TraversalState* ray_states,
@@ -889,7 +979,7 @@ extern "C" void launch_wavefront_init_rays(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
     
-    batched_init_rays_kernel<<<grid_size, block_size>>>(
+    wf_init_rays_kernel<<<grid_size, block_size>>>(
         ray_states, active_ray_count, width, height, grid
     );
 }
@@ -908,7 +998,7 @@ extern "C" void launch_wavefront_traverse(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
     
-    batched_traverse_kernel<<<grid_size, block_size>>>(
+    wf_traverse_kernel<<<grid_size, block_size>>>(
         ray_states, sample_coords, sample_ray_indices, sample_count,
         batch_capacity, width, height, grid
     );
@@ -926,22 +1016,16 @@ extern "C" void launch_wavefront_inr_evaluate(
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
-    // CPU-side dispatch for model type
-    switch (modelType) {
-        case 0: // FCNN
-            batched_inr_evaluate_kernel<neural::FCNNModelDevice><<<grid_size, block_size>>>(
-                sample_coords, sample_ray_indices, ray_states, sample_count
-            );
-            break;
-        /* Add more model types here:
-        case 1: // Triplane
-            batched_inr_evaluate_kernel<neural::TriplaneModelDevice><<<...>>>;
-            break;
-        */
-        default:
-            printf("Unknown model type in wavefront INR evaluate: %d\n", modelType);
-            break;
+    // Bounds check (single predictable branch)
+    if (modelType < 0 || modelType >= dispatch::NUM_MODEL_TYPES) {
+        printf("Invalid modelType in wavefront INR evaluate: %d\n", modelType);
+        return;
     }
+    
+    // O(1) table lookup - no branching on model type
+    wavefront_dispatch::inr_evaluate_table[modelType](
+        sample_coords, sample_ray_indices, ray_states, sample_count, grid_size, block_size
+    );
 }
 
 extern "C" void launch_wavefront_finalize(
@@ -954,7 +1038,7 @@ extern "C" void launch_wavefront_finalize(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
     
-    batched_finalize_kernel<<<grid_size, block_size>>>(
+    wf_finalize_kernel<<<grid_size, block_size>>>(
         framebuffer, ray_states, width, height
     );
 }

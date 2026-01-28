@@ -71,7 +71,7 @@ __global__ void computeMacrocellGridKernel(
         pos.y = fminf(pos.y, bounds.max.y);
         pos.z = fminf(pos.z, bounds.max.z);
         
-        vertex_values[vz][vy][vx] = model->evaluate(pos.x, pos.y, pos.z, time);
+        vertex_values[vz][vy][vx] = model->evaluate(make_float4(pos.x, pos.y, pos.z, time));
     }
     
     __syncthreads();
@@ -105,7 +105,7 @@ __global__ void computeMacrocellGridKernel(
         global_cz * cellSize.z
     );
     float3 center = cell_min + cellSize * 0.5f;
-    float center_val = model->evaluate(center.x, center.y, center.z, time);
+    float center_val = model->evaluate(make_float4(center.x, center.y, center.z, time));
     
     // Compute min/max
     float min_val = corners[0];

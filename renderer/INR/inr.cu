@@ -38,13 +38,13 @@ namespace cuda_kernels {
  * @param coordinate Input coordinate (x, y, z, t)
  * @param result Output value pointer
  */
-__global__ void evaluate_single_kernel(
+__global__ void evaluate_kernel(
     const neural::FCNNModelDevice* model,
     float4 coordinate,
     float* result)
 {
     if (threadIdx.x == 0) {
-        *result = model->evaluate(coordinate.x, coordinate.y, coordinate.z, coordinate.w);
+        *result = model->evaluate(coordinate);
     }
 }
 
@@ -55,7 +55,7 @@ __global__ void evaluate_single_kernel(
  * @param count Number of coordinates
  * @param results Output array of evaluated values
  */
-__global__ void evaluate_batch_kernel(
+__global__ void evaluate_kernel(
     const neural::FCNNModelDevice* model,
     const float4* coordinates,
     size_t count,
@@ -63,8 +63,7 @@ __global__ void evaluate_batch_kernel(
 {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < count) {
-        float4 coord = coordinates[idx];
-        results[idx] = model->evaluate(coord.x, coord.y, coord.z, coord.w);
+        results[idx] = model->evaluate(coordinates[idx]);
     }
 }
 
@@ -197,7 +196,7 @@ bool FCNNModel::initialize() {
     return device_model_ != nullptr;
 }
 
-float FCNNModel::evaluate(float x, float y, float z, float t) const {
+float FCNNModel::evaluate(float4 coords) const {
     if (!isReady()) {
         std::cerr << "Model not ready for inference" << std::endl;
         return 0.0f;
@@ -208,9 +207,9 @@ float FCNNModel::evaluate(float x, float y, float z, float t) const {
     cudaMalloc(&d_result, sizeof(float));
     
     // Launch kernel
-    cuda_kernels::evaluate_single_kernel<<<1, 1>>>(
+    cuda_kernels::evaluate_kernel<<<1, 1>>>(
         reinterpret_cast<const neural::FCNNModelDevice*>(device_model_),
-        make_float4(x, y, z, t),
+        coords,
         d_result);
     
     // Copy result back to host
@@ -221,7 +220,7 @@ float FCNNModel::evaluate(float x, float y, float z, float t) const {
     return result;
 }
 
-float* FCNNModel::evaluateBatch(const float4* d_coordinates, size_t count) const {
+float* FCNNModel::evaluate(const float4* d_coordinates, size_t count) const {
     if (!isReady()) {
         std::cerr << "Model not ready for inference" << std::endl;
         return nullptr;
@@ -234,7 +233,7 @@ float* FCNNModel::evaluateBatch(const float4* d_coordinates, size_t count) const
     // Launch batch kernel
     int blockSize = 256;
     int gridSize = (count + blockSize - 1) / blockSize;
-    cuda_kernels::evaluate_batch_kernel<<<gridSize, blockSize>>>(
+    cuda_kernels::evaluate_kernel<<<gridSize, blockSize>>>(
         reinterpret_cast<const neural::FCNNModelDevice*>(device_model_),
         d_coordinates,
         count,

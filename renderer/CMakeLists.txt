@@ -98,7 +98,6 @@ add_executable(viewer
     gpuVariable.h
     launchParameters.h
     INR/inr.h
-    INR/inr.cpp
     INR/inr.cu
     INR/fcnn_model.cuh
     mathHelpers.h
@@ -144,7 +143,6 @@ endif()
 # Test executable for batching correctness and performance
 add_executable(test_batching
     INR/inr.h
-    INR/inr.cpp
     INR/inr.cu
     INR/fcnn_model.cuh
     mathHelpers.h
