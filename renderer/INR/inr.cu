@@ -30,44 +30,9 @@ struct LayerData {
  * @return Pointer to FCNNModelDevice on GPU, or nullptr on error
  */
 namespace INR {
-namespace cuda_kernels {
-
-/**
- * GPU kernel for single INR evaluation
- * @param model Pointer to device FCNNModelDevice
- * @param coordinate Input coordinate (x, y, z, t)
- * @param result Output value pointer
- */
-__global__ void evaluate_kernel(
-    const neural::FCNNModelDevice* model,
-    float4 coordinate,
-    float* result)
-{
-    if (threadIdx.x == 0) {
-        *result = model->evaluate(coordinate);
-    }
-}
-
-/**
- * GPU kernel for batch INR evaluation
- * @param model Pointer to device FCNNModelDevice
- * @param coordinates Array of input coordinates (x, y, z, t)
- * @param count Number of coordinates
- * @param results Output array of evaluated values
- */
-__global__ void evaluate_kernel(
-    const neural::FCNNModelDevice* model,
-    const float4* coordinates,
-    size_t count,
-    float* results)
-{
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) {
-        results[idx] = model->evaluate(coordinates[idx]);
-    }
-}
-
-} // namespace cuda_kernels
+// NOTE: Host-side evaluate kernels removed - all INR evaluation happens
+// directly in GPU rendering kernels (renderer.cu, macrocellGrid.cu) via
+// FCNNModelDevice::evaluate() called through launchParams.inrModel.
 
 /**
  * Load weights from binary file to GPU device memory
@@ -197,56 +162,21 @@ bool FCNNModel::initialize() {
 }
 
 float FCNNModel::evaluate(float4 coords) const {
-    if (!isReady()) {
-        std::cerr << "Model not ready for inference" << std::endl;
-        return 0.0f;
-    }
-    
-    // Allocate output on device
-    float* d_result;
-    cudaMalloc(&d_result, sizeof(float));
-    
-    // Launch kernel
-    cuda_kernels::evaluate_kernel<<<1, 1>>>(
-        reinterpret_cast<const neural::FCNNModelDevice*>(device_model_),
-        coords,
-        d_result);
-    
-    // Copy result back to host
-    float result = 0.0f;
-    cudaMemcpy(&result, d_result, sizeof(float), cudaMemcpyDeviceToHost);
-    cudaFree(d_result);
-    
-    return result;
+    // NOTE: This host-side method is NOT used during rendering.
+    // All INR evaluation happens directly on GPU through device kernels
+    // that call FCNNModelDevice::evaluate() via launchParams.inrModel.
+    // This is only here to satisfy the interface - consider removing from interface.
+    (void)coords;
+    return 0.0f;
 }
 
 float* FCNNModel::evaluate(const float4* d_coordinates, size_t count) const {
-    if (!isReady()) {
-        std::cerr << "Model not ready for inference" << std::endl;
-        return nullptr;
-    }
-    
-    // Allocate output on device
-    float* d_results;
-    cudaMalloc(&d_results, count * sizeof(float));
-    
-    // Launch batch kernel
-    int blockSize = 256;
-    int gridSize = (count + blockSize - 1) / blockSize;
-    cuda_kernels::evaluate_kernel<<<gridSize, blockSize>>>(
-        reinterpret_cast<const neural::FCNNModelDevice*>(device_model_),
-        d_coordinates,
-        count,
-        d_results);
-    
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        std::cerr << "CUDA kernel error: " << cudaGetErrorString(err) << std::endl;
-        cudaFree(d_results);
-        return nullptr;
-    }
-    
-    return d_results;
+    // NOTE: This host-side method is NOT used during rendering.
+    // All INR evaluation happens directly on GPU through device kernels.
+    // This is only here to satisfy the interface - consider removing from interface.
+    (void)d_coordinates;
+    (void)count;
+    return nullptr;
 }
 
 std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath, AABox<float3> bbox) {
