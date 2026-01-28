@@ -5,6 +5,7 @@
 #include <string>
 #include "camera.h"
 #include "mathHelpers.h"
+#include "INR/inr.h"
 #include <vector_types.h>
 #include <vector_functions.h>
 
@@ -104,7 +105,10 @@ public:
     // timeRange: min/max time values for grids distribution (e.g., -0.5 to 1.0)
     void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange);
     
-    // Load INR model weights to GPU
+    // Set INR model (transfers ownership to renderer)
+    void setINRModel(std::unique_ptr<INR::INRModelBase> model);
+    
+    // Load INR model weights to GPU (deprecated - use setINRModel for new code)
     void loadINRModel(const std::string& weightsPath);
     
     // Transfer function methods

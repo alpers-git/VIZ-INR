@@ -1,7 +1,7 @@
 #include "renderer.h"
 #include "launchParameters.h"
 #include "transferFunction.h"
-#include "inr.h"
+#include "INR/inr.h"
 #include "wavefrontTracker.h"
 #include <cuda_runtime.h>
 #include <iostream>
@@ -14,10 +14,6 @@
 // Forward declaration of MacrocellGrid (defined in macrocellGrid.cuh, compiled in macrocellGrid.cu)
 struct MacrocellGrid;
 
-// External C functions from inr_loader.cu
-extern "C" void* load_inr_weights_to_gpu(const char* weights_path);
-extern "C" void free_inr_model(void* model_ptr);
-
 // External C functions from macrocellGrid.cu
 extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid);
 extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
@@ -25,11 +21,6 @@ extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsM
 extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
 extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time);
 extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
-
-// Forward declaration for neural model
-namespace neural {
-    struct FCNNModelDevice;
-}
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -62,6 +53,9 @@ struct Renderer::Impl {
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
+    
+    // INR model (managed via interface)
+    std::unique_ptr<INR::INRModelBase> inrModel;
     
     // Single source of truth for all launch parameters
     LaunchParameters launchParams;
@@ -671,18 +665,49 @@ MemoryStats Renderer::getMemoryStats() const {
     return stats;
 }
 
-void Renderer::loadINRModel(const std::string& weightsPath) {
-    std::cout << "Loading INR model weights from: " << weightsPath << std::endl;
-    
-    // Call CUDA helper function to load weights
-    void* d_model = load_inr_weights_to_gpu(weightsPath.c_str());
-    if (!d_model) {
-        throw std::runtime_error("Failed to load INR model weights");
+void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
+    if (!model) {
+        throw std::runtime_error("Cannot set null INR model");
     }
     
-    // Store device pointer in launch parameters
-    pimpl_->launchParams.inrModel = reinterpret_cast<void*>(d_model);
+    // Ensure the model is initialized
+    if (!model->isReady()) {
+        if (!model->initialize()) {
+            throw std::runtime_error("Failed to initialize INR model");
+        }
+    }
+    
+    // Store the model
+    pimpl_->inrModel = std::move(model);
+    
+    // Get the device pointer from the interface
+    void* d_model = pimpl_->inrModel->getDeviceModel();
+    if (!d_model) {
+        throw std::runtime_error("INR model device pointer is null after initialization");
+    }
+    
+    // Store device pointer in launch parameters for GPU kernels
+    pimpl_->launchParams.inrModel = d_model;
+    
+    std::cout << "INR model set: " << pimpl_->inrModel->getModelInfo() << std::endl;
     
     // Initialize macrocell grid with the loaded model
     pimpl_->initializeMacrocellGrid(d_model);
+}
+
+void Renderer::loadINRModel(const std::string& weightsPath) {
+    std::cout << "Loading INR model weights from: " << weightsPath << std::endl;
+    
+    // Get bounds from device to create the model with proper bounding box
+    AABox<float3> h_bounds;
+    CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
+    
+    // Create and initialize the INR model using the interface
+    auto model = INR::createINRModel(weightsPath, h_bounds);
+    if (!model) {
+        throw std::runtime_error("Failed to create INR model from: " + weightsPath);
+    }
+    
+    // Use the new interface method
+    setINRModel(std::move(model));
 }

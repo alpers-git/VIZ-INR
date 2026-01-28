@@ -97,9 +97,10 @@ add_executable(viewer
     glfwHandler.cpp
     gpuVariable.h
     launchParameters.h
-    inr.h
-    inr.cpp
-    inr.cu
+    INR/inr.h
+    INR/inr.cpp
+    INR/inr.cu
+    INR/fcnn_model.cuh
     mathHelpers.h
     transferFunction.h
     transferFunction.cpp
@@ -142,8 +143,10 @@ endif()
 
 # Test executable for batching correctness and performance
 add_executable(test_batching
-    inr.h
-    inr.cpp
+    INR/inr.h
+    INR/inr.cpp
+    INR/inr.cu
+    INR/fcnn_model.cuh
     mathHelpers.h
     testBatching.cpp)
 target_include_directories(test_batching PRIVATE 
@@ -151,6 +154,11 @@ target_include_directories(test_batching PRIVATE
 )
 target_link_libraries(test_batching PRIVATE 
     argparse
+    ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
+)
+
+set_target_properties(test_batching PROPERTIES
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
 
 if (OpenMP_CXX_FOUND)

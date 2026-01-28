@@ -19,7 +19,7 @@
 #endif
 
 #include "glfwHandler.h"
-#include "inr.h"
+#include "INR/inr.h"
 #include "renderer.h"
 
 // ImGui includes
@@ -120,6 +120,8 @@ private:
     AABox<float3> inrBoundingBox;
     // Temporal range for time slider
     float2 temporalRange = {-0.5f, 1.0f};
+    // INR model (stored here until passed to renderer)
+    std::unique_ptr<INR::INRModelBase> inrModel;
 };
 
 void Viewer::AddArguments()
@@ -189,7 +191,6 @@ Viewer::Viewer(int argc, char *argv[])
     }
 
     std::string inr_path = program->get<std::string>("--inr");
-    std::unique_ptr<INR::INRModelBase> model;
     auto bounds = program->get<std::vector<float>>("--bounds");
     
     // Create bounding box from command line arguments
@@ -203,15 +204,15 @@ Viewer::Viewer(int argc, char *argv[])
         // File is valid and open, we can proceed with model creation
         // The actual file reading will be done by the INR model loader
         std::cout << "Loading INR model: " << inr_path << std::endl;
-        model = INR::createINRModel(inr_path, inrBoundingBox);
+        inrModel = INR::createINRModel(inr_path, inrBoundingBox);
         
-        // Initialize the model for GPU operations
-        if (model && model->initialize(INR::INRModelBase::ExecutionMode::GPU)) {
-            std::cout << "\n" << model->getModelInfo() << std::endl;
+        // Initialize the model - loads weights from file to GPU
+        if (inrModel && inrModel->initialize()) {
+            std::cout << "\n" << inrModel->getModelInfo() << std::endl;
         }
     });
 
-    if (!fileProcessed || !model || !model->isReady()) {
+    if (!fileProcessed || !inrModel || !inrModel->isReady()) {
         std::cerr << "Failed to create or initialize INR model" << std::endl;
         exit(1);
     }
@@ -288,15 +289,12 @@ void Viewer::Run()
     renderer->backgroundColor = make_float3(bgColor[0], bgColor[1], bgColor[2]);
     renderer->dt = program->get<float>("-dt");
     
-    // Load INR model weights to GPU
-    std::string inr_path = program->get<std::string>("--inr");
-    std::string weights_path;
-    if (inr_path.substr(inr_path.length() - 4) == ".pth") {
-        weights_path = inr_path.substr(0, inr_path.length() - 4) + "_weights.bin";
-    } else {
-        weights_path = inr_path;
+    // Transfer ownership of the INR model to the renderer
+    if (!inrModel) {
+        std::cerr << "Error: INR model was not properly initialized" << std::endl;
+        exit(1);
     }
-    renderer->loadINRModel(weights_path);
+    renderer->setINRModel(std::move(inrModel));
     
     // Set camera parameters from command line if provided
     if (auto cameraArgs = program->present<std::vector<float>>("--camera")) {

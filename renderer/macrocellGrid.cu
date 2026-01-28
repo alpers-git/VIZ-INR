@@ -325,7 +325,7 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
 /**
  * @brief Compute a single grid slice at the specified time
  */
-void MacrocellGrid::computeGridForTime(float2* output, neural::FCNNModelDevice* model, float time) {
+void MacrocellGrid::computeGridForTime(float2* output, void* model, float time) {
     if (!output || !model) {
         printf("ERROR: Output buffer or model is null\n");
         return;
@@ -338,8 +338,11 @@ void MacrocellGrid::computeGridForTime(float2* output, neural::FCNNModelDevice* 
         (dims.z + 3) / 4
     );
     
+    // Template instantiation for FCNNModelDevice
+    // When adding new model types, add dispatch here based on model type
     computeMacrocellGridKernel<<<grid_size, block_size>>>(
-        output, dims, bounds, cellSize, model, time
+        output, dims, bounds, cellSize, 
+        reinterpret_cast<neural::FCNNModelDevice*>(model), time
     );
     
     cudaError_t err = cudaDeviceSynchronize();
@@ -351,7 +354,7 @@ void MacrocellGrid::computeGridForTime(float2* output, neural::FCNNModelDevice* 
 /**
  * @brief Compute all grids based on configuration
  */
-void MacrocellGrid::computeGrids(neural::FCNNModelDevice* model) {
+void MacrocellGrid::computeGrids(void* model) {
     if (!d_minmax || !model) {
         printf("ERROR: Grid not allocated or model is null\n");
         return;

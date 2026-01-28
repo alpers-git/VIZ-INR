@@ -81,11 +81,13 @@ __device__ float length_f3(float3 v)
 /**
  * @brief Ray Marcher Strategy
  * Traditional front-to-back ray marching with uniform stepping
+ * @tparam INRModel Device-side INR model type (must have evaluate(x,y,z,t) method)
  */
+template<typename INRModel>
 __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
 {
     // Cache model pointer (done once per ray)
-    neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+    INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     
     float t = range.x;
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -136,7 +138,10 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
  * 5. To convert back: world_t = range.x + t_dda * world_per_grid
  * 6. World position: world_pos = ray.origin + world_t * ray.direction
  * 7. INR input: norm_pos = (world_pos - bounds.min) / (bounds.max - bounds.min)
+ * 
+ * @tparam INRModel Device-side INR model type (must have evaluate(x,y,z,t) method)
  */
+template<typename INRModel>
 __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
@@ -144,7 +149,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
 
     // Cache frequently accessed values in registers
     const MacrocellGrid& grid = *grid_ptr;
-    const neural::FCNNModelDevice* __restrict__ model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     const float3 bounds_min = grid.bounds.min;
     const float3 bounds_max = grid.bounds.max;
     const uint3 dims = grid.dims;
@@ -341,10 +346,13 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
 
 /**
  * @brief Compile-time strategy dispatch kernel
- * Template parameter determines which strategy function is called
+ * Template parameters determine which strategy function and INR model type are used
  * Zero runtime overhead - functions are inlined at compile time
+ * 
+ * @tparam Strategy Rendering strategy (ray marching, delta tracking, etc.)
+ * @tparam INRModel Device-side INR model type (must have evaluate(x,y,z,t) method)
  */
-template<RenderStrategy Strategy>
+template<RenderStrategy Strategy, typename INRModel>
 __global__ void render_kernel(unsigned char *framebuffer, int width, int height, MacrocellGrid* macrocellGrid = nullptr)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -387,10 +395,10 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
         // COMPILE-TIME STRATEGY DISPATCH - No runtime branching!
         float4 volume_color;
         if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
-            volume_color = ray_march(ray, dt, make_float2(t_near, t_far));
+            volume_color = ray_march<INRModel>(ray, dt, make_float2(t_near, t_far));
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-            volume_color = delta_tracking(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
+            volume_color = delta_tracking<INRModel>(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
         }
         else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
             volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
@@ -481,17 +489,18 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     RenderStrategy strat = static_cast<RenderStrategy>(strategy);
     
     // Template specialization occurs at compile time
-    // Only the selected kernel is compiled into the binary
+    // CPU-side dispatch for both strategy AND model type
+    // Currently only FCNN model is supported; add more model types here as needed
     if (strat == RenderStrategy::RAY_MARCHER) {
-        render_kernel<RenderStrategy::RAY_MARCHER>
+        render_kernel<RenderStrategy::RAY_MARCHER, neural::FCNNModelDevice>
             <<<grid_size, block_size>>>(framebuffer, width, height, nullptr);
     }
     else if (strat == RenderStrategy::DELTA_TRACKER) {
-        render_kernel<RenderStrategy::DELTA_TRACKER>
+        render_kernel<RenderStrategy::DELTA_TRACKER, neural::FCNNModelDevice>
             <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
     else if (strat == RenderStrategy::MAJORANT_VISUALIZER) {
-        render_kernel<RenderStrategy::MAJORANT_VISUALIZER>
+        render_kernel<RenderStrategy::MAJORANT_VISUALIZER, neural::FCNNModelDevice>
             <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
     }
 
@@ -767,7 +776,9 @@ __global__ void batched_traverse_kernel(
 
 /**
  * @brief Stage 2: Batch INR evaluation - writes results directly to ray state
+ * @tparam INRModel Device-side INR model type (must have evaluate(x,y,z,t) method)
  */
+template<typename INRModel>
 __global__ void batched_inr_evaluate_kernel(
     float4* sample_coords,
     int* sample_ray_indices,
@@ -779,8 +790,8 @@ __global__ void batched_inr_evaluate_kernel(
     if (idx >= sample_count)
         return;
     
-    // Get the INR model
-    neural::FCNNModelDevice* model = reinterpret_cast<neural::FCNNModelDevice*>(launchParams.inrModel);
+    // Get the INR model using template type
+    INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     
     // Get sample coordinates
     float4 coord = sample_coords[idx];
@@ -900,7 +911,9 @@ extern "C" void launch_wavefront_inr_evaluate(
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
-    batched_inr_evaluate_kernel<<<grid_size, block_size>>>(
+    // CPU-side dispatch for model type - currently only FCNN supported
+    // Add more model types here as needed
+    batched_inr_evaluate_kernel<neural::FCNNModelDevice><<<grid_size, block_size>>>(
         sample_coords, sample_ray_indices, ray_states, sample_count
     );
 }

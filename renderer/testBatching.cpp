@@ -3,7 +3,7 @@
 #include <random>
 #include <chrono>
 #include <string>
-#include "inr.h"
+#include "INR/inr.h"
 
 // Simple CLI: test_batching --inr <path> --num 100000 --seed 42
 int main(int argc, char** argv) {
@@ -28,13 +28,12 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to create INR model" << std::endl;
         return 1;
     }
-    if (!model->initialize(INR::INRModelBase::ExecutionMode::GPU) || !model->isReady()) {
+    if (!model->initialize() || !model->isReady()) {
         std::cerr << "Model initialization failed" << std::endl;
         return 1;
     }
 
-    // Note: CPU evaluation is no longer supported. This test is for GPU operations only.
-    // The model has been loaded and is ready for GPU-side evaluation in kernels.
+    // Note: CPU evaluation is no longer supported. GPU-based evaluation only.
     std::cout << "Model initialized for GPU processing." << std::endl;
     std::cout << model->getModelInfo() << std::endl;
     return 0;
