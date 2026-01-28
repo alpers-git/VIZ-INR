@@ -75,60 +75,145 @@ enum class RenderStrategy : int {
 };
 
 //=============================================================================
-// RENDERER CLASS
+// RENDERER BASE CLASS (Type-Erased Interface)
 //=============================================================================
 
-class Renderer {
+/**
+ * @brief Abstract base class for renderers
+ * 
+ * Provides a type-erased interface that the viewer uses. Concrete implementations
+ * are templated on RenderStrategy and INRModel type, enabling compile-time
+ * polymorphism for GPU kernels while maintaining a uniform host-side API.
+ * 
+ * Design Pattern: "Branch Once at Startup"
+ * - Runtime parameters (strategy, model type) determine which concrete class is created
+ * - All subsequent render() calls use branchless, template-specialized GPU code
+ */
+class RendererBase {
 public:
-    Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale = 1.0f);
-    ~Renderer();
-    
-    RenderStrategy getStrategy() const { return strategy_; }
+    virtual ~RendererBase() = default;
 
-    void render();
-    void* getFramebuffer() const;
-
-    uint2 getViewPortResolution() const { return viewPortResolution; }
-    uint2 getFrameResolution() const { return frameResolution; }
-
-    void setViewPortResolution(uint2 newRes);
-    void setFrameResolution(uint2 newRes);
+    // Core rendering interface
+    virtual void render() = 0;
+    virtual void* getFramebuffer() const = 0;
     
-    // Set the INR bounding box for rendering
-    void setINRBounds(const AABox<float3>& bounds);
+    // Resolution management
+    virtual uint2 getViewPortResolution() const = 0;
+    virtual uint2 getFrameResolution() const = 0;
+    virtual void setViewPortResolution(uint2 newRes) = 0;
+    virtual void setFrameResolution(uint2 newRes) = 0;
     
-    // Set macrocell grid dimensions
-    void setMacrocellGridDimensions(uint3 gridDims);
+    // INR and scene setup
+    virtual void setINRBounds(const AABox<float3>& bounds) = 0;
+    virtual void setMacrocellGridDimensions(uint3 gridDims) = 0;
+    virtual void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange) = 0;
+    virtual void setINRModel(std::unique_ptr<INR::INRModelBase> model) = 0;
+    virtual void loadINRModel(const std::string& weightsPath) = 0;
     
-    // Set temporal macrocell grid parameters
-    // numGrids: number of temporal grids (0 = disabled, builds only timestep 0)
-    // timeRange: min/max time values for grids distribution (e.g., -0.5 to 1.0)
-    void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange);
-    
-    // Set INR model (transfers ownership to renderer)
-    void setINRModel(std::unique_ptr<INR::INRModelBase> model);
-    
-    // Load INR model weights to GPU (deprecated - use setINRModel for new code)
-    void loadINRModel(const std::string& weightsPath);
-    
-    // Transfer function methods
-    void SetTFColormap(const std::vector<float4>& colormap);
-    void SetTFOpacityScale(float opacityScale);
-    void SetTFRange(float2 range);
+    // Transfer function
+    virtual void SetTFColormap(const std::vector<float4>& colormap) = 0;
+    virtual void SetTFOpacityScale(float opacityScale) = 0;
+    virtual void SetTFRange(float2 range) = 0;
     
     // Accumulation control
-    void setEnableAccumulation(bool enable);
-    void resetAccumulation();
-
-    float getAvgFrameTime() const;
+    virtual void setEnableAccumulation(bool enable) = 0;
+    virtual void resetAccumulation() = 0;
     
-    // Get GPU memory statistics
-    MemoryStats getMemoryStats() const;
+    // Stats and info
+    virtual float getAvgFrameTime() const = 0;
+    virtual MemoryStats getMemoryStats() const = 0;
+    virtual RenderStrategy getStrategy() const = 0;
+    virtual INR::ModelType getModelType() const = 0;
+    
+    // Camera access (derived classes expose this)
+    virtual Camera& getCamera() = 0;
+    virtual const Camera& getCamera() const = 0;
+    
+    // Rendering parameters access
+    virtual float& getDt() = 0;
+    virtual float3& getBackgroundColor() = 0;
+    virtual float& getTimeStep() = 0;
+};
 
+//=============================================================================
+// RENDERER FACTORY
+//=============================================================================
+
+/**
+ * @brief Factory function to create appropriate renderer based on runtime parameters
+ * 
+ * This is the only place where runtime branching occurs for strategy/model selection.
+ * Once created, all rendering operations are branchless template-specialized code.
+ * 
+ * @param strategy Rendering strategy selected by user
+ * @param modelType INR model type (determined from loaded model)
+ * @param viewPortResolution Display resolution
+ * @param renderScale Internal render scale factor
+ * @return Unique pointer to concrete RendererBase implementation
+ */
+std::unique_ptr<RendererBase> createRenderer(
+    RenderStrategy strategy,
+    INR::ModelType modelType,
+    uint2 viewPortResolution,
+    float renderScale = 1.0f);
+
+//=============================================================================
+// BACKWARD COMPATIBILITY - Legacy Renderer class
+//=============================================================================
+
+/**
+ * @brief Legacy Renderer class for backward compatibility
+ * 
+ * @deprecated Use createRenderer() factory instead for new code
+ * 
+ * This class wraps the new templated implementation but uses runtime dispatch.
+ * It exists to maintain API compatibility with existing code.
+ */
+class Renderer : public RendererBase {
+public:
+    Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale = 1.0f);
+    ~Renderer() override;
+    
+    RenderStrategy getStrategy() const override { return strategy_; }
+    INR::ModelType getModelType() const override;
+
+    void render() override;
+    void* getFramebuffer() const override;
+
+    uint2 getViewPortResolution() const override { return viewPortResolution; }
+    uint2 getFrameResolution() const override { return frameResolution; }
+
+    void setViewPortResolution(uint2 newRes) override;
+    void setFrameResolution(uint2 newRes) override;
+    
+    void setINRBounds(const AABox<float3>& bounds) override;
+    void setMacrocellGridDimensions(uint3 gridDims) override;
+    void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange) override;
+    void setINRModel(std::unique_ptr<INR::INRModelBase> model) override;
+    void loadINRModel(const std::string& weightsPath) override;
+    
+    void SetTFColormap(const std::vector<float4>& colormap) override;
+    void SetTFOpacityScale(float opacityScale) override;
+    void SetTFRange(float2 range) override;
+    
+    void setEnableAccumulation(bool enable) override;
+    void resetAccumulation() override;
+
+    float getAvgFrameTime() const override;
+    MemoryStats getMemoryStats() const override;
+    
+    // Camera and parameter access (maintaining backward compatibility)
+    Camera& getCamera() override { return camera; }
+    const Camera& getCamera() const override { return camera; }
+    float& getDt() override { return dt; }
+    float3& getBackgroundColor() override { return backgroundColor; }
+    float& getTimeStep() override { return timeStep; }
+
+    // Public members for backward compatibility
     Camera camera;
-    float dt = 0.5f;  // Ray marching step size
-    float3 backgroundColor = make_float3(0.0f, 0.0f, 0.0f);  // Scene background color (normalized RGB 0-1)
-    float timeStep = 0.0f;  // Time step parameter (0-180 degrees)
+    float dt = 0.5f;
+    float3 backgroundColor = make_float3(0.0f, 0.0f, 0.0f);
+    float timeStep = 0.0f;
 
 private:
     void resizeFramebuffers();
@@ -139,7 +224,6 @@ private:
     uint2 frameResolution;
     float avgFrameTimeMs = 0.0f;
     
-    // Forward declaration for CUDA implementation
     struct Impl;
     std::unique_ptr<Impl> pimpl_;
 };

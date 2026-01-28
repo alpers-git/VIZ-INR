@@ -34,7 +34,7 @@ extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction*
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, MacrocellGrid* macrocellGrid = nullptr);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr);
 extern "C" void upload_launch_params(const LaunchParameters* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
@@ -399,11 +399,13 @@ void Renderer::render() {
         }
         
         // Launch wavefront tracking pipeline
+        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
         launch_wavefront_tracking(
             pimpl_->d_render_framebuffer,
             frameResolution.x, frameResolution.y,
             pimpl_->launchParams.macrocellGrid,
-            pimpl_->wavefrontBuffers
+            pimpl_->wavefrontBuffers,
+            modelType
         );
     }
     else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MAJORANT_VISUALIZER) 
@@ -412,12 +414,15 @@ void Renderer::render() {
         pimpl_->updateMacrocellMajorants();
         
         // Launch CUDA rendering kernel with macrocell visualization
+        // Get model type from INR model interface
+        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                         static_cast<int>(strategy_), pimpl_->launchParams.macrocellGrid);
+                         static_cast<int>(strategy_), modelType, pimpl_->launchParams.macrocellGrid);
     } else {
         // Launch normal CUDA rendering kernel
+        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
         launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                         static_cast<int>(strategy_), nullptr);
+                         static_cast<int>(strategy_), modelType, nullptr);
     }
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<float, std::milli> duration = end - start;
@@ -710,4 +715,35 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     
     // Use the new interface method
     setINRModel(std::move(model));
+}
+
+INR::ModelType Renderer::getModelType() const {
+    if (pimpl_->inrModel) {
+        return pimpl_->inrModel->getModelType();
+    }
+    return INR::ModelType::FCNN;  // Default
+}
+
+//=============================================================================
+// RENDERER FACTORY IMPLEMENTATION
+//=============================================================================
+
+std::unique_ptr<RendererBase> createRenderer(
+    RenderStrategy strategy,
+    INR::ModelType modelType,
+    uint2 viewPortResolution,
+    float renderScale)
+{
+    // Runtime dispatch - this is the ONLY place branching happens
+    // All subsequent render() calls are branchless
+    
+    // For now, only FCNN model is supported
+    // When adding new model types, expand this switch
+    if (modelType != INR::ModelType::FCNN) {
+        std::cerr << "Warning: Only FCNN model type is currently supported, using FCNN" << std::endl;
+    }
+    
+    // Create the legacy Renderer which handles all strategies
+    // In the future, this could be expanded to create fully templated renderers
+    return std::make_unique<Renderer>(strategy, viewPortResolution, renderScale);
 }

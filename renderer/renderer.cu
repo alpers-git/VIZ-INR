@@ -476,11 +476,13 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 //=============================================================================
 
 /**
- * @brief Dispatch kernel based on strategy
+ * @brief Dispatch kernel based on strategy and model type
  * CPU-side dispatch happens once per frame, not per pixel
- * Template instantiation determined at compile time for all strategies
+ * Template instantiation determined at compile time for all strategy/model combinations
+ * 
+ * @param modelType INR model type (0 = FCNN, add more as needed)
  */
-extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy, MacrocellGrid* macrocellGrid = nullptr)
+extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int height, int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
@@ -490,19 +492,31 @@ extern "C" void launch_render_2D(unsigned char *framebuffer, int width, int heig
     
     // Template specialization occurs at compile time
     // CPU-side dispatch for both strategy AND model type
-    // Currently only FCNN model is supported; add more model types here as needed
+    // Macro to reduce code duplication for model type dispatch
+    #define DISPATCH_RENDER_KERNEL(Strategy, Grid) \
+        switch (modelType) { \
+            case 0: /* FCNN */ \
+                render_kernel<Strategy, neural::FCNNModelDevice> \
+                    <<<grid_size, block_size>>>(framebuffer, width, height, Grid); \
+                break; \
+            /* Add more model types here: */ \
+            /* case 1: render_kernel<Strategy, neural::TriplaneModelDevice><<<...>>>; break; */ \
+            default: \
+                printf("Unknown model type: %d\n", modelType); \
+                break; \
+        }
+    
     if (strat == RenderStrategy::RAY_MARCHER) {
-        render_kernel<RenderStrategy::RAY_MARCHER, neural::FCNNModelDevice>
-            <<<grid_size, block_size>>>(framebuffer, width, height, nullptr);
+        DISPATCH_RENDER_KERNEL(RenderStrategy::RAY_MARCHER, nullptr)
     }
     else if (strat == RenderStrategy::DELTA_TRACKER) {
-        render_kernel<RenderStrategy::DELTA_TRACKER, neural::FCNNModelDevice>
-            <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
+        DISPATCH_RENDER_KERNEL(RenderStrategy::DELTA_TRACKER, macrocellGrid)
     }
     else if (strat == RenderStrategy::MAJORANT_VISUALIZER) {
-        render_kernel<RenderStrategy::MAJORANT_VISUALIZER, neural::FCNNModelDevice>
-            <<<grid_size, block_size>>>(framebuffer, width, height, macrocellGrid);
+        DISPATCH_RENDER_KERNEL(RenderStrategy::MAJORANT_VISUALIZER, macrocellGrid)
     }
+    
+    #undef DISPATCH_RENDER_KERNEL
 
     // Synchronize and check for errors
     cudaError_t err = cudaDeviceSynchronize();
@@ -904,18 +918,30 @@ extern "C" void launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
-    int sample_count)
+    int sample_count,
+    int modelType)
 {
     if (sample_count <= 0) return;
     
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
-    // CPU-side dispatch for model type - currently only FCNN supported
-    // Add more model types here as needed
-    batched_inr_evaluate_kernel<neural::FCNNModelDevice><<<grid_size, block_size>>>(
-        sample_coords, sample_ray_indices, ray_states, sample_count
-    );
+    // CPU-side dispatch for model type
+    switch (modelType) {
+        case 0: // FCNN
+            batched_inr_evaluate_kernel<neural::FCNNModelDevice><<<grid_size, block_size>>>(
+                sample_coords, sample_ray_indices, ray_states, sample_count
+            );
+            break;
+        /* Add more model types here:
+        case 1: // Triplane
+            batched_inr_evaluate_kernel<neural::TriplaneModelDevice><<<...>>>;
+            break;
+        */
+        default:
+            printf("Unknown model type in wavefront INR evaluate: %d\n", modelType);
+            break;
+    }
 }
 
 extern "C" void launch_wavefront_finalize(
