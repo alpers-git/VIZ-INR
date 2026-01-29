@@ -93,24 +93,13 @@ target_compile_definitions(imtfn PUBLIC
 #----------------------------------------------#
 
 add_executable(viewer
-    camera.h
     glfwHandler.cpp
-    gpuVariable.h
-    launchParameters.h
-    INR/inr.h
-    INR/inr.cu
-    INR/fcnn_model.cuh
-    mathHelpers.h
-    transferFunction.h
     transferFunction.cpp
-    renderStrategy.h
-    renderer.h
+    INR/inr.cu
     renderer.cpp
     renderer.cu
-    macrocellGrid.cuh
+    renderer_factory.cu
     macrocellGrid.cu
-    wavefrontTracker.h
-    wavefrontTracker.cuh
     wavefrontTracker.cu
     viewer.cpp)
 

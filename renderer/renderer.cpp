@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "renderer_pipeline.h"
 #include "launchParameters.h"
 #include "transferFunction.h"
 #include "INR/inr.h"
@@ -10,9 +11,15 @@
 #include <fstream>
 #include <chrono>
 #include <ctime>
+#include <memory>
 
-// Forward declaration of MacrocellGrid (defined in macrocellGrid.cuh, compiled in macrocellGrid.cu)
+// Forward declarations
 struct MacrocellGrid;
+
+// Factory function (defined in renderer_factory.cu)
+std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
+    RenderStrategy strategy, INR::ModelType modelType);
+const char* renderStrategyToString(RenderStrategy strategy);
 
 // External C functions from macrocellGrid.cu
 extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid);
@@ -43,6 +50,9 @@ extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int w
                                                MacrocellGrid* grid);
 
 struct Renderer::Impl {
+    // CRTP Pipeline (created via factory based on strategy/model type)
+    std::unique_ptr<renderer::pipeline::RenderPipelineBase> pipeline;
+    
     // Device global memory pointers
     unsigned char* d_render_framebuffer;    // Internal rendering framebuffer (device)
     unsigned char* d_display_framebuffer;   // Scaled framebuffer for display (device)
@@ -387,43 +397,53 @@ void Renderer::render() {
     // Upload launch parameters to constant memory
     upload_launch_params(&pimpl_->launchParams);
     
-     auto start = std::chrono::high_resolution_clock::now();
-    // Render or visualize based on strategy
-    if (strategy_ == RenderStrategy::WAVEFRONT_TRACKER && pimpl_->launchParams.macrocellGrid) {
-        // Update majorants if transfer function changed
+    auto start = std::chrono::high_resolution_clock::now();
+    
+    // Update majorants if transfer function changed (for strategies that use macrocells)
+    if ((strategy_ == RenderStrategy::DELTA_TRACKER || 
+         strategy_ == RenderStrategy::MAJORANT_VISUALIZER ||
+         strategy_ == RenderStrategy::WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
         pimpl_->updateMacrocellMajorants();
-        
-        // Reset wavefront buffers for new frame
-        if (pimpl_->wavefrontBuffers) {
-            pimpl_->wavefrontBuffers->resetForNewFrame();
+    }
+    
+    // Create pipeline on first render (after INR model is loaded)
+    if (!pimpl_->pipeline && pimpl_->inrModel) {
+        INR::ModelType modelType = pimpl_->inrModel->getModelType();
+        pimpl_->pipeline = createRenderPipeline(strategy_, modelType);
+        if (pimpl_->pipeline) {
+            std::cout << "Created CRTP pipeline for strategy " 
+                      << renderStrategyToString(strategy_) << std::endl;
         }
-        
-        // Launch wavefront tracking pipeline
-        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
-        launch_wavefront_tracking(
-            pimpl_->d_render_framebuffer,
-            frameResolution.x, frameResolution.y,
-            pimpl_->launchParams.macrocellGrid,
-            pimpl_->wavefrontBuffers,
-            modelType
-        );
     }
-    else if ((strategy_ == RenderStrategy::DELTA_TRACKER || strategy_ == RenderStrategy::MAJORANT_VISUALIZER) 
-        && pimpl_->launchParams.macrocellGrid) {
-        // Update majorants if transfer function changed
-        pimpl_->updateMacrocellMajorants();
-        
-        // Launch CUDA rendering kernel with macrocell visualization
-        // Get model type from INR model interface
-        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
-        launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                         static_cast<int>(strategy_), modelType, pimpl_->launchParams.macrocellGrid);
+    
+    // Build render context
+    int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
+    renderer::pipeline::RenderContext ctx;
+    ctx.framebuffer = pimpl_->d_render_framebuffer;
+    ctx.width = frameResolution.x;
+    ctx.height = frameResolution.y;
+    ctx.modelType = modelType;
+    ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
+    ctx.wfBuffers = pimpl_->wavefrontBuffers;
+    
+    // Execute via CRTP pipeline (or fallback to direct dispatch)
+    if (pimpl_->pipeline) {
+        pimpl_->pipeline->execute(ctx);
     } else {
-        // Launch normal CUDA rendering kernel
-        int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
-        launch_render_2D(pimpl_->d_render_framebuffer, frameResolution.x, frameResolution.y, 
-                         static_cast<int>(strategy_), modelType, nullptr);
+        // Fallback: direct dispatch for when pipeline not yet created
+        if (strategy_ == RenderStrategy::WAVEFRONT_TRACKER && ctx.macrocellGrid) {
+            if (pimpl_->wavefrontBuffers) {
+                pimpl_->wavefrontBuffers->resetForNewFrame();
+            }
+            launch_wavefront_tracking(
+                ctx.framebuffer, ctx.width, ctx.height,
+                ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType);
+        } else {
+            launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+                             static_cast<int>(strategy_), modelType, ctx.macrocellGrid);
+        }
     }
+    
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<float, std::milli> duration = end - start;
     avgFrameTimeMs = (avgFrameTimeMs*pimpl_->accumID + duration.count()) / (float)(pimpl_->accumID + 1);
