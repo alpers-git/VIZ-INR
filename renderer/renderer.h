@@ -208,12 +208,23 @@ public:
     float& getDt() override { return dt; }
     float3& getBackgroundColor() override { return backgroundColor; }
     float& getTimeStep() override { return timeStep; }
+    
+    // Cache control
+    void setCacheStrategy(int strategy);  // 0 = none, 1 = hash
+    int getCacheStrategy() const;
+    bool isCacheEnabled() const;
+    void setCacheTolerance(float tolerance);
+    float getCacheTolerance() const;
+    void setCacheSize(int sizeMB);
+    int getCacheSizeMB() const;
+    int getCacheCapacity() const;
 
     // Public members for backward compatibility
     Camera camera;
     float dt = 0.5f;
     float3 backgroundColor = make_float3(0.0f, 0.0f, 0.0f);
     float timeStep = 0.0f;
+    float cacheTolerance = 0.1f;  // Default 10% of coordinate range
 
 private:
     void resizeFramebuffers();

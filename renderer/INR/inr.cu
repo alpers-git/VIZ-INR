@@ -161,22 +161,51 @@ bool FCNNModel::initialize() {
     return device_model_ != nullptr;
 }
 
+// Single coordinate evaluation kernel
+__global__ void evaluate_single_kernel(neural::FCNNModelDevice* model, float4 coords, float* output) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *output = model->evaluate(coords);
+    }
+}
+
+// Batch coordinate evaluation kernel
+__global__ void evaluate_batch_kernel(neural::FCNNModelDevice* model, const float4* coords, float* output, int count) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        output[idx] = model->evaluate(coords[idx]);
+    }
+}
+
 float FCNNModel::evaluate(float4 coords) const {
-    // NOTE: This host-side method is NOT used during rendering.
-    // All INR evaluation happens directly on GPU through device kernels
-    // that call FCNNModelDevice::evaluate() via launchParams.inrModel.
-    // This is only here to satisfy the interface - consider removing from interface.
-    (void)coords;
-    return 0.0f;
+    if (!device_model_) return 0.0f;
+    
+    float* d_output;
+    cudaMalloc(&d_output, sizeof(float));
+    
+    evaluate_single_kernel<<<1, 1>>>(static_cast<neural::FCNNModelDevice*>(device_model_), coords, d_output);
+    cudaDeviceSynchronize();
+    
+    float result;
+    cudaMemcpy(&result, d_output, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_output);
+    
+    return result;
 }
 
 float* FCNNModel::evaluate(const float4* d_coordinates, size_t count) const {
-    // NOTE: This host-side method is NOT used during rendering.
-    // All INR evaluation happens directly on GPU through device kernels.
-    // This is only here to satisfy the interface - consider removing from interface.
-    (void)d_coordinates;
-    (void)count;
-    return nullptr;
+    if (!device_model_ || count == 0) return nullptr;
+    
+    float* d_output;
+    cudaMalloc(&d_output, count * sizeof(float));
+    
+    const int block_size = 256;
+    const int num_blocks = (count + block_size - 1) / block_size;
+    
+    evaluate_batch_kernel<<<num_blocks, block_size>>>(
+        static_cast<neural::FCNNModelDevice*>(device_model_), d_coordinates, d_output, count);
+    cudaDeviceSynchronize();
+    
+    return d_output;  // Caller must free this
 }
 
 std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath, AABox<float3> bbox) {

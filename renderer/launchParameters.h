@@ -43,8 +43,9 @@ struct LaunchParameters {
     float3 backgroundColor;             // Background color
     unsigned int rngSeed;               // RNG seed for random sampling (updated each frame)
     unsigned int frameID;               // Current frame ID for temporal effects
+    
+    // Cache parameters
+    int cacheStrategy;                  // 0 = none, 1 = hash (see CacheStrategy enum)
+    float cacheTolerance;               // Cache hit tolerance for coordinate matching (default: 0.1)
+    void* globalCache;                  // Device pointer to GlobalCache struct (persistent spatial cache)
 };
-
-
-
-

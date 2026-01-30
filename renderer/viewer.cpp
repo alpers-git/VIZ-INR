@@ -175,6 +175,10 @@ void Viewer::AddArguments()
         .help("Camera parameters: pos_x pos_y pos_z gaze_x gaze_y gaze_z up_x up_y up_z fov_degrees");
     program->add_argument("-tf", "--transfer-function")
         .help("Path to transfer function state file to load");
+    program->add_argument("--cache")
+        .nargs(argparse::nargs_pattern::at_least_one)
+        .default_value(std::vector<std::string>{"hash", "0.1", "384"})
+        .help("Cache settings: strategy (hash), tolerance, [size in MB] (default: hash 0.1 384)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -333,6 +337,33 @@ void Viewer::Run()
             std::cerr << "Warning: Failed to load transfer function from: " << *tfPath << std::endl;
         }
     }
+    
+    // Set cache parameters from command line (strategy, tolerance, [size_mb])
+    auto cacheArgs = program->get<std::vector<std::string>>("--cache");
+    std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "hash";
+    float cacheTolerance = cacheArgs.size() > 1 ? std::stof(cacheArgs[1]) : 0.1f;
+    int cacheSizeMB = cacheArgs.size() > 2 ? std::stoi(cacheArgs[2]) : 384;
+    
+    // Validate strategy and set in renderer
+    int cacheStrategyId = 1;  // Default to hash
+    if (cacheStrategy == "none") {
+        cacheStrategyId = 0;
+        std::cout << "Cache disabled" << std::endl;
+    } else if (cacheStrategy == "hash") {
+        cacheStrategyId = 1;
+    } else {
+        std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy << "', using 'hash'" << std::endl;
+        cacheStrategy = "hash";
+    }
+    
+    renderer->setCacheStrategy(cacheStrategyId);
+    renderer->setCacheTolerance(cacheTolerance);
+    if (cacheStrategyId != 0) {
+        renderer->setCacheSize(cacheSizeMB);
+        std::cout << "Cache strategy: " << cacheStrategy << ", tolerance: " << cacheTolerance 
+                  << ", size: " << cacheSizeMB << " MB" << std::endl;
+    }
+
 
     while (!glfw->windowShouldClose())
     {
@@ -824,6 +855,29 @@ void Viewer::DrawGUI() {
     // Time Step slider - uses temporal range from command line
     if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
         renderer->resetAccumulation();
+    
+    // Cache Controls - only show if cache is enabled
+    if (renderer->isCacheEnabled()) {
+        if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
+            // Display cache strategy
+            ImGui::Text("Strategy: Hash (spatial)");
+            
+            float cacheTol = renderer->getCacheTolerance();
+            if (ImGui::SliderFloat("Cache Tolerance", &cacheTol, 0.001f, 0.5f, "%.3f")) {
+                renderer->setCacheTolerance(cacheTol);
+            }
+            
+            // Display cache size and capacity
+            int cacheSizeMB = renderer->getCacheSizeMB();
+            int cacheCapacity = renderer->getCacheCapacity();
+            ImGui::Text("Cache Size: %d MB (%d entries)", cacheSizeMB, cacheCapacity);
+            ImGui::SameLine();
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Global spatial hash cache persists across frames.\nRestart with --cache to change size.");
+            }
+        }
+    }
     
     // Memory Statistics - separate collapsing header with tabs
     if (ImGui::CollapsingHeader("Memory Stats")) {

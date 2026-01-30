@@ -37,6 +37,7 @@ void WavefrontBuffers::allocate(int pixels, int capacity) {
     cudaMalloc(&d_sample_count, sizeof(int));
     cudaMalloc(&d_ray_states, pixels * sizeof(TraversalState));
     cudaMalloc(&d_active_ray_count, sizeof(int));
+    // Note: Global cache is managed separately via GlobalCacheHost in renderer.cpp
     
     // Initialize counters
     h_sample_count = 0;
@@ -127,6 +128,7 @@ extern "C" void launch_wavefront_tracking(
     float4* sample_coords = reinterpret_cast<float4*>(wavefront_buffers->d_sample_coords);
     int* sample_ray_indices = reinterpret_cast<int*>(wavefront_buffers->d_sample_ray_indices);
     int* sample_count_ptr = reinterpret_cast<int*>(wavefront_buffers->d_sample_count);
+    // Note: Global cache is accessed via launchParams.globalCache in kernels
 
     // Stage 0: Initialize all ray states
     launch_wavefront_init_rays(
@@ -164,7 +166,7 @@ extern "C" void launch_wavefront_tracking(
         if (sample_count == 0)
             break;
 
-        // Stage 2: Wavefront INR evaluation (writes results directly to ray states)
+        // Stage 2: Wavefront INR evaluation (uses global cache via launchParams)
         launch_wavefront_inr_evaluate(
             sample_coords,
             sample_ray_indices,

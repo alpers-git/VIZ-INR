@@ -19,7 +19,7 @@ struct IActivation : IModule<NumFeatures, NumFeatures> {
 template<int NumFeatures>
 struct ReLU : IActivation<NumFeatures> {
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int i = 0; i < NumFeatures; ++i) {
             y[i] = fmaxf(x[i], 0.0f);
         }
@@ -33,7 +33,7 @@ struct ReLU : IActivation<NumFeatures> {
 template<int NumFeatures>
 struct Swish : IActivation<NumFeatures> {
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int i = 0; i < NumFeatures; ++i) {
             y[i] = x[i] / (1.0f + expf(-x[i]));
         }
@@ -47,7 +47,7 @@ struct Swish : IActivation<NumFeatures> {
 template<int NumFeatures>
 struct Sigmoid : IActivation<NumFeatures> {
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int i = 0; i < NumFeatures; ++i) {
             y[i] = 1.0f / (1.0f + expf(-x[i]));
         }
@@ -61,7 +61,7 @@ struct Sigmoid : IActivation<NumFeatures> {
 template<int NumFeatures>
 struct NoActivation : IActivation<NumFeatures> {
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int i = 0; i < NumFeatures; ++i) {
             y[i] = x[i];
         }

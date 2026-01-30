@@ -34,19 +34,16 @@ endif()
 # 4. Keep separable compilation OFF - it adds linking overhead
 set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)
 
-# 5. Use -lineinfo instead of full debug for faster builds with profiling support
+# 5. Use -lineinfo instead of full debug for faster builds
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
 
-# 6. CRITICAL SPEEDUP: Use native architecture only (no PTX fallback)
-#    Generates only machine code for sm_89, no portable PTX
-#    WARNING: Binary won't run on other GPU architectures
+# 6. Target only sm_89 (no PTX)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --generate-code arch=compute_89,code=sm_89")
 
-# 7. Reduce excessive inlining that causes compile time bloat
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas -O3,-v")
+# 7. Optimization flags (quiet mode - no verbose ptxas output)
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas -O3")
 
-# 8. Limit compile-time unroll hints (keeps #pragma unroll but limits depth)
-#    This helps with the 256x256 neural network layer templates
+# 8. Relaxed constexpr for templates
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 
 # Add argparse header-only library

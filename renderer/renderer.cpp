@@ -2,6 +2,7 @@
 #include "renderer_pipeline.h"
 #include "launchParameters.h"
 #include "transferFunction.h"
+#include "sampler.cuh"
 #include "INR/inr.h"
 #include "wavefrontTracker.h"
 #include <cuda_runtime.h>
@@ -73,6 +74,13 @@ struct Renderer::Impl {
     // Wavefront tracking buffers
     WavefrontBuffers* wavefrontBuffers;
     
+    // Global hash-based spatial cache for INR evaluations
+    GlobalCacheEntry* d_cache_entries;  // Device memory for cache entries
+    GlobalCache* d_global_cache;        // Device memory for cache struct
+    int cache_capacity;                 // Number of cache entries
+    int cache_size_mb;                  // Cache size in MB
+    int cache_strategy;                 // 0 = none, 1 = hash
+    
     // Current allocated sizes
     uint2 current_render_resolution;
     uint2 current_display_resolution;
@@ -104,6 +112,11 @@ struct Renderer::Impl {
              d_accumulation_buffer(nullptr),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
+             d_cache_entries(nullptr),
+             d_global_cache(nullptr),
+             cache_capacity(0),
+             cache_size_mb(0),
+             cache_strategy(1),  // Default to hash cache
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -111,7 +124,7 @@ struct Renderer::Impl {
         // Allocate host-side transfer function cache
         h_transferFunction = new TransferFunction();
         
-        // Allocate device memory for parameters and initialize launchParams
+        // Allocate device memory for parameters and initialize launchParameters
         CUDA_CHECK(cudaMalloc(&launchParams.camera, sizeof(Camera)));
         CUDA_CHECK(cudaMalloc(&launchParams.inrBounds, sizeof(AABox<float3>)));
         CUDA_CHECK(cudaMalloc(&launchParams.transferFunction, sizeof(TransferFunction)));
@@ -124,9 +137,14 @@ struct Renderer::Impl {
         launchParams.accumID = 0;
         launchParams.enableAccumulation = true;  // Accumulation enabled by default
         launchParams.accumBuffer = nullptr;
+        launchParams.cacheStrategy = 1;  // Default to hash cache
+        launchParams.cacheTolerance = 0.1f;  // Default tolerance for coordinate matching
         
         launchParams.inrModel = nullptr;
         launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
+        
+        // Cache will be allocated via setCacheSize() call from viewer (if strategy != none)
+        launchParams.globalCache = nullptr;
     }
     
     ~Impl() {
@@ -156,6 +174,17 @@ struct Renderer::Impl {
             delete wavefrontBuffers;
             wavefrontBuffers = nullptr;
         }
+        
+        // Free global spatial cache
+        if (d_cache_entries) {
+            CUDA_CHECK(cudaFree(d_cache_entries));
+            d_cache_entries = nullptr;
+        }
+        if (d_global_cache) {
+            CUDA_CHECK(cudaFree(d_global_cache));
+            d_global_cache = nullptr;
+        }
+        launchParams.globalCache = nullptr;
         
         // Free host-side transfer function cache
         delete h_transferFunction;
@@ -242,6 +271,7 @@ struct Renderer::Impl {
             int num_pixels = renderRes.x * renderRes.y;
             int wavefront_capacity = std::max(num_pixels, DEFAULT_BATCH_CAPACITY);
             wavefrontBuffers->allocate(num_pixels, wavefront_capacity);
+            // Note: Global cache is allocated once in constructor and reused across frames
             std::cout << "Allocated wavefront tracking buffers for " << num_pixels 
                       << " pixels (capacity: " << wavefront_capacity << " samples)" << std::endl;
         }
@@ -322,6 +352,44 @@ struct Renderer::Impl {
         majorants_need_update = false;
     }
     
+    void allocateCache(int sizeMB) {
+        // Free existing cache if any
+        if (d_cache_entries) {
+            CUDA_CHECK(cudaFree(d_cache_entries));
+            d_cache_entries = nullptr;
+        }
+        if (d_global_cache) {
+            CUDA_CHECK(cudaFree(d_global_cache));
+            d_global_cache = nullptr;
+        }
+        
+        // Calculate capacity from size in MB
+        const size_t bytes = static_cast<size_t>(sizeMB) * 1024 * 1024;
+        const int capacity = static_cast<int>(bytes / sizeof(GlobalCacheEntry));
+        
+        // Allocate cache entries
+        CUDA_CHECK(cudaMalloc(&d_cache_entries, capacity * sizeof(GlobalCacheEntry)));
+        CUDA_CHECK(cudaMemset(d_cache_entries, 0, capacity * sizeof(GlobalCacheEntry)));
+        
+        // Create cache struct on device
+        CUDA_CHECK(cudaMalloc(&d_global_cache, sizeof(GlobalCache)));
+        
+        // Initialize cache struct on host then copy to device
+        struct GlobalCacheTemp { GlobalCacheEntry* entries; int capacity; };
+        GlobalCacheTemp h_cache;
+        h_cache.entries = d_cache_entries;
+        h_cache.capacity = capacity;
+        CUDA_CHECK(cudaMemcpy(d_global_cache, &h_cache, sizeof(GlobalCacheTemp), cudaMemcpyHostToDevice));
+        
+        // Update launch params
+        launchParams.globalCache = d_global_cache;
+        cache_capacity = capacity;
+        cache_size_mb = sizeMB;
+        
+        std::cout << "Allocated global hash cache: " << capacity << " entries (" 
+                  << sizeMB << " MB)" << std::endl;
+    }
+    
     void checkTimeStepChange(float currentTimeStep) {
         if (!launchParams.macrocellGrid || numTemporalGrids <= 1) {
             return;
@@ -386,6 +454,7 @@ void Renderer::render() {
     pimpl_->launchParams.dt = dt;
     pimpl_->launchParams.backgroundColor = backgroundColor;
     pimpl_->launchParams.timeStep = timeStep;
+    pimpl_->launchParams.cacheTolerance = cacheTolerance;
     
     // Update frameID for temporal variation (GPU seed variation based on pixel ID and frameID)
     pimpl_->launchParams.frameID = pimpl_->frameID;
@@ -742,6 +811,48 @@ INR::ModelType Renderer::getModelType() const {
         return pimpl_->inrModel->getModelType();
     }
     return INR::ModelType::FCNN;  // Default
+}
+
+void Renderer::setCacheStrategy(int strategy) {
+    pimpl_->cache_strategy = strategy;
+    pimpl_->launchParams.cacheStrategy = strategy;
+    
+    // If switching to NONE, we could free the cache memory
+    // but keep it allocated in case user switches back
+    resetAccumulation();
+}
+
+int Renderer::getCacheStrategy() const {
+    return pimpl_->cache_strategy;
+}
+
+bool Renderer::isCacheEnabled() const {
+    return pimpl_->cache_strategy != 0;
+}
+
+void Renderer::setCacheTolerance(float tolerance) {
+    cacheTolerance = tolerance;
+    pimpl_->launchParams.cacheTolerance = tolerance;
+    resetAccumulation();  // Reset accumulation when cache tolerance changes
+}
+
+float Renderer::getCacheTolerance() const {
+    return cacheTolerance;
+}
+
+void Renderer::setCacheSize(int sizeMB) {
+    // Only allocate if cache is enabled
+    if (pimpl_->cache_strategy != 0 && sizeMB > 0) {
+        pimpl_->allocateCache(sizeMB);
+    }
+}
+
+int Renderer::getCacheSizeMB() const {
+    return pimpl_->cache_size_mb;
+}
+
+int Renderer::getCacheCapacity() const {
+    return pimpl_->cache_capacity;
 }
 
 //=============================================================================

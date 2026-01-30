@@ -18,7 +18,7 @@ struct IModule {
 template<int NumInputs>
 struct Identity : IModule<NumInputs, NumInputs> {
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int i = 0; i < NumInputs; ++i) {
             y[i] = x[i];
         }

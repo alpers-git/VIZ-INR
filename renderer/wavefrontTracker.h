@@ -29,6 +29,7 @@ struct WavefrontBuffers {
     void* d_sample_count;       // int* - atomic counter
     void* d_ray_states;         // RayState* - per-ray state
     void* d_active_ray_count;   // int* - active ray counter
+    // Note: Global cache is managed separately in launchParams.globalCache
     
     // Capacity
     int wavefront_capacity;

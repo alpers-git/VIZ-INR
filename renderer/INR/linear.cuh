@@ -19,15 +19,13 @@ struct Linear : IModule<NumInputs, NumOutputs> {
     __device__ Linear(const float* w, const float* b) : weight(w), bias(b) {}
     
     __device__ void forward(const float* x, float* y) const {
-        #pragma unroll
+        #pragma unroll 8
         for (int row = 0; row < NumOutputs; ++row) {
             float acc = bias[row];
-            
             #pragma unroll
             for (int col = 0; col < NumInputs; ++col) {
                 acc += weight[row * NumInputs + col] * x[col];
             }
-            
             y[row] = acc;
         }
     }
@@ -48,20 +46,16 @@ struct LinearWithActivation : IModule<NumInputs, NumOutputs> {
     
     __device__ void forward(const float* x, float* y) const {
         float temp[NumOutputs];
-        
         // Linear transformation
-        #pragma unroll
+        #pragma unroll 8
         for (int row = 0; row < NumOutputs; ++row) {
             float acc = bias[row];
-            
             #pragma unroll
             for (int col = 0; col < NumInputs; ++col) {
                 acc += weight[row * NumInputs + col] * x[col];
             }
-            
             temp[row] = acc;
         }
-        
         // Apply activation
         activation.forward(temp, y);
     }

@@ -1,12 +1,21 @@
 #pragma once
 
-#include <cuda_runtime.h>
 #include <vector_types.h>
 #include <algorithm>
 
-#ifndef __CUDACC__
-    #define __host__
-    #define __device__
+// Handle CUDA types for both CUDA and C++ compilation
+#ifdef __CUDACC__
+    #include <cuda_runtime.h>
+#else
+    // When compiling with C++ compiler, provide stubs for CUDA keywords and types
+    #ifndef __host__
+        #define __host__
+    #endif
+    #ifndef __device__
+        #define __device__
+    #endif
+    // Use unsigned long long as placeholder for cudaTextureObject_t in C++ compilation
+    typedef unsigned long long cudaTextureObject_t;
 #endif
 
 /**
@@ -30,7 +39,7 @@ struct TransferFunction {
     __host__ __device__ TransferFunction() 
         : colormapTexture(0),
           valueRange({0.0f, 1.0f}),
-          opacityScale(1.0f) {}  // Default to 1.0 instead of uninitialized
+          opacityScale(1.0f) {}
     
     /**
      * @brief Constructor with value range
@@ -38,7 +47,7 @@ struct TransferFunction {
     __host__ __device__ TransferFunction(float minVal, float maxVal)
         : colormapTexture(0),
           valueRange({minVal, maxVal}),
-          opacityScale(1.0f) {}  // Default to 1.0 instead of uninitialized
+          opacityScale(1.0f) {}
     
     /**
      * @brief Sample the transfer function at a normalized position [0,1]
@@ -52,7 +61,7 @@ struct TransferFunction {
     /**
      * @brief Map a value to the colormap using the value range
      * @param value The input value to map
-     * @return RGBA color (float4)
+     * @return RGBA color with scaled opacity
      * 
      * Note: This function is only available in device code (CUDA kernels)
      */

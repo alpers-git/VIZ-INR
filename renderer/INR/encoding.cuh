@@ -55,29 +55,24 @@ struct GaussianFourierFeatures : IModule<NumInputs, NumFeatures * 2> {
     
     __device__ void forward(const float* x, float* out) const {
         constexpr float TWO_PI = 6.28318530718f;
-        
         // Compute B @ x for each feature
         float projections[NumFeatures];
-        
         #pragma unroll
         for (int j = 0; j < NumFeatures; ++j) {
             float acc = 0.0f;
-            
             #pragma unroll
             for (int i = 0; i < NumInputs; ++i) {
                 acc += gaussian_matrix[i * NumFeatures + j] * x[i];
             }
-            
             projections[j] = acc * TWO_PI;
         }
-        
         // Apply sin and cos
         #pragma unroll
         for (int i = 0; i < NumFeatures; ++i) {
             float s, c;
             sincosf(projections[i], &s, &c);
-            out[i] = c;  // cosine first
-            out[i + NumFeatures] = s;  // then sine
+            out[i] = c;
+            out[i + NumFeatures] = s;
         }
     }
 };
