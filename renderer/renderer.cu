@@ -95,9 +95,10 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     // Cache frequently accessed values in registers
     const MacrocellGrid& grid = *grid_ptr;
     const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
-    // Use global spatial cache
-    GlobalCache* cache = reinterpret_cast<GlobalCache*>(launchParams.globalCache);
-    Sampler<INRModel> sampler(model, cache);
+    // Setup sampler based on cache strategy
+    SurfaceCache* surfaceCache = reinterpret_cast<SurfaceCache*>(launchParams.surfaceCache);
+    CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
+    Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
     const float3 bounds_min = grid.bounds.min;
     const float3 bounds_max = grid.bounds.max;
     const uint3 dims = grid.dims;
@@ -175,7 +176,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
             const float3 world_pos = ray_origin + t_world * ray_direction;
             
             // Evaluate INR directly with world coordinates 
-            const float scalar = sampler.sample(make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep), launchParams.cacheTolerance);
+            const float scalar = sampler.sample(make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep));
             
             // Update min/max with single memory access
             float2 current_minmax = grid.d_minmax[cell_linear_idx];
@@ -735,11 +736,12 @@ __global__ void wf_inr_evaluate_kernel(
     float4 coord = sample_coords[idx];
     int ray_idx = sample_ray_indices[idx];
     
-    // Use global spatial cache
-    GlobalCache* cache = reinterpret_cast<GlobalCache*>(launchParams.globalCache);
-    Sampler<INRModel> sampler(model, cache);
+    // Setup sampler based on cache strategy
+    SurfaceCache* surfaceCache = reinterpret_cast<SurfaceCache*>(launchParams.surfaceCache);
+    CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
+    Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
     
-    float value = sampler.sample(coord, launchParams.cacheTolerance);
+    float value = sampler.sample(coord);
     
     ray_states[ray_idx].sample = value;
 }

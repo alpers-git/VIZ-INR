@@ -177,8 +177,8 @@ void Viewer::AddArguments()
         .help("Path to transfer function state file to load");
     program->add_argument("--cache")
         .nargs(argparse::nargs_pattern::at_least_one)
-        .default_value(std::vector<std::string>{"hash", "0.1", "384"})
-        .help("Cache settings: strategy (hash), tolerance, [size in MB] (default: hash 0.1 384)");
+        .default_value(std::vector<std::string>{"surface", "384"})
+        .help("Cache settings: strategy (none|surface) [size in MB] (default: surface 384)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -338,30 +338,30 @@ void Viewer::Run()
         }
     }
     
-    // Set cache parameters from command line (strategy, tolerance, [size_mb])
+    // Set cache parameters from command line (strategy, [size_mb])
     auto cacheArgs = program->get<std::vector<std::string>>("--cache");
-    std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "hash";
-    float cacheTolerance = cacheArgs.size() > 1 ? std::stof(cacheArgs[1]) : 0.1f;
-    int cacheSizeMB = cacheArgs.size() > 2 ? std::stoi(cacheArgs[2]) : 384;
+    std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "surface";
+    int cacheSizeMB = cacheArgs.size() > 1 ? std::stoi(cacheArgs[1]) : 384;
     
     // Validate strategy and set in renderer
-    int cacheStrategyId = 1;  // Default to hash
+    int cacheStrategyId = 1;  // Default to surface
     if (cacheStrategy == "none") {
         cacheStrategyId = 0;
         std::cout << "Cache disabled" << std::endl;
-    } else if (cacheStrategy == "hash") {
+    } else if (cacheStrategy == "surface") {
         cacheStrategyId = 1;
+        std::cout << "Cache strategy: surface (3D texture, gradual resampling), size: " 
+                  << cacheSizeMB << " MB" << std::endl;
     } else {
-        std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy << "', using 'hash'" << std::endl;
-        cacheStrategy = "hash";
+        std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy 
+                  << "', using 'surface'" << std::endl;
+        cacheStrategy = "surface";
+        cacheStrategyId = 1;
     }
     
     renderer->setCacheStrategy(cacheStrategyId);
-    renderer->setCacheTolerance(cacheTolerance);
     if (cacheStrategyId != 0) {
         renderer->setCacheSize(cacheSizeMB);
-        std::cout << "Cache strategy: " << cacheStrategy << ", tolerance: " << cacheTolerance 
-                  << ", size: " << cacheSizeMB << " MB" << std::endl;
     }
 
 
@@ -860,21 +860,25 @@ void Viewer::DrawGUI() {
     if (renderer->isCacheEnabled()) {
         if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
             // Display cache strategy
-            ImGui::Text("Strategy: Hash (spatial)");
+            ImGui::Text("Strategy: Surface (3D texture)");
             
-            float cacheTol = renderer->getCacheTolerance();
-            if (ImGui::SliderFloat("Cache Tolerance", &cacheTol, 0.001f, 0.5f, "%.3f")) {
-                renderer->setCacheTolerance(cacheTol);
-            }
-            
-            // Display cache size and capacity
+            // Display cache size
             int cacheSizeMB = renderer->getCacheSizeMB();
-            int cacheCapacity = renderer->getCacheCapacity();
-            ImGui::Text("Cache Size: %d MB (%d entries)", cacheSizeMB, cacheCapacity);
+            ImGui::Text("Cache Size: %d MB", cacheSizeMB);
             ImGui::SameLine();
             ImGui::TextDisabled("(?)");
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Global spatial hash cache persists across frames.\nRestart with --cache to change size.");
+                ImGui::SetTooltip("3D surface texture cache for gradual volume resampling.\nRestart with --cache to change size.");
+            }
+            
+            // Clear cache button
+            if (ImGui::Button("Clear Cache")) {
+                renderer->clearSurfaceCache();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("(?)");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Reset cache to uninitialized state (all NaN values)");
             }
         }
     }

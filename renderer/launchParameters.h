@@ -45,7 +45,6 @@ struct LaunchParameters {
     unsigned int frameID;               // Current frame ID for temporal effects
     
     // Cache parameters
-    int cacheStrategy;                  // 0 = none, 1 = hash (see CacheStrategy enum)
-    float cacheTolerance;               // Cache hit tolerance for coordinate matching (default: 0.1)
-    void* globalCache;                  // Device pointer to GlobalCache struct (persistent spatial cache)
+    int cacheStrategy;                  // 0 = none, 1 = surface (see CacheStrategy enum)
+    void* surfaceCache;                 // Device pointer to SurfaceCache struct (3D texture cache)
 };
