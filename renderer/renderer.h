@@ -215,7 +215,7 @@ public:
     bool isCacheEnabled() const;
     void setCacheSize(int sizeMB);
     int getCacheSizeMB() const;
-    void clearSurfaceCache();  // Reset surface cache to uninitialized state
+    void clearCache();  // Reset surface cache to uninitialized state
 
     // Public members for backward compatibility
     Camera camera;

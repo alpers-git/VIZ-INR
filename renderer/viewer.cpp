@@ -853,32 +853,27 @@ void Viewer::DrawGUI() {
     }
 
     // Time Step slider - uses temporal range from command line
-    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
+    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f")) {
         renderer->resetAccumulation();
+        // Clear surface cache since cached values are time-dependent
+        if (renderer->isCacheEnabled()) {
+            renderer->clearCache();
+        }
+    }
     
     // Cache Controls - only show if cache is enabled
     if (renderer->isCacheEnabled()) {
         if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
             // Display cache strategy
-            ImGui::Text("Strategy: Surface (3D texture)");
+            ImGui::Text("Strategy: Proxy cache");
             
             // Display cache size
             int cacheSizeMB = renderer->getCacheSizeMB();
             ImGui::Text("Cache Size: %d MB", cacheSizeMB);
-            ImGui::SameLine();
-            ImGui::TextDisabled("(?)");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("3D surface texture cache for gradual volume resampling.\nRestart with --cache to change size.");
-            }
             
             // Clear cache button
             if (ImGui::Button("Clear Cache")) {
-                renderer->clearSurfaceCache();
-            }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(?)");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Reset cache to uninitialized state (all NaN values)");
+                renderer->clearCache();
             }
         }
     }

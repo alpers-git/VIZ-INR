@@ -15,7 +15,7 @@ enum class CacheStrategy : int {
 // Surface-based 3D texture cache
 // Gradually resamples the volume to a uniform grid during rendering
 // ================================
-struct SurfaceCache {
+struct CacheMem {
     cudaSurfaceObject_t surface;  // 3D surface object for read/write
     uint3 dims;                   // Grid dimensions
     float3 bounds_min;            // World-space bounds min
@@ -85,11 +85,11 @@ struct SurfaceCache {
 
 // Direct sampler - no caching, evaluates INR directly
 template <typename INRType>
-class DirectSampler {
+class BaseSampler {
     const INRType* inrModel;
 
 public:
-    __device__ __forceinline__ DirectSampler(const INRType* inr)
+    __device__ __forceinline__ BaseSampler(const INRType* inr)
         : inrModel(inr) {}
 
     __device__ __forceinline__ float sample(float4 coord) {
@@ -99,12 +99,12 @@ public:
 
 // Surface cache sampler - uses 3D surface texture for gradual resampling
 template <typename INRType>
-class SurfaceCacheSampler {
+class CachedSampler {
     const INRType* inrModel;
-    SurfaceCache* cache;
+    CacheMem* cache;
 
 public:
-    __device__ __forceinline__ SurfaceCacheSampler(const INRType* inr, SurfaceCache* c)
+    __device__ __forceinline__ CachedSampler(const INRType* inr, CacheMem* c)
         : inrModel(inr), cache(c) {}
 
     __device__ __forceinline__ float sample(float4 coord) {
@@ -129,31 +129,31 @@ public:
 template <typename INRType>
 class Sampler {
     const INRType* inrModel;
-    SurfaceCache* surfaceCache;
+    CacheMem* cacheMem;
     CacheStrategy strategy;
 
 public:
-    __device__ __forceinline__ Sampler(const INRType* inr, SurfaceCache* sc, CacheStrategy strat)
-        : inrModel(inr), surfaceCache(sc), strategy(strat) {}
+    __device__ __forceinline__ Sampler(const INRType* inr, CacheMem* cm, CacheStrategy strat)
+        : inrModel(inr), cacheMem(cm), strategy(strat) {}
     
     // Convenience constructor - no cache
     __device__ __forceinline__ Sampler(const INRType* inr)
-        : inrModel(inr), surfaceCache(nullptr),
+        : inrModel(inr), cacheMem(nullptr),
           strategy(CacheStrategy::NONE) {}
 
     __device__ __forceinline__ float sample(float4 coord) {
-        if (strategy == CacheStrategy::NONE || !surfaceCache || !surfaceCache->surface) {
+        if (strategy == CacheStrategy::NONE || !cacheMem || !cacheMem->surface) {
             return inrModel->evaluate(coord);
         }
         
         // SURFACE strategy
         float3 world_pos = make_float3(coord.x, coord.y, coord.z);
         float cached;
-        if (surfaceCache->get(world_pos, cached)) {
+        if (cacheMem->get(world_pos, cached)) {
             return cached;  // Cache hit
         }
         const float result = inrModel->evaluate(coord);
-        surfaceCache->set(world_pos, result);  // Cache miss - store result
+        cacheMem->set(world_pos, result);  // Cache miss - store result
         return result;
     }
 };

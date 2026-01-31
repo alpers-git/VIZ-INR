@@ -96,7 +96,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     const MacrocellGrid& grid = *grid_ptr;
     const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     // Setup sampler based on cache strategy
-    SurfaceCache* surfaceCache = reinterpret_cast<SurfaceCache*>(launchParams.surfaceCache);
+    CacheMem* surfaceCache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
     CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
     Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
     const float3 bounds_min = grid.bounds.min;
@@ -737,7 +737,7 @@ __global__ void wf_inr_evaluate_kernel(
     int ray_idx = sample_ray_indices[idx];
     
     // Setup sampler based on cache strategy
-    SurfaceCache* surfaceCache = reinterpret_cast<SurfaceCache*>(launchParams.surfaceCache);
+    CacheMem* surfaceCache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
     CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
     Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
     
@@ -877,4 +877,36 @@ extern "C" void launch_wavefront_finalize(
     wf_finalize_kernel<<<grid_size, block_size>>>(
         framebuffer, ray_states, width, height
     );
+}
+
+//=============================================================================
+// SURFACE CACHE CLEAR KERNEL
+//=============================================================================
+
+__global__ void clear_surface_cache_kernel(cudaSurfaceObject_t surface, uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+    
+    // Write NaN to indicate uninitialized/invalid cache entry
+    float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
+    surf3Dwrite(nan_val, surface, x * sizeof(float), y, z);
+}
+
+extern "C" void launch_clear_surface_cache(cudaSurfaceObject_t surface, uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    clear_surface_cache_kernel<<<grid_size, block_size>>>(surface, dims);
+    // Note: No cudaDeviceSynchronize() - let it run async
 }

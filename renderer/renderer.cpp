@@ -31,6 +31,9 @@ extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, 
 extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time);
 extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
 
+// Surface cache clear kernel (defined in renderer.cu)
+extern "C" void launch_clear_surface_cache(cudaSurfaceObject_t surface, uint3 dims);
+
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
     do { \
@@ -78,7 +81,7 @@ struct Renderer::Impl {
     // Surface-based 3D texture cache
     cudaArray_t d_surface_array;        // 3D CUDA array for surface cache
     cudaSurfaceObject_t d_surface_obj;  // Surface object
-    SurfaceCache* d_surface_cache;      // Device memory for SurfaceCache struct
+    CacheMem* d_surface_cache;      // Device memory for SurfaceCache struct
     uint3 surface_cache_dims;           // Grid dimensions of surface cache
     int cache_size_mb;                  // Cache size in MB
     int cache_strategy;                 // 0 = none, 1 = surface
@@ -429,16 +432,16 @@ struct Renderer::Impl {
         CUDA_CHECK(cudaCreateSurfaceObject(&d_surface_obj, &resDesc));
         
         // Allocate and initialize the SurfaceCache struct on device
-        CUDA_CHECK(cudaMalloc(&d_surface_cache, sizeof(SurfaceCache)));
+        CUDA_CHECK(cudaMalloc(&d_surface_cache, sizeof(CacheMem)));
         
         // Initialize on host then copy to device
-        SurfaceCache h_surface_cache;
+        CacheMem h_surface_cache;
         h_surface_cache.surface = d_surface_obj;
         h_surface_cache.dims = surface_cache_dims;
         h_surface_cache.bounds_min = boundsMin;
         h_surface_cache.bounds_max = boundsMax;
         
-        CUDA_CHECK(cudaMemcpy(d_surface_cache, &h_surface_cache, sizeof(SurfaceCache), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_surface_cache, &h_surface_cache, sizeof(CacheMem), cudaMemcpyHostToDevice));
         
         // Update launch params
         launchParams.surfaceCache = d_surface_cache;
@@ -450,34 +453,12 @@ struct Renderer::Impl {
     }
     
     void clearSurfaceCache() {
-        if (!d_surface_array || surface_cache_dims.x == 0) {
+        if (!d_surface_obj || surface_cache_dims.x == 0) {
             return;
         }
         
-        // Reinitialize the array with NaN values
-        const size_t totalVoxels = static_cast<size_t>(surface_cache_dims.x) * 
-                                    surface_cache_dims.y * surface_cache_dims.z;
-        
-        float* h_init_data = new float[totalVoxels];
-        const float nan_val = std::nanf("");
-        for (size_t i = 0; i < totalVoxels; i++) {
-            h_init_data[i] = nan_val;
-        }
-        
-        cudaExtent extent = make_cudaExtent(surface_cache_dims.x, surface_cache_dims.y, surface_cache_dims.z);
-        cudaMemcpy3DParms copyParams = {0};
-        copyParams.srcPtr = make_cudaPitchedPtr(h_init_data, 
-                                                 surface_cache_dims.x * sizeof(float),
-                                                 surface_cache_dims.x, 
-                                                 surface_cache_dims.y);
-        copyParams.dstArray = d_surface_array;
-        copyParams.extent = extent;
-        copyParams.kind = cudaMemcpyHostToDevice;
-        CUDA_CHECK(cudaMemcpy3D(&copyParams));
-        
-        delete[] h_init_data;
-        
-        std::cout << "Surface cache cleared" << std::endl;
+        // Use GPU kernel to clear cache (much faster than host copy)
+        launch_clear_surface_cache(d_surface_obj, surface_cache_dims);
     }
     
     void checkTimeStepChange(float currentTimeStep) {
@@ -947,7 +928,7 @@ int Renderer::getCacheSizeMB() const {
     return pimpl_->cache_size_mb;
 }
 
-void Renderer::clearSurfaceCache() {
+void Renderer::clearCache() {
     pimpl_->clearSurfaceCache();
     resetAccumulation();
 }
