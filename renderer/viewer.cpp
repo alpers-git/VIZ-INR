@@ -177,8 +177,11 @@ void Viewer::AddArguments()
         .help("Path to transfer function state file to load");
     program->add_argument("--cache")
         .nargs(argparse::nargs_pattern::at_least_one)
-        .default_value(std::vector<std::string>{"surface", "384"})
-        .help("Cache settings: strategy (none|surface) [size in MB] (default: surface 384)");
+        .default_value(std::vector<std::string>{"lazy", "1024"})
+        .help("Cache settings: strategy (none|lazy|tss) [size in MB] [temporal_sensitivity] (default: lazy 1024).\n"
+              "  none  - No caching, direct INR evaluation\n"
+              "  lazy  - Spatial-only lazy voxel cache\n"
+              "  tss   - Temporally Stochastic Sampler with stochastic refresh");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -338,30 +341,38 @@ void Viewer::Run()
         }
     }
     
-    // Set cache parameters from command line (strategy, [size_mb])
+    // Set cache parameters from command line (strategy, [size_mb], [temporal_sensitivity])
     auto cacheArgs = program->get<std::vector<std::string>>("--cache");
-    std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "surface";
+    std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "lazy";
     int cacheSizeMB = cacheArgs.size() > 1 ? std::stoi(cacheArgs[1]) : 384;
+    float temporalSensitivity = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 1.0f;
     
     // Validate strategy and set in renderer
-    int cacheStrategyId = 1;  // Default to surface
+    int cacheStrategyId = 1;  // Default to lazy
     if (cacheStrategy == "none") {
         cacheStrategyId = 0;
         std::cout << "Cache disabled" << std::endl;
-    } else if (cacheStrategy == "surface") {
+    } else if (cacheStrategy == "lazy") {
         cacheStrategyId = 1;
-        std::cout << "Cache strategy: surface (3D texture, gradual resampling), size: " 
+        std::cout << "Cache strategy: lazy (3D voxel cache), size: " 
                   << cacheSizeMB << " MB" << std::endl;
+    } else if (cacheStrategy == "tss") {
+        cacheStrategyId = 2;
+        std::cout << "Cache strategy: TSS (Temporally Stochastic Sampler), size: " 
+                  << cacheSizeMB << " MB, sensitivity: " << temporalSensitivity << std::endl;
     } else {
         std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy 
-                  << "', using 'surface'" << std::endl;
-        cacheStrategy = "surface";
+                  << "', using 'lazy'" << std::endl;
+        cacheStrategy = "lazy";
         cacheStrategyId = 1;
     }
     
     renderer->setCacheStrategy(cacheStrategyId);
     if (cacheStrategyId != 0) {
         renderer->setCacheSize(cacheSizeMB);
+    }
+    if (cacheStrategyId == 2) {
+        renderer->setTemporalSensitivity(temporalSensitivity);
     }
 
 
@@ -865,7 +876,17 @@ void Viewer::DrawGUI() {
     if (renderer->isCacheEnabled()) {
         if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
             // Display cache strategy
-            ImGui::Text("Strategy: Proxy cache");
+            int strategy = renderer->getCacheStrategy();
+            if (strategy == 1) {
+                ImGui::Text("Strategy: Lazy cache");
+            } else if (strategy == 2) {
+                ImGui::Text("Strategy: TSS (Temporally Stochastic Sampler)");
+                // Show and allow editing temporal sensitivity
+                float sensitivity = renderer->getTemporalSensitivity();
+                if (ImGui::SliderFloat("Temporal Sensitivity", &sensitivity, 0.1f, 10.0f, "%.2f")) {
+                    renderer->setTemporalSensitivity(sensitivity);
+                }
+            }
             
             // Display cache size
             int cacheSizeMB = renderer->getCacheSizeMB();

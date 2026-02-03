@@ -45,6 +45,8 @@ struct LaunchParameters {
     unsigned int frameID;               // Current frame ID for temporal effects
     
     // Cache parameters
-    int cacheStrategy;                  // 0 = none, 1 = surface (see CacheStrategy enum)
-    void* surfaceCache;                 // Device pointer to SurfaceCache struct (3D texture cache)
+    int cacheStrategy;                  // 0 = none, 1 = lazy, 2 = temporal_lazy (see CacheStrategy enum)
+    void* surfaceCache;                 // Device pointer to CacheMem struct (3D voxel cache)
+    void* temporalCache;                // Device pointer to TemporalCacheMem struct (float2 cache)
+    float temporalSensitivity;          // Controls stochastic refresh rate (higher = more aggressive)
 };

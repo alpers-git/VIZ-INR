@@ -31,8 +31,11 @@ extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, 
 extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time);
 extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
 
-// Surface cache clear kernel (defined in renderer.cu)
-extern "C" void launch_clear_surface_cache(cudaSurfaceObject_t surface, uint3 dims);
+// Lazy cache clear kernel (defined in renderer.cu)
+extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t surface, uint3 dims);
+
+// Temporal cache clear kernel (defined in renderer.cu)
+extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t surface, uint3 dims);
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -78,13 +81,21 @@ struct Renderer::Impl {
     // Wavefront tracking buffers
     WavefrontBuffers* wavefrontBuffers;
     
-    // Surface-based 3D texture cache
-    cudaArray_t d_surface_array;        // 3D CUDA array for surface cache
-    cudaSurfaceObject_t d_surface_obj;  // Surface object
-    CacheMem* d_surface_cache;      // Device memory for SurfaceCache struct
-    uint3 surface_cache_dims;           // Grid dimensions of surface cache
+    // Lazy 3D voxel cache
+    cudaArray_t d_lazy_array;           // 3D CUDA array for lazy cache
+    cudaSurfaceObject_t d_lazy_surface; // Surface object for read/write
+    CacheMem* d_lazy_cache;             // Device memory for CacheMem struct
+    uint3 lazy_cache_dims;              // Grid dimensions of lazy cache
+    
+    // Temporal 3D voxel cache (float2: value, time)
+    cudaArray_t d_temporal_array;              // 3D CUDA array for temporal cache
+    cudaSurfaceObject_t d_temporal_surface;    // Surface object for read/write
+    TemporalCacheMem* d_temporal_cache;        // Device memory for TemporalCacheMem struct
+    uint3 temporal_cache_dims;                 // Grid dimensions of temporal cache
+    float temporal_sensitivity;                // Stochastic refresh sensitivity
+    
     int cache_size_mb;                  // Cache size in MB
-    int cache_strategy;                 // 0 = none, 1 = surface
+    int cache_strategy;                 // 0 = none, 1 = lazy, 2 = temporal_lazy
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -117,12 +128,17 @@ struct Renderer::Impl {
              d_accumulation_buffer(nullptr),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
-             d_surface_array(nullptr),
-             d_surface_obj(0),
-             d_surface_cache(nullptr),
-             surface_cache_dims({0, 0, 0}),
+             d_lazy_array(nullptr),
+             d_lazy_surface(0),
+             d_lazy_cache(nullptr),
+             lazy_cache_dims({0, 0, 0}),
+             d_temporal_array(nullptr),
+             d_temporal_surface(0),
+             d_temporal_cache(nullptr),
+             temporal_cache_dims({0, 0, 0}),
+             temporal_sensitivity(1.0f),
              cache_size_mb(0),
-             cache_strategy(1),  // Default to surface cache
+             cache_strategy(1),  // Default to lazy cache
              current_render_resolution({0, 0}),
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
@@ -143,13 +159,15 @@ struct Renderer::Impl {
         launchParams.accumID = 0;
         launchParams.enableAccumulation = true;  // Accumulation enabled by default
         launchParams.accumBuffer = nullptr;
-        launchParams.cacheStrategy = 1;  // Default to surface cache
+        launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
         launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
         
         // Cache will be allocated via setCacheSize() call from viewer (if strategy != none)
         launchParams.surfaceCache = nullptr;
+        launchParams.temporalCache = nullptr;
+        launchParams.temporalSensitivity = 1.0f;  // Default sensitivity
     }
     
     ~Impl() {
@@ -180,20 +198,35 @@ struct Renderer::Impl {
             wavefrontBuffers = nullptr;
         }
         
-        // Free surface cache
-        if (d_surface_obj) {
-            CUDA_CHECK(cudaDestroySurfaceObject(d_surface_obj));
-            d_surface_obj = 0;
+        // Free lazy cache
+        if (d_lazy_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_lazy_surface));
+            d_lazy_surface = 0;
         }
-        if (d_surface_array) {
-            CUDA_CHECK(cudaFreeArray(d_surface_array));
-            d_surface_array = nullptr;
+        if (d_lazy_array) {
+            CUDA_CHECK(cudaFreeArray(d_lazy_array));
+            d_lazy_array = nullptr;
         }
-        if (d_surface_cache) {
-            CUDA_CHECK(cudaFree(d_surface_cache));
-            d_surface_cache = nullptr;
+        if (d_lazy_cache) {
+            CUDA_CHECK(cudaFree(d_lazy_cache));
+            d_lazy_cache = nullptr;
         }
         launchParams.surfaceCache = nullptr;
+        
+        // Free temporal cache
+        if (d_temporal_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_temporal_surface));
+            d_temporal_surface = 0;
+        }
+        if (d_temporal_array) {
+            CUDA_CHECK(cudaFreeArray(d_temporal_array));
+            d_temporal_array = nullptr;
+        }
+        if (d_temporal_cache) {
+            CUDA_CHECK(cudaFree(d_temporal_cache));
+            d_temporal_cache = nullptr;
+        }
+        launchParams.temporalCache = nullptr;
         
         // Free host-side transfer function cache
         delete h_transferFunction;
@@ -361,19 +394,19 @@ struct Renderer::Impl {
         majorants_need_update = false;
     }
     
-    void allocateSurfaceCache(int sizeMB, float3 boundsMin, float3 boundsMax) {
-        // Free existing surface cache if any
-        if (d_surface_obj) {
-            CUDA_CHECK(cudaDestroySurfaceObject(d_surface_obj));
-            d_surface_obj = 0;
+    void allocateLazyCache(int sizeMB, float3 boundsMin, float3 boundsMax) {
+        // Free existing lazy cache if any
+        if (d_lazy_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_lazy_surface));
+            d_lazy_surface = 0;
         }
-        if (d_surface_array) {
-            CUDA_CHECK(cudaFreeArray(d_surface_array));
-            d_surface_array = nullptr;
+        if (d_lazy_array) {
+            CUDA_CHECK(cudaFreeArray(d_lazy_array));
+            d_lazy_array = nullptr;
         }
-        if (d_surface_cache) {
-            CUDA_CHECK(cudaFree(d_surface_cache));
-            d_surface_cache = nullptr;
+        if (d_lazy_cache) {
+            CUDA_CHECK(cudaFree(d_lazy_cache));
+            d_lazy_cache = nullptr;
         }
         
         // Calculate total bytes available
@@ -386,7 +419,7 @@ struct Renderer::Impl {
         
         // Ensure dimension is at least 2
         const size_t finalDim = std::max(static_cast<size_t>(2), dimSize);
-        surface_cache_dims = make_uint3(
+        lazy_cache_dims = make_uint3(
             static_cast<unsigned int>(finalDim),
             static_cast<unsigned int>(finalDim),
             static_cast<unsigned int>(finalDim)
@@ -394,14 +427,14 @@ struct Renderer::Impl {
         
         // Create 3D CUDA array for surface memory
         cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float>();
-        cudaExtent extent = make_cudaExtent(surface_cache_dims.x, surface_cache_dims.y, surface_cache_dims.z);
+        cudaExtent extent = make_cudaExtent(lazy_cache_dims.x, lazy_cache_dims.y, lazy_cache_dims.z);
         
-        CUDA_CHECK(cudaMalloc3DArray(&d_surface_array, &channelDesc, extent, cudaArraySurfaceLoadStore));
+        CUDA_CHECK(cudaMalloc3DArray(&d_lazy_array, &channelDesc, extent, cudaArraySurfaceLoadStore));
         
         // Initialize the array with NaN values
         // We need to create a host buffer, fill with NaN, then copy
-        const size_t totalVoxels = static_cast<size_t>(surface_cache_dims.x) * 
-                                    surface_cache_dims.y * surface_cache_dims.z;
+        const size_t totalVoxels = static_cast<size_t>(lazy_cache_dims.x) * 
+                                    lazy_cache_dims.y * lazy_cache_dims.z;
         const size_t arrayBytes = totalVoxels * sizeof(float);
         
         float* h_init_data = new float[totalVoxels];
@@ -413,10 +446,10 @@ struct Renderer::Impl {
         // Copy initialization data to 3D array
         cudaMemcpy3DParms copyParams = {0};
         copyParams.srcPtr = make_cudaPitchedPtr(h_init_data, 
-                                                 surface_cache_dims.x * sizeof(float),
-                                                 surface_cache_dims.x, 
-                                                 surface_cache_dims.y);
-        copyParams.dstArray = d_surface_array;
+                                                 lazy_cache_dims.x * sizeof(float),
+                                                 lazy_cache_dims.x, 
+                                                 lazy_cache_dims.y);
+        copyParams.dstArray = d_lazy_array;
         copyParams.extent = extent;
         copyParams.kind = cudaMemcpyHostToDevice;
         CUDA_CHECK(cudaMemcpy3D(&copyParams));
@@ -427,38 +460,140 @@ struct Renderer::Impl {
         cudaResourceDesc resDesc;
         memset(&resDesc, 0, sizeof(resDesc));
         resDesc.resType = cudaResourceTypeArray;
-        resDesc.res.array.array = d_surface_array;
+        resDesc.res.array.array = d_lazy_array;
         
-        CUDA_CHECK(cudaCreateSurfaceObject(&d_surface_obj, &resDesc));
+        CUDA_CHECK(cudaCreateSurfaceObject(&d_lazy_surface, &resDesc));
         
-        // Allocate and initialize the SurfaceCache struct on device
-        CUDA_CHECK(cudaMalloc(&d_surface_cache, sizeof(CacheMem)));
+        // Allocate and initialize the CacheMem struct on device
+        CUDA_CHECK(cudaMalloc(&d_lazy_cache, sizeof(CacheMem)));
         
         // Initialize on host then copy to device
-        CacheMem h_surface_cache;
-        h_surface_cache.surface = d_surface_obj;
-        h_surface_cache.dims = surface_cache_dims;
-        h_surface_cache.bounds_min = boundsMin;
-        h_surface_cache.bounds_max = boundsMax;
+        CacheMem h_lazy_cache;
+        h_lazy_cache.cache = d_lazy_surface;
+        h_lazy_cache.dims = lazy_cache_dims;
+        h_lazy_cache.bounds_min = boundsMin;
+        h_lazy_cache.bounds_max = boundsMax;
         
-        CUDA_CHECK(cudaMemcpy(d_surface_cache, &h_surface_cache, sizeof(CacheMem), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_lazy_cache, &h_lazy_cache, sizeof(CacheMem), cudaMemcpyHostToDevice));
         
         // Update launch params
-        launchParams.surfaceCache = d_surface_cache;
+        launchParams.surfaceCache = d_lazy_cache;
         cache_size_mb = sizeMB;
         
-        std::cout << "Allocated surface cache: " << surface_cache_dims.x << "x" 
-                  << surface_cache_dims.y << "x" << surface_cache_dims.z 
+        std::cout << "Allocated lazy cache: " << lazy_cache_dims.x << "x" 
+                  << lazy_cache_dims.y << "x" << lazy_cache_dims.z 
                   << " (" << sizeMB << " MB, " << totalVoxels << " voxels)" << std::endl;
     }
     
-    void clearSurfaceCache() {
-        if (!d_surface_obj || surface_cache_dims.x == 0) {
+    void clearLazyCache() {
+        if (!d_lazy_surface || lazy_cache_dims.x == 0) {
             return;
         }
         
         // Use GPU kernel to clear cache (much faster than host copy)
-        launch_clear_surface_cache(d_surface_obj, surface_cache_dims);
+        launch_clear_lazy_cache(d_lazy_surface, lazy_cache_dims);
+    }
+    
+    void allocateTemporalCache(int sizeMB, float3 boundsMin, float3 boundsMax, float sensitivity) {
+        // Free existing temporal cache if any
+        if (d_temporal_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_temporal_surface));
+            d_temporal_surface = 0;
+        }
+        if (d_temporal_array) {
+            CUDA_CHECK(cudaFreeArray(d_temporal_array));
+            d_temporal_array = nullptr;
+        }
+        if (d_temporal_cache) {
+            CUDA_CHECK(cudaFree(d_temporal_cache));
+            d_temporal_cache = nullptr;
+        }
+        
+        // Calculate total bytes available
+        const size_t bytes = static_cast<size_t>(sizeMB) * 1024 * 1024;
+        
+        // Calculate cubic dimension that fits in the memory
+        // Each voxel is a float2 (8 bytes): value + time
+        const size_t voxels = bytes / sizeof(float2);
+        const size_t dimSize = static_cast<size_t>(cbrt(static_cast<double>(voxels)));
+        
+        // Ensure dimension is at least 2
+        const size_t finalDim = std::max(static_cast<size_t>(2), dimSize);
+        temporal_cache_dims = make_uint3(
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim)
+        );
+        
+        // Create 3D CUDA array for surface memory (float2 format)
+        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float2>();
+        cudaExtent extent = make_cudaExtent(temporal_cache_dims.x, temporal_cache_dims.y, temporal_cache_dims.z);
+        
+        CUDA_CHECK(cudaMalloc3DArray(&d_temporal_array, &channelDesc, extent, cudaArraySurfaceLoadStore));
+        
+        // Initialize the array with NaN values (NaN in x = uncached)
+        const size_t totalVoxels = static_cast<size_t>(temporal_cache_dims.x) * 
+                                    temporal_cache_dims.y * temporal_cache_dims.z;
+        
+        float2* h_init_data = new float2[totalVoxels];
+        const float nan_val = std::nanf("");
+        for (size_t i = 0; i < totalVoxels; i++) {
+            h_init_data[i] = make_float2(nan_val, 0.0f);
+        }
+        
+        // Copy initialization data to 3D array
+        cudaMemcpy3DParms copyParams = {0};
+        copyParams.srcPtr = make_cudaPitchedPtr(h_init_data, 
+                                                 temporal_cache_dims.x * sizeof(float2),
+                                                 temporal_cache_dims.x, 
+                                                 temporal_cache_dims.y);
+        copyParams.dstArray = d_temporal_array;
+        copyParams.extent = extent;
+        copyParams.kind = cudaMemcpyHostToDevice;
+        CUDA_CHECK(cudaMemcpy3D(&copyParams));
+        
+        delete[] h_init_data;
+        
+        // Create surface object
+        cudaResourceDesc resDesc;
+        memset(&resDesc, 0, sizeof(resDesc));
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = d_temporal_array;
+        
+        CUDA_CHECK(cudaCreateSurfaceObject(&d_temporal_surface, &resDesc));
+        
+        // Allocate and initialize the TemporalCacheMem struct on device
+        CUDA_CHECK(cudaMalloc(&d_temporal_cache, sizeof(TemporalCacheMem)));
+        
+        // Initialize on host then copy to device
+        TemporalCacheMem h_temporal_cache;
+        h_temporal_cache.cache = d_temporal_surface;
+        h_temporal_cache.dims = temporal_cache_dims;
+        h_temporal_cache.bounds_min = boundsMin;
+        h_temporal_cache.bounds_max = boundsMax;
+        h_temporal_cache.temporal_sensitivity = sensitivity;
+        
+        CUDA_CHECK(cudaMemcpy(d_temporal_cache, &h_temporal_cache, sizeof(TemporalCacheMem), cudaMemcpyHostToDevice));
+        
+        // Update launch params
+        launchParams.temporalCache = d_temporal_cache;
+        launchParams.temporalSensitivity = sensitivity;
+        temporal_sensitivity = sensitivity;
+        cache_size_mb = sizeMB;
+        
+        std::cout << "Allocated temporal cache: " << temporal_cache_dims.x << "x" 
+                  << temporal_cache_dims.y << "x" << temporal_cache_dims.z 
+                  << " (" << sizeMB << " MB, " << totalVoxels << " voxels)"
+                  << " sensitivity=" << sensitivity << std::endl;
+    }
+    
+    void clearTemporalCache() {
+        if (!d_temporal_surface || temporal_cache_dims.x == 0) {
+            return;
+        }
+        
+        // Use GPU kernel to clear cache
+        launch_clear_temporal_cache(d_temporal_surface, temporal_cache_dims);
     }
     
     void checkTimeStepChange(float currentTimeStep) {
@@ -884,8 +1019,8 @@ INR::ModelType Renderer::getModelType() const {
 }
 
 void Renderer::setCacheStrategy(int strategy) {
-    // Only support NONE (0) and SURFACE (1)
-    if (strategy < 0 || strategy > 1) {
+    // Support NONE (0), LAZY (1), and TEMPORAL_LAZY (2)
+    if (strategy < 0 || strategy > 2) {
         std::cout << "Invalid cache strategy " << strategy << ". Using NONE." << std::endl;
         strategy = 0;
     }
@@ -894,11 +1029,18 @@ void Renderer::setCacheStrategy(int strategy) {
     pimpl_->cache_strategy = strategy;
     pimpl_->launchParams.cacheStrategy = strategy;
     
-    // If switching TO surface cache and it's not allocated, allocate it
-    if (strategy == 1 && oldStrategy != 1 && pimpl_->cache_size_mb > 0 && !pimpl_->d_surface_cache) {
+    // If switching TO lazy cache and it's not allocated, allocate it
+    if (strategy == 1 && oldStrategy != 1 && pimpl_->cache_size_mb > 0 && !pimpl_->d_lazy_cache) {
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
-        pimpl_->allocateSurfaceCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max);
+        pimpl_->allocateLazyCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max);
+    }
+    
+    // If switching TO temporal lazy cache and it's not allocated, allocate it
+    if (strategy == 2 && oldStrategy != 2 && pimpl_->cache_size_mb > 0 && !pimpl_->d_temporal_cache) {
+        AABox<float3> h_bounds;
+        CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
+        pimpl_->allocateTemporalCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max, pimpl_->temporal_sensitivity);
     }
     
     resetAccumulation();
@@ -913,15 +1055,38 @@ bool Renderer::isCacheEnabled() const {
 }
 
 void Renderer::setCacheSize(int sizeMB) {
-    // Only allocate if surface cache is enabled
-    if (pimpl_->cache_strategy != 1 || sizeMB <= 0) {
+    if (sizeMB <= 0) {
         return;
     }
     
-    // Surface cache - need bounds
     AABox<float3> h_bounds;
     CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
-    pimpl_->allocateSurfaceCache(sizeMB, h_bounds.min, h_bounds.max);
+    
+    if (pimpl_->cache_strategy == 1) {
+        // Lazy cache
+        pimpl_->allocateLazyCache(sizeMB, h_bounds.min, h_bounds.max);
+    } else if (pimpl_->cache_strategy == 2) {
+        // Temporal lazy cache
+        pimpl_->allocateTemporalCache(sizeMB, h_bounds.min, h_bounds.max, pimpl_->temporal_sensitivity);
+    }
+}
+
+void Renderer::setTemporalSensitivity(float sensitivity) {
+    pimpl_->temporal_sensitivity = sensitivity;
+    pimpl_->launchParams.temporalSensitivity = sensitivity;
+    
+    // Update in device struct if allocated
+    if (pimpl_->d_temporal_cache) {
+        // Read, modify, write back
+        TemporalCacheMem h_cache;
+        CUDA_CHECK(cudaMemcpy(&h_cache, pimpl_->d_temporal_cache, sizeof(TemporalCacheMem), cudaMemcpyDeviceToHost));
+        h_cache.temporal_sensitivity = sensitivity;
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_temporal_cache, &h_cache, sizeof(TemporalCacheMem), cudaMemcpyHostToDevice));
+    }
+}
+
+float Renderer::getTemporalSensitivity() const {
+    return pimpl_->temporal_sensitivity;
 }
 
 int Renderer::getCacheSizeMB() const {
@@ -929,7 +1094,11 @@ int Renderer::getCacheSizeMB() const {
 }
 
 void Renderer::clearCache() {
-    pimpl_->clearSurfaceCache();
+    if (pimpl_->cache_strategy == 1) {
+        pimpl_->clearLazyCache();
+    } else if (pimpl_->cache_strategy == 2) {
+        pimpl_->clearTemporalCache();
+    }
     resetAccumulation();
 }
 

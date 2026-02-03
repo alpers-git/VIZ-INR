@@ -86,19 +86,23 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
     return accumulated_color;
 }
 
-template<typename INRModel>
-__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
+/**
+ * @brief Delta tracking with templated sampler
+ * 
+ * The sampler type is determined at compile time, eliminating runtime branching
+ * on cache strategy. The sampler carries its cache memory (if any) internally.
+ */
+template<typename INRModel, typename Sampler>
+__device__ float4 delta_tracking_impl(
+    const Ray &ray, float dt, float2 range, 
+    MacrocellGrid* grid_ptr, unsigned int &seed,
+    Sampler sampler)
 {
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     // Cache frequently accessed values in registers
     const MacrocellGrid& grid = *grid_ptr;
-    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
-    // Setup sampler based on cache strategy
-    CacheMem* surfaceCache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
-    CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
-    Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
     const float3 bounds_min = grid.bounds.min;
     const float3 bounds_max = grid.bounds.max;
     const uint3 dims = grid.dims;
@@ -175,7 +179,7 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
             // World-space sample position using fused multiply-add
             const float3 world_pos = ray_origin + t_world * ray_direction;
             
-            // Evaluate INR directly with world coordinates 
+            // Evaluate using the templated sampler (no runtime branching on cache strategy)
             const float scalar = sampler.sample(make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep));
             
             // Update min/max with single memory access
@@ -210,6 +214,37 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
     
     return result;
+}
+
+/**
+ * @brief Wrapper that creates sampler based on cache strategy
+ * 
+ * This is the entry point called from render kernels. It reads the cache strategy
+ * once and dispatches to the appropriate templated implementation.
+ */
+template<typename INRModel>
+__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
+{
+    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
+    
+    // Read cache strategy and create appropriate sampler
+    const int cacheStrategy = launchParams.cacheStrategy;
+    
+    if (cacheStrategy == static_cast<int>(CacheStrategy::TSS)) {
+        // Create TSS sampler - stochastic refresh for time-varying data
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+    } else if (cacheStrategy == static_cast<int>(CacheStrategy::LAZY)) {
+        // Create lazy-cached sampler - cache memory is copied into sampler
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+    } else {
+        // Create direct sampler - no caching
+        auto sampler = makeDirectSampler(model);
+        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+    }
 }
 
 //=============================================================================
@@ -720,6 +755,38 @@ __global__ void wf_traverse_kernel(
     // PAUSE means we're waiting for INR eval or yielded for timeout prevention
 }
 
+/**
+ * @brief Wavefront INR evaluation kernel (templated on sampler type)
+ * 
+ * Evaluates INR at sample coordinates using the specified sampler.
+ * The sampler carries its cache memory internally - no per-sample pointer lookups.
+ */
+template<typename INRModel, typename Sampler>
+__global__ void wf_inr_evaluate_kernel_impl(
+    float4* sample_coords,
+    int* sample_ray_indices,
+    TraversalState* ray_states,
+    int sample_count,
+    Sampler sampler)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= sample_count)
+        return;
+    
+    float4 coord = sample_coords[idx];
+    int ray_idx = sample_ray_indices[idx];
+    
+    float value = sampler.sample(coord);
+    
+    ray_states[ray_idx].sample = value;
+}
+
+/**
+ * @brief Wavefront INR evaluate kernel entry point
+ * 
+ * Creates the appropriate sampler type based on cache strategy and
+ * dispatches to the templated implementation.
+ */
 template<typename INRModel>
 __global__ void wf_inr_evaluate_kernel(
     float4* sample_coords,
@@ -736,12 +803,24 @@ __global__ void wf_inr_evaluate_kernel(
     float4 coord = sample_coords[idx];
     int ray_idx = sample_ray_indices[idx];
     
-    // Setup sampler based on cache strategy
-    CacheMem* surfaceCache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
-    CacheStrategy cacheStrategy = static_cast<CacheStrategy>(launchParams.cacheStrategy);
-    Sampler<INRModel> sampler(model, surfaceCache, cacheStrategy);
+    // Read cache strategy once and create sampler
+    const int cacheStrategy = launchParams.cacheStrategy;
+    float value;
     
-    float value = sampler.sample(coord);
+    if (cacheStrategy == static_cast<int>(CacheStrategy::TSS)) {
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        // Use thread idx + frameID for seed (generates different refresh decisions per sample/frame)
+        unsigned int seed = idx ^ (launchParams.accumID * 0x9E3779B9u);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        value = sampler.sample(coord);
+    } else if (cacheStrategy == static_cast<int>(CacheStrategy::LAZY)) {
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        value = sampler.sample(coord);
+    } else {
+        auto sampler = makeDirectSampler(model);
+        value = sampler.sample(coord);
+    }
     
     ray_states[ray_idx].sample = value;
 }
@@ -880,10 +959,10 @@ extern "C" void launch_wavefront_finalize(
 }
 
 //=============================================================================
-// SURFACE CACHE CLEAR KERNEL
+// LAZY CACHE CLEAR KERNEL
 //=============================================================================
 
-__global__ void clear_surface_cache_kernel(cudaSurfaceObject_t surface, uint3 dims)
+__global__ void clear_lazy_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -894,10 +973,10 @@ __global__ void clear_surface_cache_kernel(cudaSurfaceObject_t surface, uint3 di
     
     // Write NaN to indicate uninitialized/invalid cache entry
     float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
-    surf3Dwrite(nan_val, surface, x * sizeof(float), y, z);
+    surf3Dwrite(nan_val, cache, x * sizeof(float), y, z);
 }
 
-extern "C" void launch_clear_surface_cache(cudaSurfaceObject_t surface, uint3 dims)
+extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t cache, uint3 dims)
 {
     // Use 8x8x8 thread blocks for good occupancy on 3D grids
     dim3 block_size(8, 8, 8);
@@ -907,6 +986,39 @@ extern "C" void launch_clear_surface_cache(cudaSurfaceObject_t surface, uint3 di
         (dims.z + block_size.z - 1) / block_size.z
     );
     
-    clear_surface_cache_kernel<<<grid_size, block_size>>>(surface, dims);
+    clear_lazy_cache_kernel<<<grid_size, block_size>>>(cache, dims);
+    // Note: No cudaDeviceSynchronize() - let it run async
+}
+
+//=============================================================================
+// TEMPORAL CACHE CLEAR KERNEL (float2: value, time)
+//=============================================================================
+
+__global__ void clear_temporal_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+    
+    // Write (NaN, 0) to indicate uninitialized cache entry
+    float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
+    float2 init_val = make_float2(nan_val, 0.0f);
+    surf3Dwrite(init_val, cache, x * sizeof(float2), y, z);
+}
+
+extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    clear_temporal_cache_kernel<<<grid_size, block_size>>>(cache, dims);
     // Note: No cudaDeviceSynchronize() - let it run async
 }

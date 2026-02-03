@@ -210,12 +210,14 @@ public:
     float& getTimeStep() override { return timeStep; }
     
     // Cache control
-    void setCacheStrategy(int strategy);  // 0 = none, 1 = surface
+    void setCacheStrategy(int strategy);  // 0 = none, 1 = lazy, 2 = temporal_lazy
     int getCacheStrategy() const;
     bool isCacheEnabled() const;
     void setCacheSize(int sizeMB);
     int getCacheSizeMB() const;
-    void clearCache();  // Reset surface cache to uninitialized state
+    void clearCache();  // Reset cache to uninitialized state
+    void setTemporalSensitivity(float sensitivity);  // For temporal_lazy cache
+    float getTemporalSensitivity() const;
 
     // Public members for backward compatibility
     Camera camera;
