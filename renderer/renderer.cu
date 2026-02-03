@@ -782,12 +782,12 @@ __global__ void wf_inr_evaluate_kernel_impl(
 }
 
 /**
- * @brief Wavefront INR evaluate kernel entry point
+ * @brief Wavefront INR evaluate kernel (compile-time strategy dispatch)
  * 
- * Creates the appropriate sampler type based on cache strategy and
- * dispatches to the templated implementation.
+ * Uses if constexpr for zero-cost abstraction - no runtime branching.
+ * Uses the ray's seed for TSS stochastic decisions for proper correlation.
  */
-template<typename INRModel>
+template<CacheStrategy Strategy, typename INRModel>
 __global__ void wf_inr_evaluate_kernel(
     float4* sample_coords,
     int* sample_ray_indices,
@@ -803,17 +803,17 @@ __global__ void wf_inr_evaluate_kernel(
     float4 coord = sample_coords[idx];
     int ray_idx = sample_ray_indices[idx];
     
-    // Read cache strategy once and create sampler
-    const int cacheStrategy = launchParams.cacheStrategy;
+    // Use the ray's seed for proper temporal correlation
+    unsigned int seed = ray_states[ray_idx].seed;
+    
     float value;
     
-    if (cacheStrategy == static_cast<int>(CacheStrategy::TSS)) {
+    // COMPILE-TIME STRATEGY DISPATCH - No runtime branching!
+    if constexpr (Strategy == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
-        // Use thread idx + frameID for seed (generates different refresh decisions per sample/frame)
-        unsigned int seed = idx ^ (launchParams.accumID * 0x9E3779B9u);
         auto sampler = makeTSSSampler(model, d_cache, seed);
         value = sampler.sample(coord);
-    } else if (cacheStrategy == static_cast<int>(CacheStrategy::LAZY)) {
+    } else if constexpr (Strategy == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
         value = sampler.sample(coord);
@@ -882,13 +882,32 @@ __global__ void wf_finalize_kernel(
 // WAVEFRONT KERNEL LAUNCHERS - Explicit Instantiation
 //=============================================================================
 
-template __global__ void wf_inr_evaluate_kernel<DefaultINRModel>(
-    float4*, int*, TraversalState*, int);
+// Explicit instantiation macro for wavefront INR evaluate kernel
+#define INSTANTIATE_WF_INR_KERNEL(Strategy) \
+    template __global__ void wf_inr_evaluate_kernel<Strategy, DefaultINRModel>( \
+        float4*, int*, TraversalState*, int)
 
+INSTANTIATE_WF_INR_KERNEL(CacheStrategy::NONE);
+INSTANTIATE_WF_INR_KERNEL(CacheStrategy::LAZY);
+INSTANTIATE_WF_INR_KERNEL(CacheStrategy::TSS);
+
+#undef INSTANTIATE_WF_INR_KERNEL
+
+// Kernel launcher with compile-time dispatch (single branch at host level)
 static void launch_wf_inr_evaluate(float4* coords, int* indices, TraversalState* states, 
-                                int count, dim3 grid, dim3 block)
+                                int count, dim3 grid, dim3 block, int cacheStrategy)
 {
-    wf_inr_evaluate_kernel<DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+    switch (static_cast<CacheStrategy>(cacheStrategy)) {
+        case CacheStrategy::TSS:
+            wf_inr_evaluate_kernel<CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            break;
+        case CacheStrategy::LAZY:
+            wf_inr_evaluate_kernel<CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            break;
+        default:
+            wf_inr_evaluate_kernel<CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            break;
+    }
 }
 
 extern "C" void launch_wavefront_init_rays(
@@ -932,7 +951,8 @@ extern "C" void launch_wavefront_inr_evaluate(
     int* sample_ray_indices,
     TraversalState* ray_states,
     int sample_count,
-    int modelType)
+    int modelType,
+    int cacheStrategy)
 {
     if (sample_count <= 0) return;
     
@@ -940,7 +960,7 @@ extern "C" void launch_wavefront_inr_evaluate(
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
     launch_wf_inr_evaluate(sample_coords, sample_ray_indices, ray_states, 
-                       sample_count, grid_size, block_size);
+                       sample_count, grid_size, block_size, cacheStrategy);
 }
 
 extern "C" void launch_wavefront_finalize(

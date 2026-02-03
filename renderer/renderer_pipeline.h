@@ -41,6 +41,7 @@ struct RenderContext {
     int width;                       // Frame width
     int height;                      // Frame height
     int modelType;                   // INR model type enum
+    int cacheStrategy;               // Cache strategy (0=none, 1=lazy, 2=TSS)
     MacrocellGrid* macrocellGrid;    // Acceleration structure (can be null)
     WavefrontBuffers* wfBuffers;     // Wavefront buffers (only for wavefront pipeline)
 };

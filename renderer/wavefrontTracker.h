@@ -52,6 +52,7 @@ struct WavefrontBuffers {
 /**
  * @brief Main entry point for wavefront tracking rendering
  * @param modelType INR model type (0 = FCNN, add more as needed)
+ * @param cacheStrategy Cache strategy (0=none, 1=lazy, 2=TSS)
  */
 extern "C" void launch_wavefront_tracking(
     unsigned char* framebuffer,
@@ -59,5 +60,6 @@ extern "C" void launch_wavefront_tracking(
     int height,
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
-    int modelType
+    int modelType,
+    int cacheStrategy
 );

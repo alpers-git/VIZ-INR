@@ -29,7 +29,8 @@ extern "C" void launch_wavefront_tracking(
     int width, int height,
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
-    int modelType);
+    int modelType,
+    int cacheStrategy);
 
 //=============================================================================
 // SIMPLE PIPELINE IMPLEMENTATIONS
@@ -66,7 +67,7 @@ void WavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderCont
     }
     launch_wavefront_tracking(
         ctx.framebuffer, ctx.width, ctx.height,
-        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType);
+        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy);
 }
 
 // Explicit template instantiations for FCNN model

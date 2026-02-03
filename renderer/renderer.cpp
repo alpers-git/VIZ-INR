@@ -697,6 +697,7 @@ void Renderer::render() {
     ctx.width = frameResolution.x;
     ctx.height = frameResolution.y;
     ctx.modelType = modelType;
+    ctx.cacheStrategy = pimpl_->cache_strategy;
     ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
     ctx.wfBuffers = pimpl_->wavefrontBuffers;
     
@@ -711,7 +712,7 @@ void Renderer::render() {
             }
             launch_wavefront_tracking(
                 ctx.framebuffer, ctx.width, ctx.height,
-                ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType);
+                ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
         } else {
             launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
                              static_cast<int>(strategy_), modelType, ctx.macrocellGrid);

@@ -97,7 +97,8 @@ extern "C" void launch_wavefront_inr_evaluate(
     int* sample_ray_indices,
     TraversalState* ray_states,
     int sample_count,
-    int modelType
+    int modelType,
+    int cacheStrategy
 );
 
 extern "C" void launch_wavefront_finalize(
@@ -117,7 +118,8 @@ extern "C" void launch_wavefront_tracking(
     int height,
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
-    int modelType)
+    int modelType,
+    int cacheStrategy)
 {
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
@@ -172,7 +174,8 @@ extern "C" void launch_wavefront_tracking(
             sample_ray_indices,
             ray_states,
             sample_count,
-            modelType
+            modelType,
+            cacheStrategy
         );
         cudaDeviceSynchronize();
     }
