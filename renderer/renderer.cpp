@@ -56,6 +56,13 @@ extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst,
                                          int dst_width, int dst_height);
 extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int width, int height,
                                                MacrocellGrid* grid);
+extern "C" void launch_multi_wavefront_tracking(
+    unsigned char* framebuffer,
+    int width, int height,
+    MacrocellGrid* grid,
+    WavefrontBuffers* wavefront_buffers,
+    int modelType,
+    int cacheStrategy);
 
 struct Renderer::Impl {
     // CRTP Pipeline (created via factory based on strategy/model type)
@@ -168,6 +175,7 @@ struct Renderer::Impl {
         launchParams.surfaceCache = nullptr;
         launchParams.temporalCache = nullptr;
         launchParams.temporalSensitivity = 1.0f;  // Default sensitivity
+        launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
     }
     
     ~Impl() {
@@ -676,7 +684,8 @@ void Renderer::render() {
     // Update majorants if transfer function changed (for strategies that use macrocells)
     if ((strategy_ == RenderStrategy::DELTA_TRACKER || 
          strategy_ == RenderStrategy::MAJORANT_VISUALIZER ||
-         strategy_ == RenderStrategy::WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
+         strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
+         strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
         pimpl_->updateMacrocellMajorants();
     }
     
@@ -706,13 +715,20 @@ void Renderer::render() {
         pimpl_->pipeline->execute(ctx);
     } else {
         // Fallback: direct dispatch for when pipeline not yet created
-        if (strategy_ == RenderStrategy::WAVEFRONT_TRACKER && ctx.macrocellGrid) {
+        if ((strategy_ == RenderStrategy::WAVEFRONT_TRACKER || 
+             strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) && ctx.macrocellGrid) {
             if (pimpl_->wavefrontBuffers) {
                 pimpl_->wavefrontBuffers->resetForNewFrame();
             }
-            launch_wavefront_tracking(
-                ctx.framebuffer, ctx.width, ctx.height,
-                ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
+            if (strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+                launch_multi_wavefront_tracking(
+                    ctx.framebuffer, ctx.width, ctx.height,
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
+            } else {
+                launch_wavefront_tracking(
+                    ctx.framebuffer, ctx.width, ctx.height,
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
+            }
         } else {
             launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
                              static_cast<int>(strategy_), modelType, ctx.macrocellGrid);
@@ -1088,6 +1104,16 @@ void Renderer::setTemporalSensitivity(float sensitivity) {
 
 float Renderer::getTemporalSensitivity() const {
     return pimpl_->temporal_sensitivity;
+}
+
+void Renderer::setNumWaves(int numWaves) {
+    // Clamp to valid range
+    numWaves = std::max(1, std::min(32, numWaves));
+    pimpl_->launchParams.numWaves = numWaves;
+}
+
+int Renderer::getNumWaves() const {
+    return pimpl_->launchParams.numWaves;
 }
 
 int Renderer::getCacheSizeMB() const {

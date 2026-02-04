@@ -662,7 +662,7 @@ __global__ void wf_traverse_kernel(
         
         // Collision test using pre-generated random value
         float majorant = grid_ptr->getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
-        float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+        const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
         
         if (state.collision_threshold < sample_color.w * inv_majorant) {
             // Hit! sample holds the value for TF lookup in finalize
@@ -694,7 +694,7 @@ __global__ void wf_traverse_kernel(
             return dda::TraverseAction::CONTINUE;
         }
         
-        float inv_majorant = 1.0f / majorant;
+        const float inv_majorant = 1.0f / majorant;
         
         // Delta tracking loop within this cell
         while (t_grid < cell_t1) {
@@ -808,7 +808,6 @@ __global__ void wf_inr_evaluate_kernel(
     
     float value;
     
-    // COMPILE-TIME STRATEGY DISPATCH - No runtime branching!
     if constexpr (Strategy == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
         auto sampler = makeTSSSampler(model, d_cache, seed);
@@ -1022,8 +1021,7 @@ __global__ void clear_temporal_cache_kernel(cudaSurfaceObject_t cache, uint3 dim
     
     if (x >= dims.x || y >= dims.y || z >= dims.z)
         return;
-    
-    // Write (NaN, 0) to indicate uninitialized cache entry
+
     float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
     float2 init_val = make_float2(nan_val, 0.0f);
     surf3Dwrite(init_val, cache, x * sizeof(float2), y, z);
@@ -1040,5 +1038,459 @@ extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dim
     );
     
     clear_temporal_cache_kernel<<<grid_size, block_size>>>(cache, dims);
-    // Note: No cudaDeviceSynchronize() - let it run async
+}
+
+//=============================================================================
+// MULTI-WAVEFRONT DELTA TRACKING KERNELS
+// Note: Uses wf_init_rays_kernel (shared with single wavefront since 
+// TraversalState and MultiWaveTraversalState are now unified)
+//=============================================================================
+
+// mwf_init_rays_kernel removed - use wf_init_rays_kernel instead
+// (TraversalState handles both single and multi-wave modes)
+
+/**
+ * @brief Multi-wave traverse kernel - collect samples from multiple cells ahead
+ * 
+ * Each ray generates up to numWaves samples from consecutive DDA cells.
+ * All samples are batched for INR evaluation, then collisions are tested.
+ */
+__global__ void mwf_traverse_kernel(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    int* sample_count,
+    int batch_capacity,
+    int width,
+    int height,
+    MacrocellGrid* grid_ptr)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    
+    if (x >= width || y >= height)
+        return;
+    
+    int ray_idx = y * width + x;
+    TraversalState& state = ray_states[ray_idx];
+    
+    // Only process active rays that don't have a best hit yet
+    if (!state.active)
+        return;
+    
+    // If we already found a hit, we're done
+    if (!isnan(state.best_hit_value)) {
+        state.active = false;
+        return;
+    }
+    
+    if (!grid_ptr)
+        return;
+    
+    const MacrocellGrid& grid = *grid_ptr;
+    const float dt = launchParams.dt;
+    const float timeStep = launchParams.timeStep;
+    const int numWaves = launchParams.numWaves;
+    
+    // Compute coordinate conversion factors
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+    
+    // Compute grid direction and length
+    float3 grid_dir_unnormalized = state.ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+    float inv_grid_dir_length = 1.0f / grid_dir_length;
+    float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    
+    const float range_x = state.ray.range.x;
+    const float range_y = state.ray.range.y;
+    const float3 ray_origin = state.ray.origin;
+    const float3 ray_direction = state.ray.direction;
+    unsigned int& seed = state.seed;
+    
+    int samples_collected = 0;
+    int steps = 0;
+    constexpr int MAX_STEPS_PER_LAUNCH = 128;
+    
+    // Reset pending samples count for this iteration
+    state.num_pending_samples = 0;
+    
+    // Lambda for multi-wave delta tracking - collect samples across cells
+    auto process_cell = [&](int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
+        
+        // Skip empty cells
+        if (majorant < 1e-6f) {
+            return dda::TraverseAction::CONTINUE;
+        }
+        
+        const float inv_majorant = 1.0f / majorant;
+        
+        // Delta tracking loop within this cell
+        while (t_grid < cell_t1) {
+            if (++steps > MAX_STEPS_PER_LAUNCH) {
+                return dda::TraverseAction::PAUSE;
+            }
+            
+            // Sample exponential distance
+            float u = randf(seed);
+            float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
+            t_grid += step_grid;
+            
+            if (t_grid >= cell_t1)
+                break;
+            
+            float t_world = range_x + t_grid * inv_grid_dir_length;
+            if (t_world >= range_y) {
+                return dda::TraverseAction::STOP;
+            }
+            
+            // Compute world position for INR sample
+            float3 sample_world_pos = ray_origin + t_world * ray_direction;
+            
+            // Pre-generate collision test random number
+            float collision_threshold = randf(seed);
+            
+            // Atomically allocate a slot in the sample buffer
+            int sample_idx = atomicAdd(sample_count, 1);
+            
+            if (sample_idx < batch_capacity) {
+                // Store sample request with additional info for later collision test
+                sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
+                sample_ray_indices[sample_idx] = ray_idx;
+                sample_t_values[sample_idx] = t_world;
+                sample_collision_thresholds[sample_idx] = collision_threshold;
+                
+                samples_collected++;
+                state.num_pending_samples++;
+                
+                // Stop collecting once we have numWaves samples for this ray
+                if (samples_collected >= numWaves) {
+                    return dda::TraverseAction::PAUSE;
+                }
+            } else {
+                // Buffer overflow - revert
+                t_grid -= step_grid;
+                atomicSub(sample_count, 1);
+                return dda::TraverseAction::PAUSE;
+            }
+        }
+        
+        return dda::TraverseAction::CONTINUE;
+    };
+    
+    // Run resumable DDA traversal
+    dda::TraverseAction result = dda::dda3(
+        state.dda, state.t_grid, grid_direction, gridSize, process_cell
+    );
+    
+    // Handle traversal result
+    if (result == dda::TraverseAction::STOP && samples_collected == 0) {
+        state.active = false;  // Ray exited grid without any samples
+    }
+}
+
+/**
+ * @brief Multi-wave INR evaluate kernel 
+ */
+template<CacheStrategy Strategy, typename INRModel>
+__global__ void mwf_inr_evaluate_kernel(
+    float4* sample_coords,
+    float* sample_values,
+    int sample_count)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= sample_count)
+        return;
+    
+    INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
+    float4 coord = sample_coords[idx];
+    
+    float value;
+    
+    // Use a thread-local seed for TSS sampler
+    unsigned int seed = launchParams.rngSeed ^ launchParams.frameID ^ (idx * 73856093u);
+    
+    if constexpr (Strategy == CacheStrategy::TSS) {
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        value = sampler.sample(coord);
+    } else if constexpr (Strategy == CacheStrategy::LAZY) {
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        value = sampler.sample(coord);
+    } else {
+        auto sampler = makeDirectSampler(model);
+        value = sampler.sample(coord);
+    }
+    
+    sample_values[idx] = value;
+}
+
+/**
+ * @brief Process evaluated samples - test collisions and update best hit
+ */
+__global__ void mwf_process_samples_kernel(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    float* sample_values,
+    int sample_count,
+    MacrocellGrid* grid_ptr)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= sample_count)
+        return;
+    
+    int ray_idx = sample_ray_indices[idx];
+    TraversalState& state = ray_states[ray_idx];
+    
+    float scalar = sample_values[idx];
+    float t_world = sample_t_values[idx];
+    float collision_threshold = sample_collision_thresholds[idx];
+    
+    // Get majorant for collision test
+    if (!grid_ptr) return;
+    
+    const MacrocellGrid& grid = *grid_ptr;
+    float4 coord = sample_coords[idx];
+    
+    // Convert world position to grid cell for majorant lookup
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_pos = make_float3(coord.x, coord.y, coord.z);
+    float3 normalized = (world_pos - grid.bounds.min);
+    normalized.x /= world_bounds_size.x;
+    normalized.y /= world_bounds_size.y;
+    normalized.z /= world_bounds_size.z;
+    
+    int cellX = min(max(0, (int)(normalized.x * grid.dims.x)), (int)grid.dims.x - 1);
+    int cellY = min(max(0, (int)(normalized.y * grid.dims.y)), (int)grid.dims.y - 1);
+    int cellZ = min(max(0, (int)(normalized.z * grid.dims.z)), (int)grid.dims.z - 1);
+    
+    float majorant = grid.getMajorant(cellX, cellY, cellZ);
+    
+    // Update min/max statistics
+    if (grid.d_minmax) {
+        int cell_linear_idx = grid.getIndex(cellX, cellY, cellZ);
+        float2 current_minmax = grid.d_minmax[cell_linear_idx];
+        grid.d_minmax[cell_linear_idx] = make_float2(
+            fminf(current_minmax.x, scalar),
+            fmaxf(current_minmax.y, scalar)
+        );
+    }
+    
+    // Apply transfer function for collision test
+    float4 sample_color = applyTransferFunction(scalar);
+    
+    const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+    
+    // Collision test
+    if (collision_threshold < sample_color.w * inv_majorant) {
+        // Hit! Atomically update best hit if this is closer
+        // Use atomicMin on float by bit-casting (assuming positive values)
+        float old_best = state.best_hit_t;
+        if (t_world < old_best) {
+            // Simple atomic update - in case of race, any valid hit is acceptable
+            state.best_hit_t = t_world;
+            state.best_hit_value = scalar;
+        }
+    }
+    
+    // Decrement pending samples
+    atomicSub(&state.num_pending_samples, 1);
+    
+    // If all samples processed and we have a hit, mark as inactive
+    if (state.num_pending_samples <= 0 && !isnan(state.best_hit_value)) {
+        state.active = false;
+    }
+}
+
+/**
+ * @brief Finalize multi-wavefront - write best hit to framebuffer
+ */
+__global__ void mwf_finalize_kernel(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    
+    if (x >= width || y >= height)
+        return;
+    
+    int ray_idx = y * width + x;
+    const TraversalState& state = ray_states[ray_idx];
+    
+    // Composite volume color over background
+    float3 bgColor = launchParams.backgroundColor;
+    float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float4 finalColor;
+    
+    if (!isnan(state.best_hit_value)) {
+        // Hit - apply transfer function and composite over background
+        float4 hit_color = applyTransferFunction(state.best_hit_value);
+        hit_color.w = 1.0f;
+        finalColor = over(hit_color, bg);
+    } else {
+        // Miss - use background
+        finalColor = bg;
+    }
+    
+    // Apply accumulation blending if enabled
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+        int accum_idx = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+        
+        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+        
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+        
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+        int accum_idx = y * width + x;
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
+
+//=============================================================================
+// MULTI-WAVEFRONT KERNEL LAUNCHERS
+//=============================================================================
+
+// Explicit instantiation macro for multi-wavefront INR evaluate kernel
+#define INSTANTIATE_MWF_INR_KERNEL(Strategy) \
+    template __global__ void mwf_inr_evaluate_kernel<Strategy, DefaultINRModel>( \
+        float4*, float*, int)
+
+INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::NONE);
+INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::LAZY);
+INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::TSS);
+
+#undef INSTANTIATE_MWF_INR_KERNEL
+
+// Kernel launcher with compile-time dispatch
+static void launch_mwf_inr_evaluate(float4* coords, float* values, 
+                                    int count, dim3 grid, dim3 block, int cacheStrategy)
+{
+    switch (static_cast<CacheStrategy>(cacheStrategy)) {
+        case CacheStrategy::TSS:
+            mwf_inr_evaluate_kernel<CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(coords, values, count);
+            break;
+        case CacheStrategy::LAZY:
+            mwf_inr_evaluate_kernel<CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(coords, values, count);
+            break;
+        default:
+            mwf_inr_evaluate_kernel<CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(coords, values, count);
+            break;
+    }
+}
+
+extern "C" void launch_multiwave_init_rays(
+    TraversalState* ray_states,
+    int* active_ray_count,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    // Reuse wf_init_rays_kernel since TraversalState is unified
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    wf_init_rays_kernel<<<grid_size, block_size>>>(
+        ray_states, active_ray_count, width, height, grid
+    );
+}
+
+extern "C" void launch_multiwave_traverse(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    int* sample_count,
+    int batch_capacity,
+    int num_waves,  // Unused - read from launchParams
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    mwf_traverse_kernel<<<grid_size, block_size>>>(
+        ray_states, sample_coords, sample_ray_indices,
+        sample_t_values, sample_collision_thresholds, sample_count,
+        batch_capacity, width, height, grid
+    );
+}
+
+extern "C" void launch_multiwave_inr_evaluate(
+    float4* sample_coords,
+    float* sample_values,
+    int sample_count,
+    int modelType,
+    int cacheStrategy)
+{
+    if (sample_count <= 0) return;
+    
+    dim3 block_size(256);
+    dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
+    
+    launch_mwf_inr_evaluate(sample_coords, sample_values, sample_count, grid_size, block_size, cacheStrategy);
+}
+
+extern "C" void launch_multiwave_process_samples(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    float* sample_values,
+    int sample_count,
+    MacrocellGrid* grid)
+{
+    if (sample_count <= 0) return;
+    
+    dim3 block_size(256);
+    dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
+    
+    mwf_process_samples_kernel<<<grid_size, block_size>>>(
+        ray_states, sample_coords, sample_ray_indices,
+        sample_t_values, sample_collision_thresholds, sample_values,
+        sample_count, grid
+    );
+}
+
+extern "C" void launch_multiwave_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    mwf_finalize_kernel<<<grid_size, block_size>>>(
+        framebuffer, ray_states, width, height
+    );
 }

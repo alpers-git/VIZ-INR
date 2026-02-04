@@ -49,4 +49,7 @@ struct LaunchParameters {
     void* surfaceCache;                 // Device pointer to CacheMem struct (3D voxel cache)
     void* temporalCache;                // Device pointer to TemporalCacheMem struct (float2 cache)
     float temporalSensitivity;          // Controls stochastic refresh rate (higher = more aggressive)
+    
+    // Multi-wavefront tracking parameters
+    int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)
 };

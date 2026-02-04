@@ -182,6 +182,10 @@ void Viewer::AddArguments()
               "  none  - No caching, direct INR evaluation\n"
               "  lazy  - Spatial-only lazy voxel cache\n"
               "  tss   - Temporally Stochastic Sampler with stochastic refresh");
+    program->add_argument("-w", "--waves")
+        .default_value(4)
+        .scan<'i', int>()
+        .help("Number of look-ahead waves for multi-wavefront tracking (default: 4)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -249,6 +253,8 @@ void Viewer::Run()
         strategy = RenderStrategy::DELTA_TRACKER;
     } else if (strategyStr == "wavefront") {
         strategy = RenderStrategy::WAVEFRONT_TRACKER;
+    } else if (strategyStr == "multiwave") {
+        strategy = RenderStrategy::MULTI_WAVEFRONT_TRACKER;
     } else if (strategyStr == "dbg_maj") {
         strategy = RenderStrategy::MAJORANT_VISUALIZER;
     } else {
@@ -373,6 +379,13 @@ void Viewer::Run()
     }
     if (cacheStrategyId == 2) {
         renderer->setTemporalSensitivity(temporalSensitivity);
+    }
+    
+    // Set number of waves for multi-wavefront tracking
+    int numWaves = program->get<int>("--waves");
+    renderer->setNumWaves(numWaves);
+    if (strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+        std::cout << "Multi-wavefront tracking with " << numWaves << " waves" << std::endl;
     }
 
 
@@ -701,6 +714,8 @@ std::pair<const char*, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy strat
             return {"Delta Tracker", ImVec4(0.4f, 0.6f, 1.0f, 1.0f)};  // Blue tint
         case RenderStrategy::WAVEFRONT_TRACKER:
             return {"Wavefront Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)};  // Darker blue tint
+        case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
+            return {"Multi-Wavefront Tracker", ImVec4(0.6f, 0.3f, 0.9f, 1.0f)};  // Purple tint
         case RenderStrategy::MAJORANT_VISUALIZER:
             return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)};  // Green
         default:
@@ -861,13 +876,36 @@ void Viewer::DrawGUI() {
             prev_bg.z != renderer->backgroundColor.z) {
             renderer->resetAccumulation();
         }
+        
+        // Number of Waves control - only show for multi-wavefront tracker
+        if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+            ImGui::Separator();
+            int numWaves = renderer->getNumWaves();
+            ImGui::Text("Number of Waves: %d", numWaves);
+            ImGui::SameLine();
+            if (ImGui::Button("-##waves") && numWaves > 1) {
+                renderer->setNumWaves(numWaves - 1);
+                renderer->resetAccumulation();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("+##waves") && numWaves < 32) {
+                renderer->setNumWaves(numWaves + 1);
+                renderer->resetAccumulation();
+            }
+            ImGui::SameLine();
+            if (ImGui::SliderInt("##wavesSlider", &numWaves, 1, 32)) {
+                renderer->setNumWaves(numWaves);
+                renderer->resetAccumulation();
+            }
+        }
     }
 
     // Time Step slider - uses temporal range from command line
     if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f")) {
         renderer->resetAccumulation();
-        // Clear surface cache since cached values are time-dependent
-        if (renderer->isCacheEnabled()) {
+        // Only clear LAZY cache when time changes - it has no temporal awareness
+        // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
+        if (renderer->getCacheStrategy() == 1) {  // LAZY only
             renderer->clearCache();
         }
     }

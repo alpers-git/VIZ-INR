@@ -139,4 +139,17 @@ public:
     void execute_impl(const pipeline::RenderContext& ctx);
 };
 
+/**
+ * @brief Multi-Wavefront Tracking pipeline - multi-wave look-ahead batch evaluation
+ * 
+ * Similar to wavefront tracking but samples multiple DDA cells ahead per ray.
+ * The closest non-null collision is chosen from all sampled waves.
+ */
+template<typename INRModel>
+class MultiWavefrontTrackerPipeline : public pipeline::WavefrontRenderPipeline<MultiWavefrontTrackerPipeline<INRModel>> {
+public:
+    static constexpr int strategy_id = 4;  // RenderStrategy::MULTI_WAVEFRONT_TRACKER
+    void execute_impl(const pipeline::RenderContext& ctx);
+};
+
 } // namespace renderer

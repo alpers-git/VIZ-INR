@@ -71,7 +71,8 @@ enum class RenderStrategy : int {
     RAY_MARCHER = 0,
     DELTA_TRACKER = 1,
     MAJORANT_VISUALIZER = 2,
-    WAVEFRONT_TRACKER = 3
+    WAVEFRONT_TRACKER = 3,
+    MULTI_WAVEFRONT_TRACKER = 4
 };
 
 //=============================================================================
@@ -218,6 +219,10 @@ public:
     void clearCache();  // Reset cache to uninitialized state
     void setTemporalSensitivity(float sensitivity);  // For temporal_lazy cache
     float getTemporalSensitivity() const;
+    
+    // Multi-wavefront control
+    void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
+    int getNumWaves() const;
 
     // Public members for backward compatibility
     Camera camera;

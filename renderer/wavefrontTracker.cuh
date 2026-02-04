@@ -14,7 +14,7 @@ struct MacrocellGrid;
  * @brief CUDA-specific definitions for wavefront tracking
  * 
  * This header provides:
- * - RayState struct for per-ray persistent state
+ * - TraversalState struct for per-ray persistent state (unified for both modes)
  * - Ray status constants
  * - Maximum iteration constant
  * 
@@ -28,15 +28,19 @@ struct MacrocellGrid;
 // Maximum iterations per frame to prevent infinite loops
 constexpr int WAVEFRONT_MAX_ITERATIONS = 256;
 
+// Maximum number of look-ahead waves for multi-wavefront tracking
+constexpr int MAX_WAVES = 32;
+
 //=============================================================================
-// TRAVERSAL STATE
+// UNIFIED TRAVERSAL STATE
 //=============================================================================
 
 /**
- * @brief Per-ray persistent state for wavefront tracking
+ * @brief Unified per-ray persistent state for wavefront and multi-wavefront tracking
  * 
- * Stores all information needed to pause and resume wavefront tracking.
- * This struct is stored per-pixel and persists across kernel launches.
+ * This struct is designed to work for both single-sample wavefront tracking
+ * and multi-wave look-ahead tracking. The additional fields for multi-wave
+ * mode have minimal memory overhead.
  */
 struct TraversalState {
     // Ray geometry and intersection range
@@ -54,9 +58,14 @@ struct TraversalState {
     // Status flag
     bool active;         // true = traversing, false = finished (hit or miss)
     
-    // Sampled scalar (NaN = no pending sample or miss, valid = pending sample or hit)
-    float sample;
+    // Single-sample mode fields (wavefront tracker)
+    float sample;                // Sampled scalar (NaN = no pending sample)
     float collision_threshold;   // Random value for collision test
+    
+    // Multi-wave mode fields (multi-wavefront tracker)
+    int num_pending_samples;     // Number of samples awaiting evaluation
+    float best_hit_t;            // Best hit distance (smallest t_world with collision)
+    float best_hit_value;        // Scalar value at best hit
     
     // Default constructor - inactive state
     __device__ __host__ TraversalState() :
@@ -66,7 +75,10 @@ struct TraversalState {
         seed(0),
         active(false),
         sample(nanf("")),
-        collision_threshold(0.0f) {}
+        collision_threshold(0.0f),
+        num_pending_samples(0),
+        best_hit_t(1e20f),
+        best_hit_value(nanf("")) {}
     
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -76,7 +88,10 @@ struct TraversalState {
         seed(s),
         active(false),
         sample(nanf("")),
-        collision_threshold(0.0f) {}
+        collision_threshold(0.0f),
+        num_pending_samples(0),
+        best_hit_t(1e20f),
+        best_hit_value(nanf("")) {}
     
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -86,7 +101,20 @@ struct TraversalState {
         seed(s),
         active(true),
         sample(nanf("")),
-        collision_threshold(0.0f) {}
+        collision_threshold(0.0f),
+        num_pending_samples(0),
+        best_hit_t(1e20f),
+        best_hit_value(nanf("")) {}
+        
+    // Reset multi-wave fields for new iteration
+    __device__ __host__ void resetMultiWave() {
+        num_pending_samples = 0;
+        best_hit_t = 1e20f;
+        best_hit_value = nanf("");
+    }
 };
+
+// Alias for backward compatibility (MultiWaveTraversalState is now just TraversalState)
+using MultiWaveTraversalState = TraversalState;
 
 #endif // WAVEFRONT_TRACKER_CUH

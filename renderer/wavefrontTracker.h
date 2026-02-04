@@ -18,7 +18,8 @@ constexpr int DEFAULT_BATCH_CAPACITY = 4 * 1024 * 1024;  // 4M samples
 /**
  * @brief Buffers for wavefront INR evaluation (host-side management)
  * 
- * This struct manages GPU memory for the wavefront tracking pipeline.
+ * This struct manages GPU memory for both wavefront and multi-wavefront tracking.
+ * The unified TraversalState works for both modes.
  * All device pointers are opaque to C++ code.
  */
 struct WavefrontBuffers {
@@ -27,9 +28,12 @@ struct WavefrontBuffers {
     void* d_sample_values;      // float* - INR evaluation results
     void* d_sample_ray_indices; // int* - ray index for each sample
     void* d_sample_count;       // int* - atomic counter
-    void* d_ray_states;         // RayState* - per-ray state
+    void* d_ray_states;         // TraversalState* - unified per-ray state (works for both modes)
     void* d_active_ray_count;   // int* - active ray counter
-    // Note: Global cache is managed separately in launchParams.globalCache
+    
+    // Multi-wavefront additional sample metadata (stored separately for coalesced access)
+    void* d_sample_t_values;        // float* - t_world for each sample
+    void* d_sample_collision_thresholds; // float* - collision thresholds for each sample
     
     // Capacity
     int wavefront_capacity;
@@ -55,6 +59,31 @@ struct WavefrontBuffers {
  * @param cacheStrategy Cache strategy (0=none, 1=lazy, 2=TSS)
  */
 extern "C" void launch_wavefront_tracking(
+    unsigned char* framebuffer,
+    int width,
+    int height,
+    MacrocellGrid* grid,
+    WavefrontBuffers* wavefront_buffers,
+    int modelType,
+    int cacheStrategy
+);
+
+/**
+ * @brief Main entry point for multi-wavefront tracking rendering
+ * 
+ * Multi-wavefront tracking samples multiple DDA cells ahead per ray,
+ * batching INR queries across waves. The closest non-null collision
+ * is chosen from all sampled positions.
+ * 
+ * @param framebuffer Output framebuffer
+ * @param width Frame width
+ * @param height Frame height
+ * @param grid Macrocell acceleration structure
+ * @param wavefront_buffers Buffers for wavefront processing
+ * @param modelType INR model type (0 = FCNN)
+ * @param cacheStrategy Cache strategy (0=none, 1=lazy, 2=TSS)
+ */
+extern "C" void launch_multi_wavefront_tracking(
     unsigned char* framebuffer,
     int width,
     int height,

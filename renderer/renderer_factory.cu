@@ -32,6 +32,14 @@ extern "C" void launch_wavefront_tracking(
     int modelType,
     int cacheStrategy);
 
+extern "C" void launch_multi_wavefront_tracking(
+    unsigned char* framebuffer,
+    int width, int height,
+    MacrocellGrid* grid,
+    WavefrontBuffers* wavefront_buffers,
+    int modelType,
+    int cacheStrategy);
+
 //=============================================================================
 // SIMPLE PIPELINE IMPLEMENTATIONS
 //=============================================================================
@@ -70,11 +78,23 @@ void WavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderCont
         ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy);
 }
 
+template<typename INRModel>
+void MultiWavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderContext& ctx)
+{
+    if (ctx.wfBuffers) {
+        ctx.wfBuffers->resetForNewFrame();
+    }
+    launch_multi_wavefront_tracking(
+        ctx.framebuffer, ctx.width, ctx.height,
+        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy);
+}
+
 // Explicit template instantiations for FCNN model
 template class RayMarchPipeline<neural::FCNNModelDevice>;
 template class DeltaTrackingPipeline<neural::FCNNModelDevice>;
 template class MajorantVisPipeline<neural::FCNNModelDevice>;
 template class WavefrontTrackerPipeline<neural::FCNNModelDevice>;
+template class MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>;
 
 } // namespace renderer
 
@@ -110,6 +130,11 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::WavefrontTrackerPipeline<neural::FCNNModelDevice>>();
             break;
+            
+        case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
+            if (modelType == INR::ModelType::FCNN)
+                return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
+            break;
     }
 
     std::cerr << "Error: Unsupported strategy/model combination" << std::endl;
@@ -126,6 +151,7 @@ const char* renderStrategyToString(RenderStrategy strategy)
         case RenderStrategy::DELTA_TRACKER:     return "Delta Tracker";
         case RenderStrategy::MAJORANT_VISUALIZER: return "Majorant Visualizer";
         case RenderStrategy::WAVEFRONT_TRACKER: return "Wavefront Tracker";
+        case RenderStrategy::MULTI_WAVEFRONT_TRACKER: return "Multi-Wavefront Tracker";
         default: return "Unknown";
     }
 }

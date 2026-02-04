@@ -20,6 +20,7 @@ WavefrontBuffers::WavefrontBuffers()
     : d_sample_coords(nullptr), d_sample_values(nullptr),
       d_sample_ray_indices(nullptr), d_sample_count(nullptr),
       d_ray_states(nullptr), d_active_ray_count(nullptr),
+      d_sample_t_values(nullptr), d_sample_collision_thresholds(nullptr),
       wavefront_capacity(0), num_pixels(0),
       h_sample_count(0), h_active_ray_count(0) {}
 
@@ -35,9 +36,13 @@ void WavefrontBuffers::allocate(int pixels, int capacity) {
     cudaMalloc(&d_sample_values, capacity * sizeof(float));
     cudaMalloc(&d_sample_ray_indices, capacity * sizeof(int));
     cudaMalloc(&d_sample_count, sizeof(int));
+    // Unified TraversalState works for both wavefront and multi-wavefront modes
     cudaMalloc(&d_ray_states, pixels * sizeof(TraversalState));
     cudaMalloc(&d_active_ray_count, sizeof(int));
-    // Note: Global cache is managed separately via GlobalCacheHost in renderer.cpp
+    
+    // Multi-wavefront sample metadata (also allocated for potential mode switching)
+    cudaMalloc(&d_sample_t_values, capacity * sizeof(float));
+    cudaMalloc(&d_sample_collision_thresholds, capacity * sizeof(float));
     
     // Initialize counters
     h_sample_count = 0;
@@ -53,6 +58,8 @@ void WavefrontBuffers::free() {
     if (d_sample_count) { cudaFree(d_sample_count); d_sample_count = nullptr; }
     if (d_ray_states) { cudaFree(d_ray_states); d_ray_states = nullptr; }
     if (d_active_ray_count) { cudaFree(d_active_ray_count); d_active_ray_count = nullptr; }
+    if (d_sample_t_values) { cudaFree(d_sample_t_values); d_sample_t_values = nullptr; }
+    if (d_sample_collision_thresholds) { cudaFree(d_sample_collision_thresholds); d_sample_collision_thresholds = nullptr; }
 }
 
 void WavefrontBuffers::resetForNewFrame() {
@@ -192,5 +199,161 @@ extern "C" void launch_wavefront_tracking(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("CUDA Error in wavefront tracking: %s\n", cudaGetErrorString(err));
+    }
+}
+
+//=============================================================================
+// MULTI-WAVEFRONT TRACKING
+//=============================================================================
+
+// Forward declarations for multi-wavefront kernels (defined in renderer.cu)
+// Forward declarations for multi-wavefront kernels (defined in renderer.cu)
+// Note: MultiWaveTraversalState is an alias for TraversalState (unified struct)
+extern "C" void launch_multiwave_init_rays(
+    TraversalState* ray_states,
+    int* active_ray_count,
+    int width,
+    int height,
+    MacrocellGrid* grid
+);
+
+extern "C" void launch_multiwave_traverse(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    int* sample_count,
+    int batch_capacity,
+    int num_waves,
+    int width,
+    int height,
+    MacrocellGrid* grid
+);
+
+extern "C" void launch_multiwave_process_samples(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    float* sample_t_values,
+    float* sample_collision_thresholds,
+    float* sample_values,
+    int sample_count,
+    MacrocellGrid* grid
+);
+
+extern "C" void launch_multiwave_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height
+);
+
+extern "C" void launch_multiwave_inr_evaluate(
+    float4* sample_coords,
+    float* sample_values,
+    int sample_count,
+    int modelType,
+    int cacheStrategy
+);
+
+extern "C" void launch_multi_wavefront_tracking(
+    unsigned char* framebuffer,
+    int width,
+    int height,
+    MacrocellGrid* grid,
+    WavefrontBuffers* wavefront_buffers,
+    int modelType,
+    int cacheStrategy)
+{
+    if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
+        return;
+
+    // Cast void* to typed pointers - using unified TraversalState for both modes
+    TraversalState* ray_states = reinterpret_cast<TraversalState*>(wavefront_buffers->d_ray_states);
+    int* active_ray_count = reinterpret_cast<int*>(wavefront_buffers->d_active_ray_count);
+    float4* sample_coords = reinterpret_cast<float4*>(wavefront_buffers->d_sample_coords);
+    int* sample_ray_indices = reinterpret_cast<int*>(wavefront_buffers->d_sample_ray_indices);
+    float* sample_t_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_t_values);
+    float* sample_collision_thresholds = reinterpret_cast<float*>(wavefront_buffers->d_sample_collision_thresholds);
+    float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
+    int* sample_count_ptr = reinterpret_cast<int*>(wavefront_buffers->d_sample_count);
+    
+    // Stage 0: Initialize all ray states (reuses same kernel as wavefront - just uses multi-wave fields)
+    launch_multiwave_init_rays(
+        ray_states,
+        active_ray_count,
+        width, height, grid
+    );
+    cudaDeviceSynchronize();
+
+    // Main rendering loop - iterate until all rays terminate
+    int iteration = 0;
+    while (iteration < WAVEFRONT_MAX_ITERATIONS) {
+        iteration++;
+
+        // Reset sample counter for this iteration
+        wavefront_buffers->resetSampleCounter();
+        cudaDeviceSynchronize();
+
+        // Stage 1: Traverse and collect multiple samples per ray across waves
+        // numWaves will be read from launchParams inside the kernel
+        launch_multiwave_traverse(
+            ray_states,
+            sample_coords,
+            sample_ray_indices,
+            sample_t_values,
+            sample_collision_thresholds,
+            sample_count_ptr,
+            wavefront_buffers->wavefront_capacity,
+            0,  // numWaves will be read from launchParams in kernel
+            width, height, grid
+        );
+        cudaDeviceSynchronize();
+
+        // Get sample count from device
+        wavefront_buffers->syncCounters();
+        int sample_count = wavefront_buffers->h_sample_count;
+
+        // If no samples needed, all rays are done
+        if (sample_count == 0)
+            break;
+
+        // Stage 2: Wavefront INR evaluation for all samples
+        launch_multiwave_inr_evaluate(
+            sample_coords,
+            sample_values,
+            sample_count,
+            modelType,
+            cacheStrategy
+        );
+        cudaDeviceSynchronize();
+        
+        // Stage 3: Process evaluated samples - find hits and update best_hit
+        launch_multiwave_process_samples(
+            ray_states,
+            sample_coords,
+            sample_ray_indices,
+            sample_t_values,
+            sample_collision_thresholds,
+            sample_values,
+            sample_count,
+            grid
+        );
+        cudaDeviceSynchronize();
+    }
+
+    // Final: Write results to framebuffer using best hit
+    launch_multiwave_finalize(
+        framebuffer,
+        ray_states,
+        width, height
+    );
+    cudaDeviceSynchronize();
+
+    // Check for errors
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA Error in multi-wavefront tracking: %s\n", cudaGetErrorString(err));
     }
 }
