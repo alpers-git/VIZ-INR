@@ -881,19 +881,7 @@ void Viewer::DrawGUI() {
         if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
             ImGui::Separator();
             int numWaves = renderer->getNumWaves();
-            ImGui::Text("Number of Waves: %d", numWaves);
-            ImGui::SameLine();
-            if (ImGui::Button("-##waves") && numWaves > 1) {
-                renderer->setNumWaves(numWaves - 1);
-                renderer->resetAccumulation();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("+##waves") && numWaves < 32) {
-                renderer->setNumWaves(numWaves + 1);
-                renderer->resetAccumulation();
-            }
-            ImGui::SameLine();
-            if (ImGui::SliderInt("##wavesSlider", &numWaves, 1, 32)) {
+            if (ImGui::InputInt("Waves", &numWaves, 1)) {
                 renderer->setNumWaves(numWaves);
                 renderer->resetAccumulation();
             }

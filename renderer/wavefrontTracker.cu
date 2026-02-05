@@ -21,6 +21,7 @@ WavefrontBuffers::WavefrontBuffers()
       d_sample_ray_indices(nullptr), d_sample_count(nullptr),
       d_ray_states(nullptr), d_active_ray_count(nullptr),
       d_sample_t_values(nullptr), d_sample_collision_thresholds(nullptr),
+      d_sample_tau(nullptr), d_sample_majorants(nullptr),
       wavefront_capacity(0), num_pixels(0),
       h_sample_count(0), h_active_ray_count(0) {}
 
@@ -44,6 +45,10 @@ void WavefrontBuffers::allocate(int pixels, int capacity) {
     cudaMalloc(&d_sample_t_values, capacity * sizeof(float));
     cudaMalloc(&d_sample_collision_thresholds, capacity * sizeof(float));
     
+    // MIS-related buffers for multi-wavefront tracking
+    cudaMalloc(&d_sample_tau, capacity * sizeof(float));        // Optical depth at each sample
+    cudaMalloc(&d_sample_majorants, capacity * sizeof(float));  // Local majorant at each sample
+    
     // Initialize counters
     h_sample_count = 0;
     h_active_ray_count = pixels;
@@ -60,6 +65,8 @@ void WavefrontBuffers::free() {
     if (d_active_ray_count) { cudaFree(d_active_ray_count); d_active_ray_count = nullptr; }
     if (d_sample_t_values) { cudaFree(d_sample_t_values); d_sample_t_values = nullptr; }
     if (d_sample_collision_thresholds) { cudaFree(d_sample_collision_thresholds); d_sample_collision_thresholds = nullptr; }
+    if (d_sample_tau) { cudaFree(d_sample_tau); d_sample_tau = nullptr; }
+    if (d_sample_majorants) { cudaFree(d_sample_majorants); d_sample_majorants = nullptr; }
 }
 
 void WavefrontBuffers::resetForNewFrame() {
@@ -223,6 +230,8 @@ extern "C" void launch_multiwave_traverse(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,
+    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int num_waves,
@@ -237,6 +246,8 @@ extern "C" void launch_multiwave_process_samples(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,
+    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid
@@ -255,6 +266,12 @@ extern "C" void launch_multiwave_inr_evaluate(
     int sample_count,
     int modelType,
     int cacheStrategy
+);
+
+extern "C" void launch_multiwave_update_resolved_front(
+    TraversalState* ray_states,
+    int width,
+    int height
 );
 
 extern "C" void launch_multi_wavefront_tracking(
@@ -276,6 +293,8 @@ extern "C" void launch_multi_wavefront_tracking(
     int* sample_ray_indices = reinterpret_cast<int*>(wavefront_buffers->d_sample_ray_indices);
     float* sample_t_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_t_values);
     float* sample_collision_thresholds = reinterpret_cast<float*>(wavefront_buffers->d_sample_collision_thresholds);
+    float* sample_tau = reinterpret_cast<float*>(wavefront_buffers->d_sample_tau);
+    float* sample_majorants = reinterpret_cast<float*>(wavefront_buffers->d_sample_majorants);
     float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
     int* sample_count_ptr = reinterpret_cast<int*>(wavefront_buffers->d_sample_count);
     
@@ -297,13 +316,15 @@ extern "C" void launch_multi_wavefront_tracking(
         cudaDeviceSynchronize();
 
         // Stage 1: Traverse and collect multiple samples per ray across waves
-        // numWaves will be read from launchParams inside the kernel
+        // Tracks accumulated optical depth (τ) for MIS weighting
         launch_multiwave_traverse(
             ray_states,
             sample_coords,
             sample_ray_indices,
             sample_t_values,
             sample_collision_thresholds,
+            sample_tau,
+            sample_majorants,
             sample_count_ptr,
             wavefront_buffers->wavefront_capacity,
             0,  // numWaves will be read from launchParams in kernel
@@ -329,21 +350,32 @@ extern "C" void launch_multi_wavefront_tracking(
         );
         cudaDeviceSynchronize();
         
-        // Stage 3: Process evaluated samples - find hits and update best_hit
+        // Stage 3: Process evaluated samples with MIS weighting
         launch_multiwave_process_samples(
             ray_states,
             sample_coords,
             sample_ray_indices,
             sample_t_values,
             sample_collision_thresholds,
+            sample_tau,
+            sample_majorants,
             sample_values,
             sample_count,
             grid
         );
         cudaDeviceSynchronize();
+        
+        // Stage 4: Update resolved front for stability (resolved-front clamping)
+        // resolved_tau = max(resolved_tau, accumulated_tau)
+        // This prevents future samples from claiming survival probability from unresolved regions
+        launch_multiwave_update_resolved_front(
+            ray_states,
+            width, height
+        );
+        cudaDeviceSynchronize();
     }
 
-    // Final: Write results to framebuffer using best hit
+    // Final: Write results to framebuffer using MIS-weighted value
     launch_multiwave_finalize(
         framebuffer,
         ray_states,

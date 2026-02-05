@@ -66,6 +66,15 @@ struct TraversalState {
     int num_pending_samples;     // Number of samples awaiting evaluation
     float best_hit_t;            // Best hit distance (smallest t_world with collision)
     float best_hit_value;        // Scalar value at best hit
+    float best_hit_weight;       // MIS weight for the best hit
+    
+    // Accumulated optical depth tracking for MIS
+    float accumulated_tau;       // τ = ∫σ̂(s)ds accumulated along ray
+    float resolved_tau;          // Maximum τ that has been fully resolved (for front clamping)
+    
+    // MIS accumulator for weighted color contribution (in RGB space, not scalar space)
+    float mis_weight_sum;        // Σ w_i for normalization
+    float3 mis_weighted_color;   // Σ w_i * c_i (weighted RGB colors after transfer function)
     
     // Default constructor - inactive state
     __device__ __host__ TraversalState() :
@@ -78,7 +87,12 @@ struct TraversalState {
         collision_threshold(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
-        best_hit_value(nanf("")) {}
+        best_hit_value(nanf("")),
+        best_hit_weight(0.0f),
+        accumulated_tau(0.0f),
+        resolved_tau(0.0f),
+        mis_weight_sum(0.0f),
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
     
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -91,7 +105,12 @@ struct TraversalState {
         collision_threshold(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
-        best_hit_value(nanf("")) {}
+        best_hit_value(nanf("")),
+        best_hit_weight(0.0f),
+        accumulated_tau(0.0f),
+        resolved_tau(0.0f),
+        mis_weight_sum(0.0f),
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
     
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -104,13 +123,21 @@ struct TraversalState {
         collision_threshold(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
-        best_hit_value(nanf("")) {}
+        best_hit_value(nanf("")),
+        best_hit_weight(0.0f),
+        accumulated_tau(0.0f),
+        resolved_tau(0.0f),
+        mis_weight_sum(0.0f),
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
         
     // Reset multi-wave fields for new iteration
     __device__ __host__ void resetMultiWave() {
         num_pending_samples = 0;
         best_hit_t = 1e20f;
         best_hit_value = nanf("");
+        best_hit_weight = 0.0f;
+        // Note: accumulated_tau is NOT reset - it persists across iterations
+        // MIS accumulators are also NOT reset - they accumulate across iterations
     }
 };
 

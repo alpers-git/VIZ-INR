@@ -17,6 +17,7 @@
 
 // Forward declarations
 struct MacrocellGrid;
+struct TraversalState;
 
 // Factory function (defined in renderer_factory.cu)
 std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
@@ -49,7 +50,7 @@ extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t surface, uint3 d
     } while(0)
 
 // Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr);
+extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, int modelType, int cacheStrategy, MacrocellGrid* macrocellGrid = nullptr);
 extern "C" void upload_launch_params(const LaunchParameters* params);
 extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
                                          int src_width, int src_height, 
@@ -63,6 +64,10 @@ extern "C" void launch_multi_wavefront_tracking(
     WavefrontBuffers* wavefront_buffers,
     int modelType,
     int cacheStrategy);
+extern "C" void launch_multiwave_update_resolved_front(
+    TraversalState* ray_states,
+    int width,
+    int height);
 
 struct Renderer::Impl {
     // CRTP Pipeline (created via factory based on strategy/model type)
@@ -731,7 +736,8 @@ void Renderer::render() {
             }
         } else {
             launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
-                             static_cast<int>(strategy_), modelType, ctx.macrocellGrid);
+                             static_cast<int>(strategy_), modelType, 
+                             static_cast<int>(pimpl_->cache_strategy), ctx.macrocellGrid);
         }
     }
     

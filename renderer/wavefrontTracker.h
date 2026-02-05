@@ -32,8 +32,10 @@ struct WavefrontBuffers {
     void* d_active_ray_count;   // int* - active ray counter
     
     // Multi-wavefront additional sample metadata (stored separately for coalesced access)
-    void* d_sample_t_values;        // float* - t_world for each sample
-    void* d_sample_collision_thresholds; // float* - collision thresholds for each sample
+    void* d_sample_t_values;              // float* - t_world for each sample
+    void* d_sample_collision_thresholds;  // float* - collision thresholds for each sample
+    void* d_sample_tau;                   // float* - accumulated optical depth τ at sample point
+    void* d_sample_majorants;             // float* - local majorant σ̂ at sample point
     
     // Capacity
     int wavefront_capacity;

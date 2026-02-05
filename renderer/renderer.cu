@@ -217,31 +217,26 @@ __device__ float4 delta_tracking_impl(
 }
 
 /**
- * @brief Wrapper that creates sampler based on cache strategy
+ * @brief Delta tracking with compile-time cache strategy dispatch
  * 
- * This is the entry point called from render kernels. It reads the cache strategy
- * once and dispatches to the appropriate templated implementation.
+ * Templated on CacheStrategy for zero runtime GPU branching.
+ * The appropriate sampler is created at compile time.
  */
-template<typename INRModel>
+template<CacheStrategy Cache, typename INRModel>
 __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
 {
     const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     
-    // Read cache strategy and create appropriate sampler
-    const int cacheStrategy = launchParams.cacheStrategy;
-    
-    if (cacheStrategy == static_cast<int>(CacheStrategy::TSS)) {
-        // Create TSS sampler - stochastic refresh for time-varying data
+    // Compile-time sampler selection - no runtime branching!
+    if constexpr (Cache == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
         auto sampler = makeTSSSampler(model, d_cache, seed);
         return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
-    } else if (cacheStrategy == static_cast<int>(CacheStrategy::LAZY)) {
-        // Create lazy-cached sampler - cache memory is copied into sampler
+    } else if constexpr (Cache == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
         return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
     } else {
-        // Create direct sampler - no caching
         auto sampler = makeDirectSampler(model);
         return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
     }
@@ -323,10 +318,10 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
 }
 
 //=============================================================================
-// RENDER KERNEL - Compile-time strategy dispatch
+// RENDER KERNEL - Compile-time strategy and cache dispatch
 //=============================================================================
 
-template<RenderStrategy Strategy, typename INRModel>
+template<RenderStrategy Strategy, CacheStrategy Cache, typename INRModel>
 __global__ void render_kernel(unsigned char *framebuffer, int width, int height, MacrocellGrid* macrocellGrid = nullptr)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -366,13 +361,13 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
     {
         t_near = fmaxf(t_near, 0.0f);
         
-        // COMPILE-TIME STRATEGY DISPATCH - No runtime branching!
+        // COMPILE-TIME STRATEGY + CACHE DISPATCH - Zero runtime branching!
         float4 volume_color;
         if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
             volume_color = ray_march<INRModel>(ray, dt, make_float2(t_near, t_far));
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-            volume_color = delta_tracking<INRModel>(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
+            volume_color = delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
         }
         else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
             volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
@@ -449,37 +444,52 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 // KERNEL LAUNCH FUNCTIONS - Explicit Instantiation
 //=============================================================================
 
-// Explicit template instantiation macro for render kernel
-#define INSTANTIATE_RENDER_KERNEL(Strategy) \
-    template __global__ void render_kernel<Strategy, DefaultINRModel>( \
-        unsigned char*, int, int, MacrocellGrid*)
+// Explicit template instantiation for all Strategy × Cache combinations
+// RAY_MARCHER doesn't use cache, but we instantiate with NONE for uniformity
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
 
-INSTANTIATE_RENDER_KERNEL(RenderStrategy::RAY_MARCHER);
-INSTANTIATE_RENDER_KERNEL(RenderStrategy::DELTA_TRACKER);
-INSTANTIATE_RENDER_KERNEL(RenderStrategy::MAJORANT_VISUALIZER);
+// DELTA_TRACKER needs all cache strategies
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
 
-#undef INSTANTIATE_RENDER_KERNEL
+// MAJORANT_VISUALIZER doesn't use cache
+template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
 
-// Kernel launcher (no shared memory needed - uses global cache)
-static void launch_render_impl(RenderStrategy strategy, unsigned char* fb, int w, int h, 
+// Kernel launcher with compile-time dispatch on both Strategy and CacheStrategy
+// Host-side switch selects the appropriate fully-specialized kernel - zero GPU branching
+static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache, 
+                               unsigned char* fb, int w, int h, 
                                dim3 grid, dim3 block, MacrocellGrid* mc)
 {
     switch (strategy) {
         case RenderStrategy::RAY_MARCHER:
-            render_kernel<RenderStrategy::RAY_MARCHER, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+            // Ray marcher doesn't use cache
+            render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
             break;
         case RenderStrategy::DELTA_TRACKER:
-            render_kernel<RenderStrategy::DELTA_TRACKER, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+            // Delta tracker dispatches on cache strategy
+            switch (cache) {
+                case CacheStrategy::TSS:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    break;
+                case CacheStrategy::LAZY:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    break;
+                default:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    break;
+            }
             break;
         case RenderStrategy::MAJORANT_VISUALIZER:
-            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
             break;
     }
 }
 
 extern "C" void launch_render_2D(
     unsigned char *framebuffer, int width, int height, 
-    int strategy, int modelType, MacrocellGrid* macrocellGrid = nullptr)
+    int strategy, int modelType, int cacheStrategy, MacrocellGrid* macrocellGrid = nullptr)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
@@ -491,6 +501,7 @@ extern "C" void launch_render_2D(
     }
 
     launch_render_impl(static_cast<RenderStrategy>(strategy), 
+                       static_cast<CacheStrategy>(cacheStrategy),
                        framebuffer, width, height, grid_size, block_size, macrocellGrid);
 
     cudaError_t err = cudaDeviceSynchronize();
@@ -755,43 +766,36 @@ __global__ void wf_traverse_kernel(
     // PAUSE means we're waiting for INR eval or yielded for timeout prevention
 }
 
-/**
- * @brief Wavefront INR evaluation kernel (templated on sampler type)
- * 
- * Evaluates INR at sample coordinates using the specified sampler.
- * The sampler carries its cache memory internally - no per-sample pointer lookups.
- */
-template<typename INRModel, typename Sampler>
-__global__ void wf_inr_evaluate_kernel_impl(
-    float4* sample_coords,
-    int* sample_ray_indices,
-    TraversalState* ray_states,
-    int sample_count,
-    Sampler sampler)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= sample_count)
-        return;
-    
-    float4 coord = sample_coords[idx];
-    int ray_idx = sample_ray_indices[idx];
-    
-    float value = sampler.sample(coord);
-    
-    ray_states[ray_idx].sample = value;
-}
+//=============================================================================
+// UNIFIED INR EVALUATION KERNEL (shared by wavefront and multi-wavefront)
+//=============================================================================
 
 /**
- * @brief Wavefront INR evaluate kernel (compile-time strategy dispatch)
+ * @brief Output mode for INR evaluation
  * 
- * Uses if constexpr for zero-cost abstraction - no runtime branching.
- * Uses the ray's seed for TSS stochastic decisions for proper correlation.
+ * SINGLE_SAMPLE: Store result in ray_states[ray_idx].sample (wavefront tracker)
+ * BATCH_ARRAY:   Store result in sample_values[idx] array (multi-wavefront tracker)
  */
-template<CacheStrategy Strategy, typename INRModel>
-__global__ void wf_inr_evaluate_kernel(
+enum class INREvalOutputMode {
+    SINGLE_SAMPLE,  // Output to ray_states[ray_idx].sample
+    BATCH_ARRAY     // Output to sample_values[idx]
+};
+
+/**
+ * @brief Unified INR evaluate kernel (compile-time cache + output mode dispatch)
+ * 
+ * This kernel handles both wavefront (single-sample) and multi-wavefront (batch)
+ * modes through compile-time template specialization - zero runtime branching.
+ * 
+ * For SINGLE_SAMPLE mode: stores result in ray_states[ray_idx].sample
+ * For BATCH_ARRAY mode:   stores result in sample_values[idx]
+ */
+template<CacheStrategy Cache, INREvalOutputMode OutputMode, typename INRModel>
+__global__ void unified_inr_evaluate_kernel(
     float4* sample_coords,
-    int* sample_ray_indices,
-    TraversalState* ray_states,
+    int* sample_ray_indices,    // Used for SINGLE_SAMPLE mode
+    TraversalState* ray_states, // Used for SINGLE_SAMPLE mode (and seed for TSS)
+    float* sample_values,       // Used for BATCH_ARRAY mode
     int sample_count)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -799,20 +803,25 @@ __global__ void wf_inr_evaluate_kernel(
         return;
     
     INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
-    
     float4 coord = sample_coords[idx];
-    int ray_idx = sample_ray_indices[idx];
     
-    // Use the ray's seed for proper temporal correlation
-    unsigned int seed = ray_states[ray_idx].seed;
+    // Get seed - for SINGLE_SAMPLE we use ray's seed for correlation,
+    // for BATCH_ARRAY we generate a thread-local seed
+    unsigned int seed;
+    if constexpr (OutputMode == INREvalOutputMode::SINGLE_SAMPLE) {
+        int ray_idx = sample_ray_indices[idx];
+        seed = ray_states[ray_idx].seed;
+    } else {
+        seed = launchParams.rngSeed ^ launchParams.frameID ^ (idx * 73856093u);
+    }
     
+    // Evaluate INR with compile-time cache strategy dispatch
     float value;
-    
-    if constexpr (Strategy == CacheStrategy::TSS) {
+    if constexpr (Cache == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
         auto sampler = makeTSSSampler(model, d_cache, seed);
         value = sampler.sample(coord);
-    } else if constexpr (Strategy == CacheStrategy::LAZY) {
+    } else if constexpr (Cache == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
         value = sampler.sample(coord);
@@ -821,10 +830,39 @@ __global__ void wf_inr_evaluate_kernel(
         value = sampler.sample(coord);
     }
     
-    ray_states[ray_idx].sample = value;
+    // Output to appropriate target based on compile-time mode
+    if constexpr (OutputMode == INREvalOutputMode::SINGLE_SAMPLE) {
+        int ray_idx = sample_ray_indices[idx];
+        ray_states[ray_idx].sample = value;
+    } else {
+        sample_values[idx] = value;
+    }
 }
 
-__global__ void wf_finalize_kernel(
+//=============================================================================
+// UNIFIED FINALIZE KERNEL (shared by wavefront and multi-wavefront)
+//=============================================================================
+
+/**
+ * @brief Finalize mode for pixel output
+ * 
+ * SINGLE_HIT: Use state.sample if set, else background (wavefront tracker)
+ * MIS_WEIGHTED: Use MIS-weighted accumulation, fallback to best_hit (multi-wavefront)
+ */
+enum class FinalizeMode {
+    SINGLE_HIT,     // Single sample hit detection
+    MIS_WEIGHTED    // MIS-weighted multi-sample accumulation
+};
+
+/**
+ * @brief Unified finalize kernel (compile-time mode dispatch)
+ * 
+ * This kernel writes the final pixel color to the framebuffer.
+ * For SINGLE_HIT mode: uses state.sample (hit) or background (miss)
+ * For MIS_WEIGHTED mode: uses MIS-weighted average of all hits
+ */
+template<FinalizeMode Mode>
+__global__ void unified_finalize_kernel(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,
@@ -844,17 +882,38 @@ __global__ void wf_finalize_kernel(
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
     float4 finalColor;
     
-    if (!isnan(state.sample)) {
-        // Hit - apply transfer function and composite over background
-        float4 hit_color = applyTransferFunction(state.sample);
-        hit_color.w = 1.0f;
-        finalColor = over(hit_color, bg);
+    if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
+        // Single-sample mode: check for hit in state.sample
+        if (!isnan(state.sample)) {
+            float4 hit_color = applyTransferFunction(state.sample);
+            hit_color.w = 1.0f;
+            finalColor = over(hit_color, bg);
+        } else {
+            finalColor = bg;
+        }
     } else {
-        // Miss - use background
-        finalColor = bg;
+        // MIS-weighted mode: use accumulated weighted colors in RGB space
+        if (state.mis_weight_sum > 1e-10f) {
+            // Compute normalized weighted average color: Σ(w_i * c_i) / Σ(w_i)
+            float inv_weight = 1.0f / state.mis_weight_sum;
+            float4 hit_color = make_float4(
+                state.mis_weighted_color.x * inv_weight,
+                state.mis_weighted_color.y * inv_weight,
+                state.mis_weighted_color.z * inv_weight,
+                1.0f
+            );
+            finalColor = over(hit_color, bg);
+        } else if (!isnan(state.best_hit_value)) {
+            // Fallback to closest hit if MIS weights degenerate
+            float4 hit_color = applyTransferFunction(state.best_hit_value);
+            hit_color.w = 1.0f;
+            finalColor = over(hit_color, bg);
+        } else {
+            finalColor = bg;
+        }
     }
     
-    // Apply accumulation blending if enabled
+    // Apply accumulation blending if enabled (shared logic)
     if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
         int accum_idx = y * width + x;
         float4 accum_color = launchParams.accumBuffer[accum_idx];
@@ -878,35 +937,55 @@ __global__ void wf_finalize_kernel(
 }
 
 //=============================================================================
-// WAVEFRONT KERNEL LAUNCHERS - Explicit Instantiation
+// UNIFIED KERNEL LAUNCHERS - Explicit Instantiation
 //=============================================================================
 
-// Explicit instantiation macro for wavefront INR evaluate kernel
-#define INSTANTIATE_WF_INR_KERNEL(Strategy) \
-    template __global__ void wf_inr_evaluate_kernel<Strategy, DefaultINRModel>( \
-        float4*, int*, TraversalState*, int)
+// Explicit instantiation for unified INR evaluate kernel (all Cache × OutputMode combinations)
+// Wavefront mode (SINGLE_SAMPLE output)
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::NONE, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::LAZY, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::TSS, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 
-INSTANTIATE_WF_INR_KERNEL(CacheStrategy::NONE);
-INSTANTIATE_WF_INR_KERNEL(CacheStrategy::LAZY);
-INSTANTIATE_WF_INR_KERNEL(CacheStrategy::TSS);
+// Multi-wavefront mode (BATCH_ARRAY output)
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::NONE, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::LAZY, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::TSS, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 
-#undef INSTANTIATE_WF_INR_KERNEL
+// Explicit instantiation for unified finalize kernel
+template __global__ void unified_finalize_kernel<FinalizeMode::SINGLE_HIT>(unsigned char*, TraversalState*, int, int);
+template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(unsigned char*, TraversalState*, int, int);
 
-// Kernel launcher with compile-time dispatch (single branch at host level)
-static void launch_wf_inr_evaluate(float4* coords, int* indices, TraversalState* states, 
-                                int count, dim3 grid, dim3 block, int cacheStrategy)
+// Unified INR evaluate launcher (host-side dispatch on cache + output mode)
+template<INREvalOutputMode OutputMode>
+static void launch_unified_inr_evaluate(
+    float4* coords, int* indices, TraversalState* states, float* values,
+    int count, dim3 grid, dim3 block, int cacheStrategy)
 {
     switch (static_cast<CacheStrategy>(cacheStrategy)) {
         case CacheStrategy::TSS:
-            wf_inr_evaluate_kernel<CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            unified_inr_evaluate_kernel<CacheStrategy::TSS, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
             break;
         case CacheStrategy::LAZY:
-            wf_inr_evaluate_kernel<CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            unified_inr_evaluate_kernel<CacheStrategy::LAZY, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
             break;
         default:
-            wf_inr_evaluate_kernel<CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(coords, indices, states, count);
+            unified_inr_evaluate_kernel<CacheStrategy::NONE, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
             break;
     }
+}
+
+// Wavefront INR evaluate (backward compatible wrapper)
+static void launch_wf_inr_evaluate(float4* coords, int* indices, TraversalState* states, 
+                                   int count, dim3 grid, dim3 block, int cacheStrategy)
+{
+    launch_unified_inr_evaluate<INREvalOutputMode::SINGLE_SAMPLE>(coords, indices, states, nullptr, count, grid, block, cacheStrategy);
+}
+
+// Multi-wavefront INR evaluate (backward compatible wrapper)
+static void launch_mwf_inr_evaluate(float4* coords, float* values, 
+                                    int count, dim3 grid, dim3 block, int cacheStrategy)
+{
+    launch_unified_inr_evaluate<INREvalOutputMode::BATCH_ARRAY>(coords, nullptr, nullptr, values, count, grid, block, cacheStrategy);
 }
 
 extern "C" void launch_wavefront_init_rays(
@@ -972,7 +1051,7 @@ extern "C" void launch_wavefront_finalize(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
     
-    wf_finalize_kernel<<<grid_size, block_size>>>(
+    unified_finalize_kernel<FinalizeMode::SINGLE_HIT><<<grid_size, block_size>>>(
         framebuffer, ray_states, width, height
     );
 }
@@ -1052,8 +1131,14 @@ extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dim
 /**
  * @brief Multi-wave traverse kernel - collect samples from multiple cells ahead
  * 
- * Each ray generates up to numWaves samples from consecutive DDA cells.
- * All samples are batched for INR evaluation, then collisions are tested.
+ * Each ray generates up to numWaves samples from consecutive DDA cells per iteration.
+ * All samples are batched for INR evaluation, then collision tests are performed.
+ * 
+ * Key design for multi-sample acceptance:
+ * - Ray continues traversing even after finding hits (does NOT terminate on first hit)
+ * - MIS accumulators (mis_weight_sum, mis_weighted_value) persist across iterations
+ * - Each hit contributes to the final weighted average via transmittance weighting
+ * - Ray only terminates when it exits the volume or exceeds iteration limit
  */
 __global__ void mwf_traverse_kernel(
     TraversalState* ray_states,
@@ -1061,6 +1146,8 @@ __global__ void mwf_traverse_kernel(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,       // Optical depth to each sample point
+    float* sample_majorants, // Majorant at each sample point
     int* sample_count,
     int batch_capacity,
     int width,
@@ -1076,15 +1163,12 @@ __global__ void mwf_traverse_kernel(
     int ray_idx = y * width + x;
     TraversalState& state = ray_states[ray_idx];
     
-    // Only process active rays that don't have a best hit yet
+    // Only process active rays
     if (!state.active)
         return;
     
-    // If we already found a hit, we're done
-    if (!isnan(state.best_hit_value)) {
-        state.active = false;
-        return;
-    }
+    // Note: We do NOT terminate after finding a hit - we continue traversing
+    // to collect multiple samples along the ray for MIS-weighted accumulation
     
     if (!grid_ptr)
         return;
@@ -1120,28 +1204,43 @@ __global__ void mwf_traverse_kernel(
     constexpr int MAX_STEPS_PER_LAUNCH = 128;
     
     // Reset pending samples count for this iteration
+    // Note: MIS accumulators (mis_weight_sum, mis_weighted_value) are NOT reset
+    // They accumulate contributions from ALL hits along the entire ray path
     state.num_pending_samples = 0;
     
     // Lambda for multi-wave delta tracking - collect samples across cells
+    // Now also tracks accumulated optical depth (τ) for MIS
     auto process_cell = [&](int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
         float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
-        // Skip empty cells
+        // Track optical depth through empty cells too (τ += σ̂ · ℓ)
+        // Empty cells contribute 0 to τ, so skip is correct
         if (majorant < 1e-6f) {
             return dda::TraverseAction::CONTINUE;
         }
         
         const float inv_majorant = 1.0f / majorant;
+        float cell_start_t = t_grid;
         
         // Delta tracking loop within this cell
         while (t_grid < cell_t1) {
             if (++steps > MAX_STEPS_PER_LAUNCH) {
+                // Update accumulated tau for distance traveled before pause
+                float segment_length_grid = t_grid - cell_start_t;
+                float segment_length_world = segment_length_grid * inv_grid_dir_length;
+                state.accumulated_tau += majorant * segment_length_world * dt;
                 return dda::TraverseAction::PAUSE;
             }
             
             // Sample exponential distance
             float u = randf(seed);
             float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
+            
+            // Track τ contribution from this step: τ += σ̂ · ℓ
+            // (step_grid is in grid units, convert to world for consistent τ)
+            float step_world = step_grid * inv_grid_dir_length;
+            state.accumulated_tau += majorant * step_world * dt;
+            
             t_grid += step_grid;
             
             if (t_grid >= cell_t1)
@@ -1168,6 +1267,10 @@ __global__ void mwf_traverse_kernel(
                 sample_t_values[sample_idx] = t_world;
                 sample_collision_thresholds[sample_idx] = collision_threshold;
                 
+                // Store MIS-related data: optical depth to this point and local majorant
+                sample_tau[sample_idx] = state.accumulated_tau;
+                sample_majorants[sample_idx] = majorant;
+                
                 samples_collected++;
                 state.num_pending_samples++;
                 
@@ -1176,7 +1279,8 @@ __global__ void mwf_traverse_kernel(
                     return dda::TraverseAction::PAUSE;
                 }
             } else {
-                // Buffer overflow - revert
+                // Buffer overflow - revert τ contribution
+                state.accumulated_tau -= majorant * step_world * dt;
                 t_grid -= step_grid;
                 atomicSub(sample_count, 1);
                 return dda::TraverseAction::PAUSE;
@@ -1197,45 +1301,30 @@ __global__ void mwf_traverse_kernel(
     }
 }
 
-/**
- * @brief Multi-wave INR evaluate kernel 
- */
-template<CacheStrategy Strategy, typename INRModel>
-__global__ void mwf_inr_evaluate_kernel(
-    float4* sample_coords,
-    float* sample_values,
-    int sample_count)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= sample_count)
-        return;
-    
-    INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
-    float4 coord = sample_coords[idx];
-    
-    float value;
-    
-    // Use a thread-local seed for TSS sampler
-    unsigned int seed = launchParams.rngSeed ^ launchParams.frameID ^ (idx * 73856093u);
-    
-    if constexpr (Strategy == CacheStrategy::TSS) {
-        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
-        auto sampler = makeTSSSampler(model, d_cache, seed);
-        value = sampler.sample(coord);
-    } else if constexpr (Strategy == CacheStrategy::LAZY) {
-        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
-        auto sampler = makeLazySampler(model, d_cache);
-        value = sampler.sample(coord);
-    } else {
-        auto sampler = makeDirectSampler(model);
-        value = sampler.sample(coord);
-    }
-    
-    sample_values[idx] = value;
-}
+// Note: mwf_inr_evaluate_kernel removed - now uses unified_inr_evaluate_kernel<BATCH_ARRAY>
 
 /**
- * @brief Process evaluated samples - test collisions and update best hit
+ * @brief Process evaluated samples with MIS weighting for multi-sample acceptance
+ * 
+ * For each sample that passes the collision test (real scatter event), we compute
+ * an MIS weight based on transmittance:
+ * 
+ *   w_i = T(x_i) = exp(-τ_i)
+ * 
+ * where τ_i is the accumulated optical depth to sample i along the ray.
+ * 
+ * Unlike single-scattering delta tracking, this kernel does NOT terminate the ray
+ * after finding a hit. Instead, it accumulates weighted color contributions from ALL
+ * scatter events along the ray path. The weighting is done in COLOR SPACE (RGB),
+ * not scalar space, because the transfer function is non-linear.
+ * 
+ * The final color is computed in finalize:
+ * 
+ *   color = Σ(w_i * c_i) / Σ(w_i)
+ * 
+ * where c_i = TransferFunction(scalar_i) is the RGB color at sample i.
+ * This gives a transmittance-weighted average of all hit colors, with closer
+ * samples (higher transmittance) contributing more to the final result.
  */
 __global__ void mwf_process_samples_kernel(
     TraversalState* ray_states,
@@ -1243,6 +1332,8 @@ __global__ void mwf_process_samples_kernel(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,       // Optical depth to each sample
+    float* sample_majorants, // Majorant at each sample
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid_ptr)
@@ -1257,8 +1348,10 @@ __global__ void mwf_process_samples_kernel(
     float scalar = sample_values[idx];
     float t_world = sample_t_values[idx];
     float collision_threshold = sample_collision_thresholds[idx];
+    float tau = sample_tau[idx];
+    float majorant = sample_majorants[idx];
     
-    // Get majorant for collision test
+    // Get majorant for collision test (may differ from stored due to grid lookup precision)
     if (!grid_ptr) return;
     
     const MacrocellGrid& grid = *grid_ptr;
@@ -1276,7 +1369,7 @@ __global__ void mwf_process_samples_kernel(
     int cellY = min(max(0, (int)(normalized.y * grid.dims.y)), (int)grid.dims.y - 1);
     int cellZ = min(max(0, (int)(normalized.z * grid.dims.z)), (int)grid.dims.z - 1);
     
-    float majorant = grid.getMajorant(cellX, cellY, cellZ);
+    float cell_majorant = grid.getMajorant(cellX, cellY, cellZ);
     
     // Update min/max statistics
     if (grid.d_minmax) {
@@ -1291,34 +1384,57 @@ __global__ void mwf_process_samples_kernel(
     // Apply transfer function for collision test
     float4 sample_color = applyTransferFunction(scalar);
     
-    const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+    const float inv_majorant = (cell_majorant > 1e-6f) ? (1.0f / cell_majorant) : 0.0f;
     
     // Collision test
     if (collision_threshold < sample_color.w * inv_majorant) {
-        // Hit! Atomically update best hit if this is closer
-        // Use atomicMin on float by bit-casting (assuming positive values)
+        // Hit! Compute MIS weight using resolved-front clamping
+        // 
+        // Resolved-front clamping: A sample never claims survival probability
+        // from an unresolved region. We clamp tau to the resolved front.
+        float effective_tau = fmaxf(tau, state.resolved_tau);
+        float transmittance = expf(-effective_tau);
+        float mis_weight = transmittance;
+        
+        // Atomically accumulate MIS weight and weighted COLOR (in RGB space)
+        // The transfer function is non-linear, so we must weight colors, not scalars
+        // Using atomicAdd for thread-safe accumulation across samples from same ray
+        atomicAdd(&state.mis_weight_sum, mis_weight);
+        
+        // Accumulate weighted RGB color (sample_color already has TF applied)
+        atomicAdd(&state.mis_weighted_color.x, mis_weight * sample_color.x);
+        atomicAdd(&state.mis_weighted_color.y, mis_weight * sample_color.y);
+        atomicAdd(&state.mis_weighted_color.z, mis_weight * sample_color.z);
+        
+        // Track the best (closest) hit for fallback/visualization
+        // This is still useful for debugging and as the reference point
         float old_best = state.best_hit_t;
         if (t_world < old_best) {
-            // Simple atomic update - in case of race, any valid hit is acceptable
             state.best_hit_t = t_world;
             state.best_hit_value = scalar;
+            state.best_hit_weight = mis_weight;
         }
     }
     
     // Decrement pending samples
     atomicSub(&state.num_pending_samples, 1);
     
-    // If all samples processed and we have a hit, mark as inactive
-    if (state.num_pending_samples <= 0 && !isnan(state.best_hit_value)) {
-        state.active = false;
-    }
+    // Note: We do NOT mark inactive here - the ray continues collecting samples
+    // until it exits the volume. The traverse kernel handles termination.
 }
 
+// Note: mwf_finalize_kernel removed - now uses unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>
+
 /**
- * @brief Finalize multi-wavefront - write best hit to framebuffer
+ * @brief Update resolved tau front for multi-wavefront tracking
+ * 
+ * After each wavefront iteration, we advance the resolved front:
+ *   resolved_tau = max(resolved_tau, accumulated_tau)
+ * 
+ * This ensures that future samples cannot claim survival probability from
+ * regions that haven't been fully resolved yet, improving stability for numWaves > 1.
  */
-__global__ void mwf_finalize_kernel(
-    unsigned char* framebuffer,
+__global__ void mwf_update_resolved_front_kernel(
     TraversalState* ray_states,
     int width,
     int height)
@@ -1330,77 +1446,20 @@ __global__ void mwf_finalize_kernel(
         return;
     
     int ray_idx = y * width + x;
-    const TraversalState& state = ray_states[ray_idx];
+    TraversalState& state = ray_states[ray_idx];
     
-    // Composite volume color over background
-    float3 bgColor = launchParams.backgroundColor;
-    float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
-    float4 finalColor;
+    // Only update active rays
+    if (!state.active)
+        return;
     
-    if (!isnan(state.best_hit_value)) {
-        // Hit - apply transfer function and composite over background
-        float4 hit_color = applyTransferFunction(state.best_hit_value);
-        hit_color.w = 1.0f;
-        finalColor = over(hit_color, bg);
-    } else {
-        // Miss - use background
-        finalColor = bg;
-    }
-    
-    // Apply accumulation blending if enabled
-    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
-        int accum_idx = y * width + x;
-        float4 accum_color = launchParams.accumBuffer[accum_idx];
-        
-        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
-        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
-        
-        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
-        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
-        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
-        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
-        
-        launchParams.accumBuffer[accum_idx] = finalColor;
-    }
-    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
-        int accum_idx = y * width + x;
-        launchParams.accumBuffer[accum_idx] = finalColor;
-    }
-    
-    set_pixel(framebuffer, x, y, width, finalColor);
+    // Advance the resolved front: resolved_tau = max(resolved_tau, accumulated_tau)
+    // This guarantees that samples never claim survival from unresolved regions
+    state.resolved_tau = fmaxf(state.resolved_tau, state.accumulated_tau);
 }
 
 //=============================================================================
-// MULTI-WAVEFRONT KERNEL LAUNCHERS
+// MULTI-WAVEFRONT KERNEL LAUNCHERS (use unified kernels)
 //=============================================================================
-
-// Explicit instantiation macro for multi-wavefront INR evaluate kernel
-#define INSTANTIATE_MWF_INR_KERNEL(Strategy) \
-    template __global__ void mwf_inr_evaluate_kernel<Strategy, DefaultINRModel>( \
-        float4*, float*, int)
-
-INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::NONE);
-INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::LAZY);
-INSTANTIATE_MWF_INR_KERNEL(CacheStrategy::TSS);
-
-#undef INSTANTIATE_MWF_INR_KERNEL
-
-// Kernel launcher with compile-time dispatch
-static void launch_mwf_inr_evaluate(float4* coords, float* values, 
-                                    int count, dim3 grid, dim3 block, int cacheStrategy)
-{
-    switch (static_cast<CacheStrategy>(cacheStrategy)) {
-        case CacheStrategy::TSS:
-            mwf_inr_evaluate_kernel<CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(coords, values, count);
-            break;
-        case CacheStrategy::LAZY:
-            mwf_inr_evaluate_kernel<CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(coords, values, count);
-            break;
-        default:
-            mwf_inr_evaluate_kernel<CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(coords, values, count);
-            break;
-    }
-}
 
 extern "C" void launch_multiwave_init_rays(
     TraversalState* ray_states,
@@ -1409,7 +1468,6 @@ extern "C" void launch_multiwave_init_rays(
     int height,
     MacrocellGrid* grid)
 {
-    // Reuse wf_init_rays_kernel since TraversalState is unified
     dim3 block_size(16, 16);
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
@@ -1425,6 +1483,8 @@ extern "C" void launch_multiwave_traverse(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,
+    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int num_waves,  // Unused - read from launchParams
@@ -1438,7 +1498,8 @@ extern "C" void launch_multiwave_traverse(
     
     mwf_traverse_kernel<<<grid_size, block_size>>>(
         ray_states, sample_coords, sample_ray_indices,
-        sample_t_values, sample_collision_thresholds, sample_count,
+        sample_t_values, sample_collision_thresholds,
+        sample_tau, sample_majorants, sample_count,
         batch_capacity, width, height, grid
     );
 }
@@ -1455,6 +1516,7 @@ extern "C" void launch_multiwave_inr_evaluate(
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     
+    // Use unified INR evaluate kernel with BATCH_ARRAY output mode
     launch_mwf_inr_evaluate(sample_coords, sample_values, sample_count, grid_size, block_size, cacheStrategy);
 }
 
@@ -1464,6 +1526,8 @@ extern "C" void launch_multiwave_process_samples(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
+    float* sample_tau,
+    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid)
@@ -1475,7 +1539,8 @@ extern "C" void launch_multiwave_process_samples(
     
     mwf_process_samples_kernel<<<grid_size, block_size>>>(
         ray_states, sample_coords, sample_ray_indices,
-        sample_t_values, sample_collision_thresholds, sample_values,
+        sample_t_values, sample_collision_thresholds,
+        sample_tau, sample_majorants, sample_values,
         sample_count, grid
     );
 }
@@ -1490,7 +1555,22 @@ extern "C" void launch_multiwave_finalize(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
     
-    mwf_finalize_kernel<<<grid_size, block_size>>>(
+    // Use unified finalize kernel with MIS_WEIGHTED mode
+    unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
         framebuffer, ray_states, width, height
+    );
+}
+
+extern "C" void launch_multiwave_update_resolved_front(
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    mwf_update_resolved_front_kernel<<<grid_size, block_size>>>(
+        ray_states, width, height
     );
 }
