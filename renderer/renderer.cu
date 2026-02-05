@@ -322,7 +322,7 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
 //=============================================================================
 
 template<RenderStrategy Strategy, CacheStrategy Cache, typename INRModel>
-__global__ void render_kernel(unsigned char *framebuffer, int width, int height, MacrocellGrid* macrocellGrid = nullptr)
+__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -367,10 +367,10 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height,
             volume_color = ray_march<INRModel>(ray, dt, make_float2(t_near, t_far));
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-            volume_color = delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
+            volume_color = delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), launchParams.macrocellGrid, seed);
         }
         else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
-            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), macrocellGrid, seed);
+            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), launchParams.macrocellGrid, seed);
         }
         
         finalColor = over(volume_color, finalColor);
@@ -446,15 +446,15 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 
 // Explicit template instantiation for all Strategy × Cache combinations
 // RAY_MARCHER doesn't use cache, but we instantiate with NONE for uniformity
-template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
 
 // DELTA_TRACKER needs all cache strategies
-template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
-template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
-template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int);
 
 // MAJORANT_VISUALIZER doesn't use cache
-template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int, MacrocellGrid*);
+template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
 
 // Kernel launcher with compile-time dispatch on both Strategy and CacheStrategy
 // Host-side switch selects the appropriate fully-specialized kernel - zero GPU branching
@@ -465,24 +465,24 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
     switch (strategy) {
         case RenderStrategy::RAY_MARCHER:
             // Ray marcher doesn't use cache
-            render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+            render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
             break;
         case RenderStrategy::DELTA_TRACKER:
             // Delta tracker dispatches on cache strategy
             switch (cache) {
                 case CacheStrategy::TSS:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
                 case CacheStrategy::LAZY:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
                 default:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
             }
             break;
         case RenderStrategy::MAJORANT_VISUALIZER:
-            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h, mc);
+            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
             break;
     }
 }
