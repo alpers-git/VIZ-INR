@@ -52,4 +52,9 @@ struct LaunchParameters {
     
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)
+    
+    // Point light parameters
+    bool enablePointLight;              // Whether point light is enabled
+    float3 pointLightPosition;          // World space position of point light
+    float pointLightIntensity;         // Intensity of point light
 };

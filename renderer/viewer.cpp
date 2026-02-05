@@ -32,37 +32,47 @@
 #include "submodules/ImTFN/util/stb_image_write.h"
 
 // Utility function for safe file operations with lambda
-template<typename Lambda>
-bool withFile(const std::string& filePath, Lambda&& operation) {
+template <typename Lambda>
+bool withFile(const std::string &filePath, Lambda &&operation)
+{
     // Check if file exists and is readable
     std::ifstream file(filePath);
-    if (!file.good()) {
+    if (!file.good())
+    {
         std::cerr << "Error: File not found or not readable: " << filePath << std::endl;
         return false;
     }
-    
-    try {
+
+    try
+    {
         // Pass the open file to the lambda for processing
         operation(file);
         return true;
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e)
+    {
         std::cerr << "Error processing file " << filePath << ": " << e.what() << std::endl;
         return false;
     }
 }
 
 // Advanced file processing utility that returns a result from the lambda
-template<typename Lambda, typename ReturnType = std::invoke_result_t<Lambda, std::ifstream&>>
-std::optional<ReturnType> withFileResult(const std::string& filePath, Lambda&& operation) {
+template <typename Lambda, typename ReturnType = std::invoke_result_t<Lambda, std::ifstream &>>
+std::optional<ReturnType> withFileResult(const std::string &filePath, Lambda &&operation)
+{
     std::ifstream file(filePath);
-    if (!file.good()) {
+    if (!file.good())
+    {
         std::cerr << "Error: File not found or not readable: " << filePath << std::endl;
         return std::nullopt;
     }
-    
-    try {
+
+    try
+    {
         return operation(file);
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e)
+    {
         std::cerr << "Error processing file " << filePath << ": " << e.what() << std::endl;
         return std::nullopt;
     }
@@ -83,10 +93,9 @@ public:
     void CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta);
     void DrawGUI();
     void printCameraParameters();
-    void printLightParameters();
+    void printLightArgs();
 
 private:
-
     // imgui
     void InitImGui();
     void RequestImGuiFrame();
@@ -94,13 +103,13 @@ private:
     void DestroyImGuiFrame();
 
     void AddArguments();
-    
+
     struct
     {
         const float kbd_rotate_degrees = 100.f;
         const float degrees_per_drag_fraction = 250;
         const float pixels_per_move = 90.f;
-    }sensitivity;
+    } sensitivity;
 
     // Mouse tracking for camera controls
     glfw_math::vec2f lastMousePos;
@@ -109,7 +118,7 @@ private:
     // Add framebuffer mirroring flag to Viewer
     // This will be passed to renderer
     bool mirrorFramebuffer = false;
-    argparse::ArgumentParser* program;
+    argparse::ArgumentParser *program;
     // Transfer function widget
     std::unique_ptr<ImTF::TransferFunctionWidget> transferFunction;
     // Renderer instance
@@ -122,6 +131,16 @@ private:
     float2 temporalRange = {-0.5f, 1.0f};
     // INR model (stored here until passed to renderer)
     std::unique_ptr<INR::INRModelBase> inrModel;
+
+    // Point light parameters
+    bool enablePointLight = false;
+    float3 pointLightPosition = {2.0f, 2.0f, 2.0f};
+    float pointLightIntensity = 1.0f;
+
+    // Light orbital control parameters
+    float lightDistance = 3.0f;
+    float lightTheta = 0.0f; // Azimuthal angle
+    float lightPhi = 0.0f;   // Polar angle
 };
 
 void Viewer::AddArguments()
@@ -158,7 +177,7 @@ void Viewer::AddArguments()
         .default_value(std::string("marcher"))
         .help("Rendering mode: 'marcher', 'tracker', 'wavefront', or 'dbg_maj' (default: marcher)");
     program->add_argument("-mc", "--macrocells")
-        .default_value(std::vector<unsigned int>{16,16,16,1})
+        .default_value(std::vector<unsigned int>{16, 16, 16, 1})
         .scan<'u', unsigned int>()
         .nargs(argparse::nargs_pattern::at_least_one)
         .help("Number of macrocells in the grid: X Y Z [T]. "
@@ -186,16 +205,23 @@ void Viewer::AddArguments()
         .default_value(4)
         .scan<'i', int>()
         .help("Number of look-ahead waves for multi-wavefront tracking (default: 4)");
+    program->add_argument("-l","--light")
+        .nargs(4)
+        .scan<'g', float>()
+        .help("Point light: position XYZ and intensity (enables shadows when specified)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
 {
     program = new argparse::ArgumentParser("viewer");
     AddArguments();
-    
-    try {
+
+    try
+    {
         program->parse_args(argc, argv);
-    } catch (const std::exception& err) {
+    }
+    catch (const std::exception &err)
+    {
         std::cerr << err.what() << std::endl;
         std::cerr << *program;
         exit(1);
@@ -203,15 +229,15 @@ Viewer::Viewer(int argc, char *argv[])
 
     std::string inr_path = program->get<std::string>("--inr");
     auto bounds = program->get<std::vector<float>>("--bounds");
-    
+
     // Create bounding box from command line arguments
     inrBoundingBox = AABox<float3>{
-        make_float3(bounds[0], bounds[1], bounds[2]), 
-        make_float3(bounds[3], bounds[4], bounds[5])
-    };
+        make_float3(bounds[0], bounds[1], bounds[2]),
+        make_float3(bounds[3], bounds[4], bounds[5])};
 
     // Use the withFile utility function for safe file handling
-    bool fileProcessed = withFile(inr_path, [&](std::ifstream& file) {
+    bool fileProcessed = withFile(inr_path, [&](std::ifstream &file)
+                                  {
         // File is valid and open, we can proceed with model creation
         // The actual file reading will be done by the INR model loader
         std::cout << "Loading INR model: " << inr_path << std::endl;
@@ -220,10 +246,10 @@ Viewer::Viewer(int argc, char *argv[])
         // Initialize the model - loads weights from file to GPU
         if (inrModel && inrModel->initialize()) {
             std::cout << "\n" << inrModel->getModelInfo() << std::endl;
-        }
-    });
+        } });
 
-    if (!fileProcessed || !inrModel || !inrModel->isReady()) {
+    if (!fileProcessed || !inrModel || !inrModel->isReady())
+    {
         std::cerr << "Failed to create or initialize INR model" << std::endl;
         exit(1);
     }
@@ -242,179 +268,246 @@ void Viewer::Run()
     auto res = program->get<std::vector<unsigned int>>("--resolution");
     float renderScale = program->get<float>("--renscale");
     std::string strategyStr = program->get<std::string>("--mode");
-    
+
     std::cout << "Requested rendering mode: '" << strategyStr << "'" << std::endl;
-    
+
     // Parse rendering strategy
-    RenderStrategy strategy = RenderStrategy::RAY_MARCHER;  // default
-    if (strategyStr == "marcher") {
+    RenderStrategy strategy = RenderStrategy::RAY_MARCHER; // default
+    if (strategyStr == "marcher")
+    {
         strategy = RenderStrategy::RAY_MARCHER;
-    } else if (strategyStr == "tracker") {
+    }
+    else if (strategyStr == "tracker")
+    {
         strategy = RenderStrategy::DELTA_TRACKER;
-    } else if (strategyStr == "wavefront") {
+    }
+    else if (strategyStr == "wavefront")
+    {
         strategy = RenderStrategy::WAVEFRONT_TRACKER;
-    } else if (strategyStr == "multiwave") {
+    }
+    else if (strategyStr == "multiwave")
+    {
         strategy = RenderStrategy::MULTI_WAVEFRONT_TRACKER;
-    } else if (strategyStr == "dbg_maj") {
+    }
+    else if (strategyStr == "dbg_maj")
+    {
         strategy = RenderStrategy::MAJORANT_VISUALIZER;
-    } else {
-        std::cerr << "Warning: Unknown strategy '" << strategyStr 
+    }
+    else
+    {
+        std::cerr << "Warning: Unknown strategy '" << strategyStr
                   << "', defaulting to 'marcher'" << std::endl;
     }
 
     auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
-    
+
     // Initialize ImGui
     InitImGui();
-    
+
     // Initialize transfer function widget after OpenGL context is ready
     transferFunction = std::make_unique<ImTF::TransferFunctionWidget>();
-    
+
     // Store the initial render scale
     currentRenderScale = renderScale / 100.f;
-    
-    
+
     // Create renderer with strategy, window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
     renderer = std::make_unique<Renderer>(strategy, windowRes, currentRenderScale);
-    
+
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
-    
+
     // Set macrocell grid dimensions from command line arguments
     auto mcDims = program->get<std::vector<unsigned int>>("--macrocells");
     // Validate and extract spatial dimensions (require at least 3)
-    if (mcDims.size() < 3) {
+    if (mcDims.size() < 3)
+    {
         std::cerr << "Error: --macrocells requires at least 3 values (X Y Z)" << std::endl;
         exit(1);
     }
     renderer->setMacrocellGridDimensions({mcDims[0], mcDims[1], mcDims[2]});
-    
+
     // Set temporal macrocell grid parameters - 4th value is temporal grid count (default: 1)
     unsigned int numTemporalGrids = (mcDims.size() >= 4) ? mcDims[3] : 1;
     auto trArgs = program->get<std::vector<float>>("--temporal-range");
-    temporalRange = make_float2(trArgs[0], trArgs[1]);  // Store for UI slider
+    temporalRange = make_float2(trArgs[0], trArgs[1]); // Store for UI slider
     renderer->setTemporalMacrocellParams(numTemporalGrids, temporalRange);
-    
+
     // Set background color from command line arguments
     auto bgColor = program->get<std::vector<float>>("--background");
     renderer->backgroundColor = make_float3(bgColor[0], bgColor[1], bgColor[2]);
     renderer->dt = program->get<float>("-dt");
-    
+
     // Transfer ownership of the INR model to the renderer
-    if (!inrModel) {
+    if (!inrModel)
+    {
         std::cerr << "Error: INR model was not properly initialized" << std::endl;
         exit(1);
     }
     renderer->setINRModel(std::move(inrModel));
-    
+
     // Set camera parameters from command line if provided
-    if (auto cameraArgs = program->present<std::vector<float>>("--camera")) {
-        if (cameraArgs->size() == 10) {
+    if (auto cameraArgs = program->present<std::vector<float>>("--camera"))
+    {
+        if (cameraArgs->size() == 10)
+        {
             float3 pos = make_float3((*cameraArgs)[0], (*cameraArgs)[1], (*cameraArgs)[2]);
             float3 gaze = make_float3((*cameraArgs)[3], (*cameraArgs)[4], (*cameraArgs)[5]);
             float3 up = make_float3((*cameraArgs)[6], (*cameraArgs)[7], (*cameraArgs)[8]);
             float fov = (*cameraArgs)[9];
-            
+
             renderer->camera.setPosition(pos);
             renderer->camera.setGaze(gaze);
             renderer->camera.setUp(up);
             renderer->camera.setFov(fov);
-            
+
             std::cout << "Camera initialized from command line: " << std::endl;
             renderer->camera.printCameraArgs();
-        } else {
+        }
+        else
+        {
             std::cerr << "Warning: Camera argument requires exactly 10 values (pos_x pos_y pos_z gaze_x gaze_y gaze_z up_x up_y up_z fov)" << std::endl;
         }
     }
-    
+
     // Load transfer function state from command line if provided
-    if (auto tfPath = program->present<std::string>("--transfer-function")) {
-        if (transferFunction->LoadState(*tfPath)) {
+    if (auto tfPath = program->present<std::string>("--transfer-function"))
+    {
+        if (transferFunction->LoadState(*tfPath))
+        {
             std::cout << "Transfer function loaded from: " << *tfPath << std::endl;
             // Update renderer with loaded transfer function
             auto cm = transferFunction->GetColormapf();
             std::vector<float4> colorMapVec;
-            for (size_t i = 0; i < cm.size(); i += 4) {
+            for (size_t i = 0; i < cm.size(); i += 4)
+            {
                 colorMapVec.push_back(make_float4(cm[i], cm[i + 1], cm[i + 2], cm[i + 3]));
             }
             renderer->SetTFColormap(colorMapVec);
             renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
             renderer->SetTFRange(make_float2(transferFunction->GetRange().x, transferFunction->GetRange().y));
-        } else {
+        }
+        else
+        {
             std::cerr << "Warning: Failed to load transfer function from: " << *tfPath << std::endl;
         }
     }
-    
+
     // Set cache parameters from command line (strategy, [size_mb], [temporal_sensitivity])
     auto cacheArgs = program->get<std::vector<std::string>>("--cache");
     std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "lazy";
     int cacheSizeMB = cacheArgs.size() > 1 ? std::stoi(cacheArgs[1]) : 384;
     float temporalSensitivity = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 1.0f;
-    
+
     // Validate strategy and set in renderer
-    int cacheStrategyId = 1;  // Default to lazy
-    if (cacheStrategy == "none") {
+    int cacheStrategyId = 1; // Default to lazy
+    if (cacheStrategy == "none")
+    {
         cacheStrategyId = 0;
         std::cout << "Cache disabled" << std::endl;
-    } else if (cacheStrategy == "lazy") {
+    }
+    else if (cacheStrategy == "lazy")
+    {
         cacheStrategyId = 1;
-        std::cout << "Cache strategy: lazy (3D voxel cache), size: " 
+        std::cout << "Cache strategy: lazy (3D voxel cache), size: "
                   << cacheSizeMB << " MB" << std::endl;
-    } else if (cacheStrategy == "tss") {
+    }
+    else if (cacheStrategy == "tss")
+    {
         cacheStrategyId = 2;
-        std::cout << "Cache strategy: TSS (Temporally Stochastic Sampler), size: " 
+        std::cout << "Cache strategy: TSS (Temporally Stochastic Sampler), size: "
                   << cacheSizeMB << " MB, sensitivity: " << temporalSensitivity << std::endl;
-    } else {
-        std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy 
+    }
+    else
+    {
+        std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy
                   << "', using 'lazy'" << std::endl;
         cacheStrategy = "lazy";
         cacheStrategyId = 1;
     }
-    
+
     renderer->setCacheStrategy(cacheStrategyId);
-    if (cacheStrategyId != 0) {
+    if (cacheStrategyId != 0)
+    {
         renderer->setCacheSize(cacheSizeMB);
     }
-    if (cacheStrategyId == 2) {
+    if (cacheStrategyId == 2)
+    {
         renderer->setTemporalSensitivity(temporalSensitivity);
     }
-    
+
     // Set number of waves for multi-wavefront tracking
     int numWaves = program->get<int>("--waves");
     renderer->setNumWaves(numWaves);
-    if (strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+    if (strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+    {
         std::cout << "Multi-wavefront tracking with " << numWaves << " waves" << std::endl;
     }
 
+    // Parse light parameters - only enable if --light argument is provided
+    auto lightParamsOpt = program->present<std::vector<float>>("--light");
+    enablePointLight = lightParamsOpt.has_value();
+
+    if (enablePointLight)
+    {
+        auto lightParams = *lightParamsOpt;
+        // Set up point light (lightParams: x, y, z, intensity)
+        pointLightPosition = {lightParams[0], lightParams[1], lightParams[2]};
+        pointLightIntensity = lightParams[3];
+    }
+    else
+    {
+        // Use default values when light is not specified
+        pointLightPosition = {2.0f, 2.0f, 2.0f};
+        pointLightIntensity = 1.0f;
+    }
+
+    // Calculate initial orbital parameters from position
+    lightDistance = sqrtf(pointLightPosition.x * pointLightPosition.x +
+                          pointLightPosition.y * pointLightPosition.y +
+                          pointLightPosition.z * pointLightPosition.z);
+    lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
+    lightPhi = acosf(pointLightPosition.z / lightDistance);
+
+    if (enablePointLight)
+    {
+        std::cout << "Point light enabled at position (" << pointLightPosition.x << ", "
+                  << pointLightPosition.y << ", " << pointLightPosition.z << ") with intensity "
+                  << pointLightIntensity << std::endl;
+    }
 
     while (!glfw->windowShouldClose())
     {
         glfw->pollEvents();
         uint2 glfwWindowRes = {static_cast<unsigned int>(glfw->getWindowSize().x), static_cast<unsigned int>(glfw->getWindowSize().y)};
         uint2 currentWindowRes = renderer->getViewPortResolution();
-        if(glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
+        if (glfwWindowRes.x != currentWindowRes.x || glfwWindowRes.y != currentWindowRes.y)
         {
             printf("Window resized: %u x %u\n", glfwWindowRes.x, glfwWindowRes.y);
             printf("Current render ViewPort Resolution: %u x %u\n", currentWindowRes.x, currentWindowRes.y);
             // setViewPortResolution automatically preserves render scale
             renderer->setViewPortResolution(glfwWindowRes);
         }
-        
+
         // Start ImGui frame
         DrawGUI();
-        
+
         // Process inputs after ImGui (so we can check if ImGui wants input)
         ProcessInputs();
-        
+
+        // Update point light parameters in renderer
+        renderer->setPointLightEnabled(enablePointLight);
+        renderer->setPointLightPosition(pointLightPosition);
+        renderer->setPointLightIntensity(pointLightIntensity);
+
         // Render the checkerboard pattern
         renderer->render();
         glfw->draw(renderer->getFramebuffer());
-        
+
         // Render ImGui
         RenderImGuiFrame();
-        
+
         glfw->swapBuffers();
     }
 }
@@ -424,23 +517,24 @@ void Viewer::InitImGui()
     // Setup ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO(); (void)io;
-    
+    ImGuiIO &io = ImGui::GetIO();
+    (void)io;
+
     // Enable docking
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
-    
+
     // Setup Dear ImGui style
     ImGui::StyleColorsDark();
-    
+
     // When viewports are enabled we tweak WindowRounding/WindowBg so platform windows can look identical to regular ones.
-    ImGuiStyle& style = ImGui::GetStyle();
+    ImGuiStyle &style = ImGui::GetStyle();
     if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
     {
         style.WindowRounding = 0.0f;
         style.Colors[ImGuiCol_WindowBg].w = 1.0f;
     }
-    
+
     // Setup Platform/Renderer backends
     auto glfw = GLFWHandler::getInstance();
     ImGui_ImplGlfw_InitForOpenGL(glfw->getWindow(), true);
@@ -460,12 +554,12 @@ void Viewer::RenderImGuiFrame()
     // Rendering
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    
+
     // Update and Render additional Platform Windows
-    ImGuiIO& io = ImGui::GetIO();
+    ImGuiIO &io = ImGui::GetIO();
     if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
     {
-        GLFWwindow* backup_current_context = glfwGetCurrentContext();
+        GLFWwindow *backup_current_context = glfwGetCurrentContext();
         ImGui::UpdatePlatformWindows();
         ImGui::RenderPlatformWindowsDefault();
         glfwMakeContextCurrent(backup_current_context);
@@ -480,14 +574,16 @@ void Viewer::DestroyImGuiFrame()
     ImGui::DestroyContext();
 }
 
-void Viewer::ProcessInputs() {
+void Viewer::ProcessInputs()
+{
     auto glfw = GLFWHandler::getInstance();
-    ImGuiIO& io = ImGui::GetIO();
-    
+    ImGuiIO &io = ImGui::GetIO();
+
     // Only process mouse input if ImGui is not using it
-    if (!io.WantCaptureMouse) {
-        auto& mouseState = glfw->mouseState;
-        
+    if (!io.WantCaptureMouse)
+    {
+        auto &mouseState = glfw->mouseState;
+
         // Check if left mouse button is pressed
         if (mouseState.leftButtonDown)
         {
@@ -505,246 +601,286 @@ void Viewer::ProcessInputs() {
             renderer->resetAccumulation();
         }
     }
-    if(glfw->key.isDown(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)){
+    if (glfw->key.isDown(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT))
+    {
         renderer->dt *= 1.1f;
         renderer->resetAccumulation();
     }
-    if(glfw->key.isDown(GLFW_KEY_MINUS)){
+    if (glfw->key.isDown(GLFW_KEY_MINUS))
+    {
         renderer->dt *= 0.9f;
         renderer->resetAccumulation();
     }
     // Toggle between orbit and gaze camera modes
-    if(glfw->key.isPressed(GLFW_KEY_O)){
+    if (glfw->key.isPressed(GLFW_KEY_O))
+    {
         bool currentMode = renderer->camera.isOrbitMode();
         renderer->camera.setOrbitMode(!currentMode);
         std::cout << "Camera mode: " << (!currentMode ? "Orbit" : "Gaze") << std::endl;
         // renderer->resetAccumulation();
     }
     // Toggle camera up vector along X axis
-    if(glfw->key.isPressed(GLFW_KEY_X)){
+    if (glfw->key.isPressed(GLFW_KEY_X))
+    {
         renderer->camera.toggleUpAxis('X');
         float3 up = renderer->camera.getUp();
         std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
         renderer->resetAccumulation();
     }
     // Toggle camera up vector along Y axis
-    if(glfw->key.isPressed(GLFW_KEY_Y)){
+    if (glfw->key.isPressed(GLFW_KEY_Y))
+    {
         renderer->camera.toggleUpAxis('Y');
         float3 up = renderer->camera.getUp();
         std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
         renderer->resetAccumulation();
     }
     // Toggle camera up vector along Z axis
-    if(glfw->key.isPressed(GLFW_KEY_Z)){
+    if (glfw->key.isPressed(GLFW_KEY_Z))
+    {
         renderer->camera.toggleUpAxis('Z');
         float3 up = renderer->camera.getUp();
         std::cout << "Camera up vector: (" << up.x << ", " << up.y << ", " << up.z << ")" << std::endl;
         renderer->resetAccumulation();
     }
     // Print camera parameters when 'C' is pressed
-    if(glfw->key.isPressed(GLFW_KEY_C)){
+    if (glfw->key.isPressed(GLFW_KEY_C))
+    {
         renderer->camera.printCameraArgs();
     }
     // Save transfer function state when 'T' is pressed
-    if(glfw->key.isPressed(GLFW_KEY_T)){
+    if (glfw->key.isPressed(GLFW_KEY_T))
+    {
         std::string tfFilename = "transfer_function.tf";
-        if (transferFunction->SaveState(tfFilename)) {
+        if (transferFunction->SaveState(tfFilename))
+        {
             std::cout << "Transfer function saved to: " << tfFilename << std::endl;
             std::cout << "Load with: -tf " << tfFilename << std::endl;
-        } else {
+        }
+        else
+        {
             std::cerr << "Failed to save transfer function" << std::endl;
         }
     }
     // Save current frame as PNG when Shift+1 is pressed
     // Add colorbar if Left Control is also pressed (Ctrl+Shift+1)
-    if(glfw->key.isPressed(GLFW_KEY_1) && (glfw->key.isDown(GLFW_KEY_LEFT_SHIFT) || glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT))){
+    if (glfw->key.isPressed(GLFW_KEY_1) && (glfw->key.isDown(GLFW_KEY_LEFT_SHIFT) || glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT)))
+    {
         bool addColorbar = glfw->key.isDown(GLFW_KEY_LEFT_CONTROL) || glfw->key.isDown(GLFW_KEY_RIGHT_CONTROL);
         TakeSnapshot("frame.png", addColorbar);
     }
+    if(glfw->key.isPressed(GLFW_KEY_L))
+    {
+        printLightArgs();
+    }
 }
 
-void Viewer::TakeSnapshot(std::string filename, bool overlayColormap) {
+void Viewer::TakeSnapshot(std::string filename, bool overlayColormap)
+{
     // Get framebuffer data and resolution
     // Use viewport resolution since the displayed framebuffer is at viewport size (upscaled from frame resolution)
     uint2 res = renderer->getViewPortResolution();
-    uint32_t* framebuffer = static_cast<uint32_t*>(renderer->getFramebuffer());
-    
+    uint32_t *framebuffer = static_cast<uint32_t *>(renderer->getFramebuffer());
+
     // Copy image data (flipped vertically - OpenGL has origin at bottom-left)
     std::vector<uint32_t> imageData(res.x * res.y);
-    for (unsigned int y = 0; y < res.y; ++y) {
+    for (unsigned int y = 0; y < res.y; ++y)
+    {
         memcpy(&imageData[y * res.x], &framebuffer[(res.y - 1 - y) * res.x], res.x * sizeof(uint32_t));
     }
-    
+
     // Add colorbar if requested
-    if (overlayColormap) {
+    if (overlayColormap)
+    {
         // Make scale proportional to image height
-        const float scale = res.y / 600.0f;  // Base scale on 600px reference height
-        
+        const float scale = res.y / 600.0f; // Base scale on 600px reference height
+
         // Proportional margins based on image size
-        const int marginRight = static_cast<int>(res.x * 0.06f);   // 6% from right edge
-        const int marginBottom = static_cast<int>(res.y * 0.05f); // 5% from bottom edge
-        const int marginLeft = res.x - marginRight - static_cast<int>(40 * scale);  // Position from left
-        
+        const int marginRight = static_cast<int>(res.x * 0.06f);                   // 6% from right edge
+        const int marginBottom = static_cast<int>(res.y * 0.05f);                  // 5% from bottom edge
+        const int marginLeft = res.x - marginRight - static_cast<int>(40 * scale); // Position from left
+
         // Position using distance from bottom-left corner
         ImVec2 pos(static_cast<float>(marginLeft), static_cast<float>(marginBottom));
-        
+
         // Data range from transfer function
         ImVec2 dataRange(transferFunction->GetRange().x, transferFunction->GetRange().y);
-        
+
         // Store original image for alpha blending
         std::vector<uint32_t> originalImage = imageData;
-        
+
         // Overlay the colormap bar (flip_vertically = false for correct orientation)
         transferFunction->OverlayColormapBar(imageData, res.x, res.y, pos, dataRange, scale, false);
-        
+
         // Alpha blend the colorbar region with original image based on colormap opacity
         // But preserve the white outline (don't alpha blend the border pixels)
         auto colormap = transferFunction->GetColormap();
-        if (!colormap.empty()) {
+        if (!colormap.empty())
+        {
             const int barWidth = static_cast<int>(40 * scale);
             const int barHeight = static_cast<int>(200 * scale);
             const int barX = marginLeft;
             const int barY = res.y - marginBottom - barHeight;
-            const int outlineThickness = 2;  // Preserve outline border
-            
-            for (int y = 0; y < barHeight; ++y) {
+            const int outlineThickness = 2; // Preserve outline border
+
+            for (int y = 0; y < barHeight; ++y)
+            {
                 // Get opacity at this y position from colormap
                 float t = 1.0f - static_cast<float>(y) / (barHeight - 1);
                 int cmapIndex = static_cast<int>(t * (colormap.size() / 4 - 1)) * 4;
                 cmapIndex = std::max(0, std::min(cmapIndex, static_cast<int>(colormap.size()) - 4));
                 uint8_t alpha = colormap[cmapIndex + 3];
                 float alphaF = alpha / 255.0f;
-                
-                for (int x = 0; x < barWidth; ++x) {
+
+                for (int x = 0; x < barWidth; ++x)
+                {
                     // Skip outline pixels - keep them fully visible
                     if (x < outlineThickness || x >= barWidth - outlineThickness ||
-                        y < outlineThickness || y >= barHeight - outlineThickness) {
+                        y < outlineThickness || y >= barHeight - outlineThickness)
+                    {
                         continue;
                     }
-                    
+
                     int pixelX = barX + x;
                     int pixelY = barY + y;
-                    
-                    if (pixelX >= 0 && pixelX < static_cast<int>(res.x) && 
-                        pixelY >= 0 && pixelY < static_cast<int>(res.y)) {
+
+                    if (pixelX >= 0 && pixelX < static_cast<int>(res.x) &&
+                        pixelY >= 0 && pixelY < static_cast<int>(res.y))
+                    {
                         int pixelIndex = pixelY * res.x + pixelX;
-                        
+
                         // Get colorbar pixel and original pixel
                         uint32_t cbPixel = imageData[pixelIndex];
                         uint32_t origPixel = originalImage[pixelIndex];
-                        
+
                         uint8_t cbR = (cbPixel >> 0) & 0xFF;
                         uint8_t cbG = (cbPixel >> 8) & 0xFF;
                         uint8_t cbB = (cbPixel >> 16) & 0xFF;
-                        
+
                         uint8_t origR = (origPixel >> 0) & 0xFF;
                         uint8_t origG = (origPixel >> 8) & 0xFF;
                         uint8_t origB = (origPixel >> 16) & 0xFF;
-                        
+
                         // Alpha blend: colorbar over original
                         uint8_t outR = static_cast<uint8_t>(cbR * alphaF + origR * (1.0f - alphaF));
                         uint8_t outG = static_cast<uint8_t>(cbG * alphaF + origG * (1.0f - alphaF));
                         uint8_t outB = static_cast<uint8_t>(cbB * alphaF + origB * (1.0f - alphaF));
-                        
+
                         imageData[pixelIndex] = (255 << 24) | (outB << 16) | (outG << 8) | outR;
                     }
                 }
             }
         }
     }
-    
+
     // Save as PNG
-    if (stbi_write_png(filename.c_str(), res.x, res.y, 4, imageData.data(), res.x * 4)) {
-        std::cout << "Frame saved to: " << filename << " (" << res.x << "x" << res.y << ")" 
+    if (stbi_write_png(filename.c_str(), res.x, res.y, 4, imageData.data(), res.x * 4))
+    {
+        std::cout << "Frame saved to: " << filename << " (" << res.x << "x" << res.y << ")"
                   << (overlayColormap ? " with colorbar" : "") << std::endl;
-    } else {
+    }
+    else
+    {
         std::cerr << "Failed to save frame" << std::endl;
     }
 }
 
-void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
+void Viewer::LeftMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta)
+{
     // Enable orbit mode on the camera if not already enabled
-    if (!renderer->camera.isOrbitMode()) {
+    if (!renderer->camera.isOrbitMode())
+    {
         renderer->camera.setOrbitMode(true);
     }
-    
+
     // Convert screen-space pixel deltas to rotation angles in radians
     // Sensitivity: how many radians per pixel of mouse movement
     const float sensitivity_rad_per_pixel = 0.005f;
-    
-    float deltaScreenX = -delta.x * sensitivity_rad_per_pixel;  // Horizontal drag -> rotation around Y axis
+
+    float deltaScreenX = -delta.x * sensitivity_rad_per_pixel; // Horizontal drag -> rotation around Y axis
     float deltaScreenY = delta.y * sensitivity_rad_per_pixel;  // Vertical drag -> rotation around camera-right axis
-    
+
     renderer->camera.orbitRotate(deltaScreenX, deltaScreenY);
 }
 
-void Viewer::CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
+void Viewer::CenterMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta)
+{
     // Pan the camera based on mouse movement
     // Get window size for normalizing delta
     auto glfw = GLFWHandler::getInstance();
     glfw_math::vec2i windowSize = glfw->getWindowSize();
-    
+
     // Convert pixel delta to world movement
     float moveX = -(delta.x / static_cast<float>(windowSize.x)) * sensitivity.pixels_per_move;
     float moveY = -(delta.y / static_cast<float>(windowSize.y)) * sensitivity.pixels_per_move;
-    
+
     // Pan the camera
     renderer->camera.pan(moveX, moveY);
 }
 
-void Viewer::RightMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta) {
+void Viewer::RightMouseDrag(const glfw_math::vec2f &where, const glfw_math::vec2f &delta)
+{
     // Zoom the camera based on vertical mouse movement
     // Get window size for normalizing delta
     auto glfw = GLFWHandler::getInstance();
     glfw_math::vec2i windowSize = glfw->getWindowSize();
-    
+
     // Convert pixel delta to zoom factor
     float zoomAmount = -(delta.y / static_cast<float>(windowSize.y)) * sensitivity.pixels_per_move;
-    
+
     // Zoom the camera
     renderer->camera.zoom(zoomAmount);
 }
 
 // Helper function to get render strategy display info
-std::pair<const char*, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy strategy) {
-    switch (strategy) {
-        case RenderStrategy::RAY_MARCHER:
-            return {"Ray Marcher", ImVec4(1.0f, 0.4f, 0.4f, 1.0f)};  // Red tint
-        case RenderStrategy::DELTA_TRACKER:
-            return {"Delta Tracker", ImVec4(0.4f, 0.6f, 1.0f, 1.0f)};  // Blue tint
-        case RenderStrategy::WAVEFRONT_TRACKER:
-            return {"Wavefront Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)};  // Darker blue tint
-        case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
-            return {"Multi-Wavefront Tracker", ImVec4(0.6f, 0.3f, 0.9f, 1.0f)};  // Purple tint
-        case RenderStrategy::MAJORANT_VISUALIZER:
-            return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)};  // Green
-        default:
-            return {"Unknown", ImVec4(1.0f, 1.0f, 1.0f, 1.0f)};
+std::pair<const char *, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy strategy)
+{
+    switch (strategy)
+    {
+    case RenderStrategy::RAY_MARCHER:
+        return {"Ray Marcher", ImVec4(1.0f, 0.4f, 0.4f, 1.0f)}; // Red tint
+    case RenderStrategy::DELTA_TRACKER:
+        return {"Delta Tracker", ImVec4(0.4f, 0.6f, 1.0f, 1.0f)}; // Blue tint
+    case RenderStrategy::WAVEFRONT_TRACKER:
+        return {"Wavefront Tracker", ImVec4(0.3f, 0.5f, 0.9f, 1.0f)}; // Darker blue tint
+    case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
+        return {"Multi-Wavefront Tracker", ImVec4(0.6f, 0.3f, 0.9f, 1.0f)}; // Purple tint
+    case RenderStrategy::MAJORANT_VISUALIZER:
+        return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)}; // Green
+    default:
+        return {"Unknown", ImVec4(1.0f, 1.0f, 1.0f, 1.0f)};
     }
 }
 
-void Viewer::DrawGUI() {
+void Viewer::DrawGUI()
+{
     // Start ImGui frame
     RequestImGuiFrame();
-    
+
     // Create floating windows that can be moved around
-    //Controls window
+    // Controls window
     ImGui::Begin("Controls");
-    
+
     // Display colormap and transfer function
-    if (ImGui::CollapsingHeader("Transfer Function", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Transfer Function", ImGuiTreeNodeFlags_DefaultOpen))
+    {
         transferFunction->DrawColorMap(false);
         // Save/Load buttons for transfer function
-        if (ImGui::Button("Save TF")) {
+        if (ImGui::Button("Save TF"))
+        {
             std::string tfFilename = "transfer_function.tf";
-            if (transferFunction->SaveState(tfFilename)) {
+            if (transferFunction->SaveState(tfFilename))
+            {
                 std::cout << "Transfer function saved to: " << tfFilename << std::endl;
-            } else {
+            }
+            else
+            {
                 std::cerr << "Failed to save transfer function" << std::endl;
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Load TF")) {
+        if (ImGui::Button("Load TF"))
+        {
 #ifdef _WIN32
             char filename[MAX_PATH] = "";
             OPENFILENAMEA ofn = {};
@@ -755,22 +891,27 @@ void Viewer::DrawGUI() {
             ofn.nMaxFile = MAX_PATH;
             ofn.lpstrTitle = "Load Transfer Function";
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            
-            if (GetOpenFileNameA(&ofn)) {
+
+            if (GetOpenFileNameA(&ofn))
+            {
                 std::string tfFilename(filename);
-                if (transferFunction->LoadState(tfFilename)) {
+                if (transferFunction->LoadState(tfFilename))
+                {
                     std::cout << "Transfer function loaded from: " << tfFilename << std::endl;
                     // Update renderer with loaded transfer function
                     auto cm = transferFunction->GetColormapf();
                     std::vector<float4> colorMapVec;
-                    for (size_t i = 0; i < cm.size(); i += 4) {
+                    for (size_t i = 0; i < cm.size(); i += 4)
+                    {
                         colorMapVec.push_back(make_float4(cm[i], cm[i + 1], cm[i + 2], cm[i + 3]));
                     }
                     renderer->SetTFColormap(colorMapVec);
                     renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
                     renderer->SetTFRange(make_float2(transferFunction->GetRange().x, transferFunction->GetRange().y));
                     renderer->resetAccumulation();
-                } else {
+                }
+                else
+                {
                     std::cerr << "Failed to load transfer function from: " << tfFilename << std::endl;
                 }
             }
@@ -782,7 +923,7 @@ void Viewer::DrawGUI() {
         transferFunction->DrawRanges();
     }
 
-    if(transferFunction->ColorMapChanged())
+    if (transferFunction->ColorMapChanged())
     {
         auto cm = transferFunction->GetColormapf();
 
@@ -790,23 +931,24 @@ void Viewer::DrawGUI() {
         for (int i = 0; i < cm.size(); i += 4)
         {
             colorMapVec.push_back(make_float4(cm[i],
-                    cm[i + 1], cm[i + 2], cm[i + 3]));
+                                              cm[i + 1], cm[i + 2], cm[i + 3]));
         }
         renderer->SetTFColormap(colorMapVec);
     }
 
-    if(transferFunction->OpacityScaleChanged())
+    if (transferFunction->OpacityScaleChanged())
     {
         renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
     }
 
-    if(transferFunction->RangeChanged())
+    if (transferFunction->RangeChanged())
     {
         renderer->SetTFRange(make_float2(transferFunction->GetRange().x,
-                transferFunction->GetRange().y));
+                                         transferFunction->GetRange().y));
     }
 
-    if (ImGui::CollapsingHeader("Renderer" , ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Renderer", ImGuiTreeNodeFlags_DefaultOpen))
+    {
         // Display current rendering mode with color coding
         {
             auto [modeName, modeColor] = GetRenderStrategyDisplayInfo(renderer->getStrategy());
@@ -814,56 +956,60 @@ void Viewer::DrawGUI() {
             ImGui::SameLine();
             ImGui::TextColored(modeColor, "%s", modeName);
         }
-        
+
         {
             const float frameTimeMs = renderer->getAvgFrameTime();
             ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", frameTimeMs, 1000.0f / frameTimeMs);
         }
-        
+
         // Convert render scale to percentage for UI display
         float scalePercent = currentRenderScale * 100.0f;
-        //Write out framebuffer and viewport resolutions
-        ImGui::Text("ViewPort Resolution: %u x %u", 
-                    renderer->getViewPortResolution().x, 
+        // Write out framebuffer and viewport resolutions
+        ImGui::Text("ViewPort Resolution: %u x %u",
+                    renderer->getViewPortResolution().x,
                     renderer->getViewPortResolution().y);
         ImGui::SameLine();
-        ImGui::Text("Frame Resolution: %u x %u", 
+        ImGui::Text("Frame Resolution: %u x %u",
                     renderer->getFrameResolution().x,
                     renderer->getFrameResolution().y);
-        
-        if(ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
+
+        if (ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
         {
             // Update the stored render scale
             currentRenderScale = scalePercent / 100.0f;
             auto viewPortResolution = renderer->getViewPortResolution();
-            
+
             // setFrameResolution automatically recalculates framebuffer resolution
             // and calls resetAccumulation internally when resolution changes
             renderer->setFrameResolution(
-                {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f), 
-                static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
+                {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f),
+                 static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
         }
-        static bool enableAccum=true;
-        if(ImGui::Checkbox("Enable Accumulation", &enableAccum)){
+        static bool enableAccum = true;
+        if (ImGui::Checkbox("Enable Accumulation", &enableAccum))
+        {
             renderer->setEnableAccumulation(enableAccum);
         }
-        //Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
-        if(ImGui::InputFloat("Ray Step Size", &renderer->dt))
+        // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
+        if (ImGui::InputFloat("Ray Step Size", &renderer->dt))
             renderer->resetAccumulation();
         ImGui::SameLine();
-        if (ImGui::Button("Reset##99")) {
+        if (ImGui::Button("Reset##99"))
+        {
             renderer->dt = 0.1f;
             renderer->resetAccumulation();
         }
 
         ImGui::SameLine();
-        if (ImGui::Button("+")) {
+        if (ImGui::Button("+"))
+        {
             renderer->dt *= 1.1f;
             renderer->resetAccumulation();
         }
 
         ImGui::SameLine();
-        if (ImGui::Button("-")) {
+        if (ImGui::Button("-"))
+        {
             renderer->dt *= 0.9f;
             renderer->resetAccumulation();
         }
@@ -871,145 +1017,238 @@ void Viewer::DrawGUI() {
         // Background color picker (normalized 0-1 RGB)
         float3 prev_bg = renderer->backgroundColor;
         ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
-        if (prev_bg.x != renderer->backgroundColor.x || 
-            prev_bg.y != renderer->backgroundColor.y || 
-            prev_bg.z != renderer->backgroundColor.z) {
+        if (prev_bg.x != renderer->backgroundColor.x ||
+            prev_bg.y != renderer->backgroundColor.y ||
+            prev_bg.z != renderer->backgroundColor.z)
+        {
             renderer->resetAccumulation();
         }
-        
+
         // Number of Waves control - only show for multi-wavefront tracker
-        if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+        if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+        {
             ImGui::Separator();
             int numWaves = renderer->getNumWaves();
-            if (ImGui::InputInt("Waves", &numWaves, 1)) {
+            if (ImGui::InputInt("Waves", &numWaves, 1))
+            {
                 renderer->setNumWaves(numWaves);
                 renderer->resetAccumulation();
             }
         }
+        // Time Step slider - uses temporal range from command line
+        if (ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
+        {
+            renderer->resetAccumulation();
+            // Only clear LAZY cache when time changes - it has no temporal awareness
+            // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
+            if (renderer->getCacheStrategy() == 1)
+            { // LAZY only
+                renderer->clearCache();
+            }
+        }
+        ImGui::Checkbox("Shadows", &enablePointLight);
     }
 
-    // Time Step slider - uses temporal range from command line
-    if(ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f")) {
-        renderer->resetAccumulation();
-        // Only clear LAZY cache when time changes - it has no temporal awareness
-        // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
-        if (renderer->getCacheStrategy() == 1) {  // LAZY only
-            renderer->clearCache();
+    // Point Light Controls
+    if (enablePointLight &&ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        // Calculate consistent width for sliders and inputs
+        float availWidth = ImGui::GetContentRegionAvail().x;
+        float itemWidth = availWidth * 0.5f; // Use 50% of available width
+        
+        // Light orbital controls
+        ImGui::BeginGroup();
+        ImGui::Text("Orbital Controls");
+
+        bool lightChanged = false;
+        
+        ImGui::PushItemWidth(itemWidth);
+        // Distance slider
+        lightChanged |= ImGui::SliderFloat("Distance", &lightDistance, 0.5f, 10.0f, "%.2f");
+
+        // Theta (azimuthal) and Phi (polar) angle sliders
+        float thetaDeg = lightTheta * 180.0f / 3.14159f;
+        float phiDeg = lightPhi * 180.0f / 3.14159f;
+
+        lightChanged |= ImGui::SliderFloat("Azimuth", &thetaDeg, -180.0f, 180.0f, "%.1f deg");
+        lightChanged |= ImGui::SliderFloat("Polar", &phiDeg, 0.0f, 180.0f, "%.1f deg");
+        ImGui::PopItemWidth();
+
+        ImGui::EndGroup();
+        
+        // Direct position editing
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        ImGui::Text("Direct Position");
+        
+        ImGui::PushItemWidth(itemWidth);
+        bool posChanged = ImGui::SliderFloat("X", &pointLightPosition.x, -10.0f, 10.0f);
+        posChanged |= ImGui::SliderFloat("Y", &pointLightPosition.y, -10.0f, 10.0f);
+        posChanged |= ImGui::SliderFloat("Z", &pointLightPosition.z, -10.0f, 10.0f);
+        ImGui::PopItemWidth();
+
+        if (posChanged)
+        {
+            // Update orbital parameters from position
+            lightDistance = sqrtf(pointLightPosition.x * pointLightPosition.x +
+                                    pointLightPosition.y * pointLightPosition.y +
+                                    pointLightPosition.z * pointLightPosition.z);
+            lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
+            lightPhi = acosf(pointLightPosition.z / lightDistance);
+        }
+        ImGui::EndGroup();
+        
+        // Intensity slider on its own line, same width
+        ImGui::PushItemWidth(itemWidth);
+        lightChanged |= ImGui::SliderFloat("Intensity", &pointLightIntensity, 0.0f, 5.0f, "%.2f");
+        ImGui::PopItemWidth();
+        if (lightChanged)
+        {
+            // Convert back to radians
+            lightTheta = thetaDeg * 3.14159f / 180.0f;
+            lightPhi = phiDeg * 3.14159f / 180.0f;
+
+            // Update position from orbital parameters
+            pointLightPosition.x = lightDistance * sinf(lightPhi) * cosf(lightTheta);
+            pointLightPosition.y = lightDistance * sinf(lightPhi) * sinf(lightTheta);
+            pointLightPosition.z = lightDistance * cosf(lightPhi);
+            renderer->resetAccumulation();
         }
     }
-    
+
     // Cache Controls - only show if cache is enabled
-    if (renderer->isCacheEnabled()) {
-        if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (renderer->isCacheEnabled())
+    {
+        if (ImGui::CollapsingHeader("Cache Controls", ImGuiTreeNodeFlags_DefaultOpen))
+        {
             // Display cache strategy
             int strategy = renderer->getCacheStrategy();
-            if (strategy == 1) {
+            if (strategy == 1)
+            {
                 ImGui::Text("Strategy: Lazy cache");
-            } else if (strategy == 2) {
+            }
+            else if (strategy == 2)
+            {
                 ImGui::Text("Strategy: TSS (Temporally Stochastic Sampler)");
                 // Show and allow editing temporal sensitivity
                 float sensitivity = renderer->getTemporalSensitivity();
-                if (ImGui::SliderFloat("Temporal Sensitivity", &sensitivity, 0.1f, 10.0f, "%.2f")) {
+                if (ImGui::SliderFloat("Temporal Sensitivity", &sensitivity, 0.1f, 10.0f, "%.2f"))
+                {
                     renderer->setTemporalSensitivity(sensitivity);
                 }
             }
-            
+
             // Display cache size
             int cacheSizeMB = renderer->getCacheSizeMB();
             ImGui::Text("Cache Size: %d MB", cacheSizeMB);
-            
+
             // Clear cache button
-            if (ImGui::Button("Clear Cache")) {
+            if (ImGui::Button("Clear Cache"))
+            {
                 renderer->clearCache();
             }
         }
     }
-    
+
     // Memory Statistics - separate collapsing header with tabs
-    if (ImGui::CollapsingHeader("Memory Stats")) {
+    if (ImGui::CollapsingHeader("Memory Stats"))
+    {
         MemoryStats stats = renderer->getMemoryStats();
         RenderStrategy currentStrategy = renderer->getStrategy();
         bool isTrackerMode = (currentStrategy == RenderStrategy::DELTA_TRACKER ||
-                      currentStrategy == RenderStrategy::WAVEFRONT_TRACKER ||
-                      currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
-        
-        auto formatBytes = [](size_t bytes) -> std::string {
-            if (bytes >= 1024 * 1024) {
+                              currentStrategy == RenderStrategy::WAVEFRONT_TRACKER ||
+                              currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
+
+        auto formatBytes = [](size_t bytes) -> std::string
+        {
+            if (bytes >= 1024 * 1024)
+            {
                 char buf[32];
                 snprintf(buf, sizeof(buf), "%.2f MB", bytes / (1024.0f * 1024.0f));
                 return buf;
-            } else if (bytes >= 1024) {
+            }
+            else if (bytes >= 1024)
+            {
                 char buf[32];
                 snprintf(buf, sizeof(buf), "%.2f KB", bytes / 1024.0f);
                 return buf;
             }
             return std::to_string(bytes) + " B";
         };
-        
-        if (ImGui::BeginTabBar("MemoryStatsTabs")) {
+
+        if (ImGui::BeginTabBar("MemoryStatsTabs"))
+        {
             // INR Model Tab
-            if (ImGui::BeginTabItem("INR Model")) {
-                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+            if (ImGui::BeginTabItem("INR Model"))
+            {
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s",
                                    formatBytes(stats.getINRTotalBytes()).c_str());
                 ImGui::Separator();
                 ImGui::Text("Hidden Layers: %d", stats.inrHiddenLayerCount);
                 ImGui::Text("Hidden Layer Size: %d", stats.inrHiddenLayerSize);
                 ImGui::EndTabItem();
             }
-            
+
             // Macrocell Grid Tab (only for tracker modes)
-            if (isTrackerMode) {
-                if (ImGui::BeginTabItem("Macrocell Grid")) {
-                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+            if (isTrackerMode)
+            {
+                if (ImGui::BeginTabItem("Macrocell Grid"))
+                {
+                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s",
                                        formatBytes(stats.getMacrocellTotalBytes()).c_str());
                     ImGui::Separator();
-                    
+
                     unsigned int T = stats.numTemporalGrids > 0 ? stats.numTemporalGrids : 1;
-                    ImGui::Text("Grid Size: %u x %u x %u x %u", 
-                                stats.macrocellDims.x, stats.macrocellDims.y, 
+                    ImGui::Text("Grid Size: %u x %u x %u x %u",
+                                stats.macrocellDims.x, stats.macrocellDims.y,
                                 stats.macrocellDims.z, T);
-                    
+
                     size_t gridCells = (size_t)stats.macrocellDims.x * stats.macrocellDims.y * stats.macrocellDims.z;
-                    
+
                     ImGui::Text("Majorants: %u x %u x %u x %zu = %s",
                                 stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
                                 sizeof(float), formatBytes(stats.macrocellMajorantBytes).c_str());
-                    
-                    if (stats.numTemporalGrids > 1) {
+
+                    if (stats.numTemporalGrids > 1)
+                    {
                         ImGui::Text("Macrocells: %u x %u x %u x %u x %zu = %s",
-                                    stats.macrocellDims.x, stats.macrocellDims.y, 
+                                    stats.macrocellDims.x, stats.macrocellDims.y,
                                     stats.macrocellDims.z, stats.numTemporalGrids,
                                     sizeof(float2), formatBytes(stats.macrocellTemporalBytes).c_str());
-                    } else {
+                    }
+                    else
+                    {
                         ImGui::Text("Macrocells: %u x %u x %u x %zu = %s",
                                     stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
                                     sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
                     }
-                    
+
                     ImGui::Text("Interp. Macrocell Grid: %u x %u x %u x %zu = %s",
                                 stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
                                 sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
-                    
+
                     ImGui::EndTabItem();
                 }
             }
-            
+
             // Framebuffer Tab
-            if (ImGui::BeginTabItem("Framebuffer")) {
-                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s", 
+            if (ImGui::BeginTabItem("Framebuffer"))
+            {
+                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s",
                                    formatBytes(stats.getFramebufferTotalBytes()).c_str());
                 ImGui::Separator();
                 ImGui::Text("Display: %s", formatBytes(stats.displayFramebufferBytes).c_str());
                 ImGui::Text("Accumulation: %s", formatBytes(stats.accumulationBufferBytes).c_str());
-                if (stats.wavefrontBuffersBytes > 0) {
+                if (stats.wavefrontBuffersBytes > 0)
+                {
                     ImGui::Text("Wavefront Buffers: %s", formatBytes(stats.wavefrontBuffersBytes).c_str());
                 }
                 ImGui::EndTabItem();
             }
-            
+
             ImGui::EndTabBar();
         }
-        
+
         ImGui::Separator();
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total GPU Memory: %.2f MB", stats.getTotalMB());
     }
@@ -1017,8 +1256,22 @@ void Viewer::DrawGUI() {
     ImGui::End();
 }
 
+void Viewer::printLightArgs()
+{
+    if (enablePointLight)
+    {
+        std::cout << "--light " << pointLightPosition.x << " " 
+                  << pointLightPosition.y << " " << pointLightPosition.z << " " 
+                  << pointLightIntensity << std::endl;
+    }
+    else
+    {
+        std::cout << "Shadows disabled (no --light argument)" << std::endl;
+    }
+}
 
-int main(int argc, char* argv[]) {
+int main(int argc, char *argv[])
+{
     Viewer viewer(argc, argv);
     viewer.Run();
 

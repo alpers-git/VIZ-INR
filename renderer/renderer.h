@@ -134,6 +134,14 @@ public:
     virtual float& getDt() = 0;
     virtual float3& getBackgroundColor() = 0;
     virtual float& getTimeStep() = 0;
+    
+    // Point light control
+    virtual void setPointLightEnabled(bool enabled) = 0;
+    virtual void setPointLightPosition(const float3& position) = 0;
+    virtual void setPointLightIntensity(const float intensity) = 0;
+    virtual bool getPointLightEnabled() const = 0;
+    virtual float3 getPointLightPosition() const = 0;
+    virtual float getPointLightIntensity() const = 0;
 };
 
 //=============================================================================
@@ -223,6 +231,14 @@ public:
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
     int getNumWaves() const;
+    
+    // Point light control
+    void setPointLightEnabled(bool enabled) override;
+    void setPointLightPosition(const float3& position) override;
+    void setPointLightIntensity(const float intensity) override;
+    bool getPointLightEnabled() const override;
+    float3 getPointLightPosition() const override;
+    float getPointLightIntensity() const override;
 
     // Public members for backward compatibility
     Camera camera;

@@ -181,6 +181,11 @@ struct Renderer::Impl {
         launchParams.temporalCache = nullptr;
         launchParams.temporalSensitivity = 1.0f;  // Default sensitivity
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
+        
+        // Initialize point light parameters
+        launchParams.enablePointLight = false;
+        launchParams.pointLightPosition = make_float3(2.0f, 2.0f, 2.0f);
+        launchParams.pointLightIntensity = 1.0f;
     }
     
     ~Impl() {
@@ -1120,6 +1125,31 @@ void Renderer::setNumWaves(int numWaves) {
 
 int Renderer::getNumWaves() const {
     return pimpl_->launchParams.numWaves;
+}
+
+// Point light control methods
+void Renderer::setPointLightEnabled(bool enabled) {
+    pimpl_->launchParams.enablePointLight = enabled;
+}
+
+void Renderer::setPointLightPosition(const float3& position) {
+    pimpl_->launchParams.pointLightPosition = position;
+}
+
+void Renderer::setPointLightIntensity(const float intensity) {
+    pimpl_->launchParams.pointLightIntensity = intensity;
+}
+
+bool Renderer::getPointLightEnabled() const {
+    return pimpl_->launchParams.enablePointLight;
+}
+
+float3 Renderer::getPointLightPosition() const {
+    return pimpl_->launchParams.pointLightPosition;
+}
+
+float Renderer::getPointLightIntensity() const {
+    return pimpl_->launchParams.pointLightIntensity;
 }
 
 int Renderer::getCacheSizeMB() const {
