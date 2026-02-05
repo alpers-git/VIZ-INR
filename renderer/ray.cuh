@@ -21,4 +21,10 @@ struct Ray {
         : origin(orig), direction(dir), range(rng), t(0.0f) {}
 };
 
+struct RayPayload{
+    float hitT;
+    bool hit = false;
+    float4 color;
+};
+
 #endif // RAY_CUH

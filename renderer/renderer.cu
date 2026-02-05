@@ -52,21 +52,21 @@ using DefaultINRModel = neural::FCNNModelDevice;
 // RENDERING STRATEGY IMPLEMENTATIONS
 //=============================================================================
 
-template<typename INRModel>
-__device__ float4 ray_march(const Ray &ray, float dt, float2 range)
+template<typename INRModel, typename Sampler>
+__device__ void ray_march_impl(const Ray &ray, float dt, float2 range, 
+    Sampler sampler, RayPayload &payload)
 {
-    INRModel* model = reinterpret_cast<INRModel*>(launchParams.inrModel);
-    
     float t = range.x;
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
     constexpr int MAX_STEPS = 50;
+    const float timeStep = launchParams.timeStep;
     
     int step_count = 0;
     while (t < range.y && step_count < MAX_STEPS)
     {
         float3 sample_pos = ray.origin + t * ray.direction;
-        float value = model->evaluate(make_float4(sample_pos.x, sample_pos.y, sample_pos.z, launchParams.timeStep));
+        float value = sampler.sample(make_float4(sample_pos.x, sample_pos.y, sample_pos.z, timeStep));
         
         float4 sample_color = applyTransferFunction(value);
         sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
@@ -82,8 +82,36 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
         t += dt;
         step_count++;
     }
+    payload.color = accumulated_color;
+    payload.hit = (accumulated_color.w > 0.0f);
+    payload.hitT = t;
+}
+
+/**
+ * @brief Ray marching with compile-time cache strategy dispatch
+ * 
+ * Templated on CacheStrategy for zero runtime GPU branching.
+ * The appropriate sampler is created at compile time.
+ */
+template<CacheStrategy Cache, typename INRModel>
+__device__ void ray_march(const Ray &ray, float dt, float2 range, 
+    unsigned int &seed, RayPayload &payload)
+{
+    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     
-    return accumulated_color;
+    // Compile-time sampler selection - no runtime branching!
+    if constexpr (Cache == CacheStrategy::TSS) {
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::LAZY) {
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else {
+        auto sampler = makeDirectSampler(model);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    }
 }
 
 /**
@@ -93,13 +121,18 @@ __device__ float4 ray_march(const Ray &ray, float dt, float2 range)
  * on cache strategy. The sampler carries its cache memory (if any) internally.
  */
 template<typename INRModel, typename Sampler>
-__device__ float4 delta_tracking_impl(
+__device__ void delta_tracking_impl(
     const Ray &ray, float dt, float2 range, 
     MacrocellGrid* grid_ptr, unsigned int &seed,
-    Sampler sampler)
+    Sampler sampler, RayPayload &payload)
 {
+    payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    payload.hit = false;
+    payload.hitT = range.y;
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    {
+        return;
+    }
 
     // Cache frequently accessed values in registers
     const MacrocellGrid& grid = *grid_ptr;
@@ -108,7 +141,6 @@ __device__ float4 delta_tracking_impl(
     const uint3 dims = grid.dims;
     const float timeStep = launchParams.timeStep;
 
-    float4 result = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     
     // Compute coordinate conversion factors using vectorized operations
     const float3 world_bounds_size = bounds_max - bounds_min;
@@ -124,7 +156,11 @@ __device__ float4 delta_tracking_impl(
     
     // Early exit for degenerate rays
     if (grid_dir_length <= 1e-8f)
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    {
+        payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        payload.hit = false;
+        return;
+    }
     
     const float inv_grid_dir_length = 1.0f / grid_dir_length;
     const float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
@@ -196,8 +232,11 @@ __device__ float4 delta_tracking_impl(
             
             if (collision_test < sample_color.w * inv_majorant)
             {
-                result = sample_color;
-                result.w = 1.0f;
+                payload.color = sample_color;
+                payload.hit = true;
+                //Calculate the world space hit distance
+                payload.hitT = t_world;
+                payload.color.w = 1.0f;
                 return false;
             }
         }
@@ -212,8 +251,6 @@ __device__ float4 delta_tracking_impl(
     const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
     
     dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
-    
-    return result;
 }
 
 /**
@@ -223,7 +260,8 @@ __device__ float4 delta_tracking_impl(
  * The appropriate sampler is created at compile time.
  */
 template<CacheStrategy Cache, typename INRModel>
-__device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
+__device__ void delta_tracking(const Ray &ray, float dt, float2 range, 
+    MacrocellGrid* grid_ptr, unsigned int &seed, RayPayload &payload)
 {
     const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
     
@@ -231,14 +269,14 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
     if constexpr (Cache == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
         auto sampler = makeTSSSampler(model, d_cache, seed);
-        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
     } else if constexpr (Cache == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
-        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
     } else {
         auto sampler = makeDirectSampler(model);
-        return delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
     }
 }
 
@@ -246,10 +284,14 @@ __device__ float4 delta_tracking(const Ray &ray, float dt, float2 range, Macroce
 // MACROCELL VISUALIZATION
 //=============================================================================
 
-__device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, MacrocellGrid* grid_ptr, unsigned int &seed)
+__device__ void visualize_macrocells(const Ray &ray, float dt, float2 range, 
+    MacrocellGrid* grid_ptr, unsigned int &seed, RayPayload &payload)
 {
+    payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    payload.hit = false;
+    payload.hitT = range.y;
     if (!grid_ptr || !grid_ptr->d_majorants_texture)
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
 
     // Cache frequently accessed values in registers
     const MacrocellGrid& grid = *grid_ptr;
@@ -273,7 +315,7 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
     
     // Early exit for degenerate rays
     if (grid_dir_length <= 1e-8f)
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
     
     const float inv_grid_dir_length = 1.0f / grid_dir_length;
     const float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
@@ -299,8 +341,9 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
         float4 c = make_float4(1.0f, 1.0f, 1.0f, majorant);
         
         // Front-to-back compositing
-        result = over(result, c);
-        
+        payload.color = over(payload.color, c);
+        payload.hit = true;
+
         return true;  // Keep going through all cells
     };
     
@@ -313,8 +356,6 @@ __device__ float4 visualize_macrocells(const Ray &ray, float dt, float2 range, M
     const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
     
     dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
-    
-    return result;
 }
 
 //=============================================================================
@@ -356,24 +397,62 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
     
     float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
-
+    RayPayload payload;
     if (hit)
     {
         t_near = fmaxf(t_near, 0.0f);
         
-        // COMPILE-TIME STRATEGY + CACHE DISPATCH - Zero runtime branching!
-        float4 volume_color;
         if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
-            volume_color = ray_march<INRModel>(ray, dt, make_float2(t_near, t_far));
+            ray_march<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), seed, payload);
         } 
         else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-            volume_color = delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), launchParams.macrocellGrid, seed);
+            delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), 
+                launchParams.macrocellGrid, seed, payload);
         }
         else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
-            volume_color = visualize_macrocells(ray, dt, make_float2(t_near, t_far), launchParams.macrocellGrid, seed);
+            visualize_macrocells(ray, dt, make_float2(t_near, t_far), 
+                launchParams.macrocellGrid, seed, payload);
         }
-        
-        finalColor = over(volume_color, finalColor);
+        if(launchParams.enablePointLight && payload.color.w > 0.0f)
+        {
+            //Create a shadow ray from the sample point towards the light
+            Ray shadow_ray;
+            shadow_ray.origin = ray.origin + payload.hitT * ray.direction; // Hit point
+            shadow_ray.direction = normalize(launchParams.pointLightPosition - shadow_ray.origin); // Direction to light
+            RayPayload shadow_payload;
+            intersect_box(shadow_ray, box_min, box_max, t_near, t_far);
+            t_near = fmaxf(t_near, 0.0f);
+            
+            if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+                ray_march<Cache, INRModel>(shadow_ray, dt, make_float2(t_near, t_far),
+                                seed, shadow_payload);
+                if(shadow_payload.hit)
+                {
+                    //Darken based on the 1-w of the shadow payload color (which represents transmittance)
+                    payload.color.x = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity *
+                                    payload.color.x + 0.1f;
+                    payload.color.y = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity *
+                                    payload.color.y + 0.1f;
+                    payload.color.z = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity *
+                                    payload.color.z + 0.1f;
+                }
+            } 
+            else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
+                delta_tracking<Cache, INRModel>(shadow_ray, dt,
+                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+                if(shadow_payload.hit)
+                {
+                    payload.color.x = 0.9f*launchParams.pointLightIntensity * payload.color.x+0.1f;
+                    payload.color.y = 0.9f*launchParams.pointLightIntensity * payload.color.y+0.1f;
+                    payload.color.z = 0.9f*launchParams.pointLightIntensity * payload.color.z+0.1f;
+                }
+            }
+            else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
+                visualize_macrocells(shadow_ray, dt, 
+                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+            }
+        }
+        finalColor = over(payload.color, finalColor);
     }
 
     // Apply accumulation blending if enabled
@@ -384,8 +463,8 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
         float4 accum_color = launchParams.accumBuffer[accum_idx];
         
         // Blend: finalColor = (newColor + accumID * accumColor) / (accumID + 1)
-        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
-        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+        const float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        const float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
         
         finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
         finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
@@ -445,8 +524,10 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 //=============================================================================
 
 // Explicit template instantiation for all Strategy × Cache combinations
-// RAY_MARCHER doesn't use cache, but we instantiate with NONE for uniformity
+// RAY_MARCHER now supports all cache strategies
 template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int);
 
 // DELTA_TRACKER needs all cache strategies
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
@@ -464,8 +545,18 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
 {
     switch (strategy) {
         case RenderStrategy::RAY_MARCHER:
-            // Ray marcher doesn't use cache
-            render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
+            // Ray marcher dispatches on cache strategy
+            switch (cache) {
+                case CacheStrategy::TSS:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h);
+                    break;
+                case CacheStrategy::LAZY:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h);
+                    break;
+                default:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
+                    break;
+            }
             break;
         case RenderStrategy::DELTA_TRACKER:
             // Delta tracker dispatches on cache strategy
