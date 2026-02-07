@@ -122,6 +122,28 @@ extern "C" void launch_wavefront_finalize(
     int height
 );
 
+// Shadow ray kernel launchers (defined in renderer.cu)
+extern "C" void launch_wavefront_shadow_init_single(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid
+);
+
+extern "C" void launch_wavefront_shadow_init_mis(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid
+);
+
+extern "C" void launch_wavefront_shadow_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height
+);
+
 //=============================================================================
 // MAIN PIPELINE ORCHESTRATION
 //=============================================================================
@@ -133,7 +155,8 @@ extern "C" void launch_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy)
+    int cacheStrategy,
+    bool enablePointLight)
 {
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
@@ -194,12 +217,59 @@ extern "C" void launch_wavefront_tracking(
         cudaDeviceSynchronize();
     }
 
-    // Final: Write results to framebuffer
-    launch_wavefront_finalize(
-        framebuffer,
-        ray_states,
-        width, height
-    );
+    // Shadow ray phase (if point light enabled)
+    if (enablePointLight) {
+        // Initialize shadow rays from primary hit points
+        launch_wavefront_shadow_init_single(
+            ray_states, width, height, grid
+        );
+        cudaDeviceSynchronize();
+
+        // Shadow ray traverse loop - reuses single-sample wavefront traverse
+        int shadow_iteration = 0;
+        while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
+            shadow_iteration++;
+
+            wavefront_buffers->resetSampleCounter();
+            cudaDeviceSynchronize();
+
+            launch_wavefront_traverse(
+                ray_states,
+                sample_coords,
+                sample_ray_indices,
+                sample_count_ptr,
+                wavefront_buffers->wavefront_capacity,
+                width, height, grid
+            );
+            cudaDeviceSynchronize();
+
+            wavefront_buffers->syncCounters();
+            int shadow_sample_count = wavefront_buffers->h_sample_count;
+
+            if (shadow_sample_count == 0)
+                break;
+
+            launch_wavefront_inr_evaluate(
+                sample_coords,
+                sample_ray_indices,
+                ray_states,
+                shadow_sample_count,
+                modelType,
+                cacheStrategy
+            );
+            cudaDeviceSynchronize();
+        }
+
+        // Final: Apply shadow shading and write to framebuffer
+        launch_wavefront_shadow_finalize(
+            framebuffer, ray_states, width, height
+        );
+    } else {
+        // No shadows: Write results to framebuffer directly
+        launch_wavefront_finalize(
+            framebuffer, ray_states, width, height
+        );
+    }
     cudaDeviceSynchronize();
 
     // Check for errors
@@ -281,7 +351,8 @@ extern "C" void launch_multi_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy)
+    int cacheStrategy,
+    bool enablePointLight)
 {
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
@@ -375,12 +446,63 @@ extern "C" void launch_multi_wavefront_tracking(
         cudaDeviceSynchronize();
     }
 
-    // Final: Write results to framebuffer using MIS-weighted value
-    launch_multiwave_finalize(
-        framebuffer,
-        ray_states,
-        width, height
-    );
+    // Shadow ray phase (if point light enabled)
+    if (enablePointLight) {
+        // Initialize shadow rays from MIS-weighted primary hits
+        launch_wavefront_shadow_init_mis(
+            ray_states, width, height, grid
+        );
+        cudaDeviceSynchronize();
+
+        // Shadow ray traverse loop - uses single-sample wavefront traverse
+        // (no MIS needed for shadows, just hit/miss detection)
+        // Each iteration picks up where it left off - no re-traversal
+        int shadow_iteration = 0;
+        while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
+            shadow_iteration++;
+
+            wavefront_buffers->resetSampleCounter();
+            cudaDeviceSynchronize();
+
+            // Reuse single-wavefront traverse for shadow rays
+            launch_wavefront_traverse(
+                ray_states,
+                sample_coords,
+                sample_ray_indices,
+                sample_count_ptr,
+                wavefront_buffers->wavefront_capacity,
+                width, height, grid
+            );
+            cudaDeviceSynchronize();
+
+            wavefront_buffers->syncCounters();
+            int shadow_sample_count = wavefront_buffers->h_sample_count;
+
+            if (shadow_sample_count == 0)
+                break;
+
+            // Reuse single-wavefront INR evaluate for shadow
+            launch_wavefront_inr_evaluate(
+                sample_coords,
+                sample_ray_indices,
+                ray_states,
+                shadow_sample_count,
+                modelType,
+                cacheStrategy
+            );
+            cudaDeviceSynchronize();
+        }
+
+        // Final: Apply shadow shading and write to framebuffer
+        launch_wavefront_shadow_finalize(
+            framebuffer, ray_states, width, height
+        );
+    } else {
+        // No shadows: Write results to framebuffer using MIS-weighted value
+        launch_multiwave_finalize(
+            framebuffer, ray_states, width, height
+        );
+    }
     cudaDeviceSynchronize();
 
     // Check for errors

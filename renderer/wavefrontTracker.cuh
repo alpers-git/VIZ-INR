@@ -76,6 +76,11 @@ struct TraversalState {
     float mis_weight_sum;        // Σ w_i for normalization
     float3 mis_weighted_color;   // Σ w_i * c_i (weighted RGB colors after transfer function)
     
+    // Shadow ray support - preserved across primary→shadow phase transition
+    bool had_primary_hit;        // Whether primary ray found a hit
+    float4 primary_color;        // Color from primary ray (before shadow)
+    float primary_hitT;          // Hit distance from primary ray (shadow ray origin)
+    
     // Default constructor - inactive state
     __device__ __host__ TraversalState() :
         ray(),
@@ -92,7 +97,10 @@ struct TraversalState {
         accumulated_tau(0.0f),
         resolved_tau(0.0f),
         mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
+        had_primary_hit(false),
+        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
+        primary_hitT(0.0f) {}
     
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -110,7 +118,10 @@ struct TraversalState {
         accumulated_tau(0.0f),
         resolved_tau(0.0f),
         mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
+        had_primary_hit(false),
+        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
+        primary_hitT(0.0f) {}
     
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -128,7 +139,10 @@ struct TraversalState {
         accumulated_tau(0.0f),
         resolved_tau(0.0f),
         mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
+        had_primary_hit(false),
+        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
+        primary_hitT(0.0f) {}
         
     // Reset multi-wave fields for new iteration
     __device__ __host__ void resetMultiWave() {

@@ -1046,7 +1046,10 @@ void Viewer::DrawGUI()
                 renderer->clearCache();
             }
         }
-        ImGui::Checkbox("Shadows", &enablePointLight);
+        if(ImGui::Checkbox("Shadows", &enablePointLight))
+        {
+            renderer->resetAccumulation();
+        }   
     }
 
     // Point Light Controls
@@ -1095,6 +1098,7 @@ void Viewer::DrawGUI()
                                     pointLightPosition.z * pointLightPosition.z);
             lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
             lightPhi = acosf(pointLightPosition.z / lightDistance);
+            renderer->resetAccumulation();
         }
         ImGui::EndGroup();
         

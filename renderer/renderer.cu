@@ -426,7 +426,7 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
             if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
                 ray_march<Cache, INRModel>(shadow_ray, dt, make_float2(t_near, t_far),
                                 seed, shadow_payload);
-                if(shadow_payload.hit)
+                if(!shadow_payload.hit)
                 {
                     //Darken based on the 1-w of the shadow payload color (which represents transmittance)
                     payload.color.x = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity *
@@ -436,15 +436,29 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
                     payload.color.z = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity *
                                     payload.color.z + 0.1f;
                 }
+                else
+                {
+                    // In shadow - darken color by light intensity factor
+                    payload.color.x *= 0.1f;
+                    payload.color.y *= 0.1f;
+                    payload.color.z *= 0.1f;
+                }
             } 
             else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
                 delta_tracking<Cache, INRModel>(shadow_ray, dt,
                     make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
-                if(shadow_payload.hit)
+                if(!shadow_payload.hit)
                 {
                     payload.color.x = 0.9f*launchParams.pointLightIntensity * payload.color.x+0.1f;
                     payload.color.y = 0.9f*launchParams.pointLightIntensity * payload.color.y+0.1f;
                     payload.color.z = 0.9f*launchParams.pointLightIntensity * payload.color.z+0.1f;
+                }
+                else
+                {
+                    // In shadow - darken color by light intensity factor
+                    payload.color.x *= 0.1f;
+                    payload.color.y *= 0.1f;
+                    payload.color.z *= 0.1f;
                 }
             }
             else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
@@ -1143,6 +1157,299 @@ extern "C" void launch_wavefront_finalize(
                    (height + block_size.y - 1) / block_size.y);
     
     unified_finalize_kernel<FinalizeMode::SINGLE_HIT><<<grid_size, block_size>>>(
+        framebuffer, ray_states, width, height
+    );
+}
+
+//=============================================================================
+// WAVEFRONT SHADOW RAY KERNELS
+//=============================================================================
+
+/**
+ * @brief Shadow init mode - determines how primary color is computed
+ * 
+ * SINGLE_HIT: Primary color from state.sample via transfer function (wavefront tracker)
+ * MIS_WEIGHTED: Primary color from MIS-weighted accumulation (multi-wavefront tracker)
+ */
+enum class ShadowInitMode {
+    SINGLE_HIT,
+    MIS_WEIGHTED
+};
+
+/**
+ * @brief Initialize shadow rays from primary hit points
+ * 
+ * For each pixel that had a primary hit:
+ * 1. Computes and stores the primary color (mode-dependent)
+ * 2. Constructs a shadow ray from hit point toward the point light
+ * 3. Initializes DDA traversal for the shadow ray
+ * 4. Marks the ray as active for shadow traversal
+ * 
+ * For pixels without hits, stores had_primary_hit=false and active=false.
+ * The existing wf_traverse_kernel + INR evaluate loop is reused for shadow rays.
+ */
+template<ShadowInitMode Mode>
+__global__ void wf_shadow_init_kernel(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid_ptr)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    
+    if (x >= width || y >= height)
+        return;
+    
+    int ray_idx = y * width + x;
+    TraversalState& state = ray_states[ray_idx];
+    
+    // Compute primary color based on mode
+    float4 primary_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool had_hit = false;
+    float hitT = 0.0f;
+    
+    if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
+        // Single-sample wavefront: color from state.sample
+        if (!isnan(state.sample)) {
+            primary_color = applyTransferFunction(state.sample);
+            primary_color.w = 1.0f;
+            had_hit = true;
+            // Reconstruct hitT: for single wavefront, the traverse kernel
+            // stores the world-space t in the collision test path.
+            // We need hitT from the ray. The sample position can be reconstructed
+            // from the DDA state, but it's simpler to use the accumulated grid t.
+            // Actually, for wavefront tracker the hit distance isn't directly stored.
+            // We compute it from the DDA state: t_world = range.x + t_grid * world_per_grid
+            float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
+            float3 world_to_grid_scale = make_float3(
+                float(grid_ptr->dims.x) / world_bounds_size.x,
+                float(grid_ptr->dims.y) / world_bounds_size.y,
+                float(grid_ptr->dims.z) / world_bounds_size.z
+            );
+            float3 grid_dir = state.ray.direction * world_to_grid_scale;
+            float grid_dir_length = length_f3(grid_dir);
+            if (grid_dir_length > 1e-8f) {
+                hitT = state.ray.range.x + state.t_grid / grid_dir_length;
+            }
+        }
+    } else {
+        // MIS-weighted multi-wavefront: color from weighted accumulation
+        if (state.mis_weight_sum > 1e-10f) {
+            float inv_weight = 1.0f / state.mis_weight_sum;
+            primary_color = make_float4(
+                state.mis_weighted_color.x * inv_weight,
+                state.mis_weighted_color.y * inv_weight,
+                state.mis_weighted_color.z * inv_weight,
+                1.0f
+            );
+            had_hit = true;
+            hitT = state.best_hit_t;
+        } else if (!isnan(state.best_hit_value)) {
+            primary_color = applyTransferFunction(state.best_hit_value);
+            primary_color.w = 1.0f;
+            had_hit = true;
+            hitT = state.best_hit_t;
+        }
+    }
+    
+    // Store primary results
+    state.had_primary_hit = had_hit;
+    state.primary_color = primary_color;
+    state.primary_hitT = hitT;
+    
+    // Setup shadow ray if we had a primary hit and point light is enabled
+    if (!had_hit || !launchParams.enablePointLight || !grid_ptr) {
+        state.active = false;
+        return;
+    }
+    
+    // Construct shadow ray: from hit point toward the light
+    float3 hit_point = state.ray.origin + hitT * state.ray.direction;
+    float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
+    
+    Ray shadow_ray;
+    shadow_ray.origin = hit_point;
+    shadow_ray.direction = light_dir;
+    
+    // Intersect shadow ray with volume bounds
+    float t_near, t_far;
+    bool box_hit = intersect_box(shadow_ray, 
+        launchParams.inrBounds->min, launchParams.inrBounds->max, 
+        t_near, t_far);
+    
+    if (!box_hit) {
+        state.active = false;
+        return;
+    }
+    
+    t_near = fmaxf(t_near, 0.0f);
+    shadow_ray.range = make_float2(t_near, t_far);
+    
+    // Setup DDA for shadow ray
+    const MacrocellGrid& grid = *grid_ptr;
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+    
+    float3 grid_dir_unnormalized = shadow_ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+    
+    if (grid_dir_length <= 1e-8f) {
+        state.active = false;
+        return;
+    }
+    
+    float3 grid_direction = grid_dir_unnormalized * (1.0f / grid_dir_length);
+    float3 world_start = shadow_ray.origin + t_near * shadow_ray.direction;
+    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
+    float t_max_grid = (t_far - t_near) * grid_dir_length;
+    
+    dda::DDAState dda_state;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
+        state.active = false;
+        return;
+    }
+    
+    // Reinitialize traversal state for shadow ray
+    state.ray = shadow_ray;
+    state.dda = dda_state;
+    state.t_grid = 0.0f;
+    state.active = true;
+    state.sample = nanf("");
+    state.collision_threshold = 0.0f;
+}
+
+// Explicit template instantiation for shadow init kernel
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT>(TraversalState*, int, int, MacrocellGrid*);
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED>(TraversalState*, int, int, MacrocellGrid*);
+
+/**
+ * @brief Shadow finalize kernel - applies shadow shading and writes to framebuffer
+ * 
+ * Uses the same shading calculation as the non-wavefront delta tracker:
+ * If shadow ray hit: darken primary color by light intensity factor
+ * If no shadow hit: keep primary color as-is
+ * 
+ * Applies accumulation blending if enabled.
+ */
+__global__ void wf_shadow_finalize_kernel(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    
+    if (x >= width || y >= height)
+        return;
+    
+    int ray_idx = y * width + x;
+    const TraversalState& state = ray_states[ray_idx];
+    
+    float3 bgColor = launchParams.backgroundColor;
+    float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float4 finalColor;
+    
+    if (state.had_primary_hit) {
+        float4 color = state.primary_color;
+        
+        // Check if shadow ray found a hit (same as delta tracker shading)
+        // Shadow hit is indicated by a non-NaN sample value after shadow traversal
+        bool shadow_hit = !isnan(state.sample);
+        
+        if (!shadow_hit) {
+            // Apply shadow shading - same calculation as non-wavefront delta tracker
+            color.x = 0.9f * launchParams.pointLightIntensity * color.x + 0.1f;
+            color.y = 0.9f * launchParams.pointLightIntensity * color.y + 0.1f;
+            color.z = 0.9f * launchParams.pointLightIntensity * color.z + 0.1f;
+        }
+        else
+        {
+            // In shadow - darken color by light intensity factor
+            color.x *= 0.1f * launchParams.pointLightIntensity;
+            color.y *= 0.1f * launchParams.pointLightIntensity;
+            color.z *= 0.1f * launchParams.pointLightIntensity;
+        }
+        
+        finalColor = color;
+    } else {
+        finalColor = bg;
+    }
+    
+    // Apply accumulation blending if enabled
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+        int accum_idx = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+        
+        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+        
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+        
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+        int accum_idx = y * width + x;
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
+
+//=============================================================================
+// SHADOW KERNEL LAUNCHERS
+//=============================================================================
+
+extern "C" void launch_wavefront_shadow_init_single(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT><<<grid_size, block_size>>>(
+        ray_states, width, height, grid
+    );
+}
+
+extern "C" void launch_wavefront_shadow_init_mis(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
+        ray_states, width, height, grid
+    );
+}
+
+extern "C" void launch_wavefront_shadow_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+    
+    wf_shadow_finalize_kernel<<<grid_size, block_size>>>(
         framebuffer, ray_states, width, height
     );
 }

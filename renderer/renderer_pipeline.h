@@ -44,6 +44,7 @@ struct RenderContext {
     int cacheStrategy;               // Cache strategy (0=none, 1=lazy, 2=TSS)
     MacrocellGrid* macrocellGrid;    // Acceleration structure (can be null)
     WavefrontBuffers* wfBuffers;     // Wavefront buffers (only for wavefront pipeline)
+    bool enablePointLight;           // Whether point light shadow rays are enabled
 };
 
 /**

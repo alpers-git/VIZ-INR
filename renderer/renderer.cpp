@@ -63,7 +63,8 @@ extern "C" void launch_multi_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy);
+    int cacheStrategy,
+    bool enablePointLight);
 extern "C" void launch_multiwave_update_resolved_front(
     TraversalState* ray_states,
     int width,
@@ -719,6 +720,7 @@ void Renderer::render() {
     ctx.cacheStrategy = pimpl_->cache_strategy;
     ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
     ctx.wfBuffers = pimpl_->wavefrontBuffers;
+    ctx.enablePointLight = pimpl_->launchParams.enablePointLight;
     
     // Execute via CRTP pipeline (or fallback to direct dispatch)
     if (pimpl_->pipeline) {
@@ -733,11 +735,13 @@ void Renderer::render() {
             if (strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
                 launch_multi_wavefront_tracking(
                     ctx.framebuffer, ctx.width, ctx.height,
-                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
+                    pimpl_->launchParams.enablePointLight);
             } else {
                 launch_wavefront_tracking(
                     ctx.framebuffer, ctx.width, ctx.height,
-                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy);
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
+                    pimpl_->launchParams.enablePointLight);
             }
         } else {
             launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,

@@ -59,6 +59,7 @@ struct WavefrontBuffers {
  * @brief Main entry point for wavefront tracking rendering
  * @param modelType INR model type (0 = FCNN, add more as needed)
  * @param cacheStrategy Cache strategy (0=none, 1=lazy, 2=TSS)
+ * @param enablePointLight Whether to cast shadow rays toward point light
  */
 extern "C" void launch_wavefront_tracking(
     unsigned char* framebuffer,
@@ -67,7 +68,8 @@ extern "C" void launch_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy
+    int cacheStrategy,
+    bool enablePointLight = false
 );
 
 /**
@@ -84,6 +86,7 @@ extern "C" void launch_wavefront_tracking(
  * @param wavefront_buffers Buffers for wavefront processing
  * @param modelType INR model type (0 = FCNN)
  * @param cacheStrategy Cache strategy (0=none, 1=lazy, 2=TSS)
+ * @param enablePointLight Whether to cast shadow rays toward point light
  */
 extern "C" void launch_multi_wavefront_tracking(
     unsigned char* framebuffer,
@@ -92,5 +95,6 @@ extern "C" void launch_multi_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy
+    int cacheStrategy,
+    bool enablePointLight = false
 );

@@ -30,7 +30,8 @@ extern "C" void launch_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy);
+    int cacheStrategy,
+    bool enablePointLight);
 
 extern "C" void launch_multi_wavefront_tracking(
     unsigned char* framebuffer,
@@ -38,7 +39,8 @@ extern "C" void launch_multi_wavefront_tracking(
     MacrocellGrid* grid,
     WavefrontBuffers* wavefront_buffers,
     int modelType,
-    int cacheStrategy);
+    int cacheStrategy,
+    bool enablePointLight);
 
 //=============================================================================
 // SIMPLE PIPELINE IMPLEMENTATIONS
@@ -75,7 +77,8 @@ void WavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderCont
     }
     launch_wavefront_tracking(
         ctx.framebuffer, ctx.width, ctx.height,
-        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy);
+        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy,
+        ctx.enablePointLight);
 }
 
 template<typename INRModel>
@@ -86,7 +89,8 @@ void MultiWavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::Rende
     }
     launch_multi_wavefront_tracking(
         ctx.framebuffer, ctx.width, ctx.height,
-        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy);
+        ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy,
+        ctx.enablePointLight);
 }
 
 // Explicit template instantiations for FCNN model
