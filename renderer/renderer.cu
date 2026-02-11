@@ -4,6 +4,7 @@
 #include "transferFunction.h"
 #include "launchParameters.h"
 #include "INR/fcnn_model.cuh"
+#include "INR/fcnn_model_tc.cuh"  // Tensor core optimized model
 #include "renderer.h"
 #include "macrocellGrid.cuh"
 #include "dda.h"
@@ -11,6 +12,14 @@
 
 // Simple POD struct in constant memory - contains only device pointers
 __constant__ LaunchParameters launchParams;
+
+// Include batched_sampler AFTER launchParams definition so it can access it
+#include "batched_sampler.cuh"  // Unified batched evaluation with cache integration
+
+constexpr float kLightMarkerRadius = 0.05f;
+constexpr float kLightMarkerColorR = 1.0f;
+constexpr float kLightMarkerColorG = 0.95f;
+constexpr float kLightMarkerColorB = 0.85f;
 
 //=============================================================================
 // SHARED HELPER FUNCTIONS
@@ -43,6 +52,35 @@ __device__ float randf(unsigned int &seed)
 __device__ float length_f3(float3 v)
 {
     return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+/**
+ * @brief Calculate color attenuation based on shadow condition
+ * 
+ * If shadow_hit is false (ray is not in shadow):
+ *   Applies illumination: color = 0.9 * intensity * color + ambient
+ * If shadow_hit is true (ray is in shadow):
+ *   Darkens the color: color *= ambient * intensity
+ * 
+ * @param color The color to attenuate (modified in-place, RGB components)
+ * @param shadow_hit Whether the shadow ray hit something (true = in shadow)
+ */
+__device__ void calculateAttenuation(float4 &color, bool shadow_hit)
+{
+    float intensity = launchParams.pointLightIntensity;
+    float ambient = launchParams.ambientTerm;
+    
+    if (!shadow_hit) {
+        // Not in shadow - apply illumination with ambient term
+        color.x = (1.f-ambient) * intensity * color.x + ambient;
+        color.y = (1.f-ambient) * intensity * color.y + ambient;
+        color.z = (1.f-ambient) * intensity * color.z + ambient;
+    } else {
+        // In shadow - darken with ambient term
+        color.x *= ambient * intensity;
+        color.y *= ambient * intensity;
+        color.z *= ambient * intensity;
+    }
 }
 
 // Default INR model type alias for explicit instantiation
@@ -107,6 +145,10 @@ __device__ void ray_march(const Ray &ray, float dt, float2 range,
     } else if constexpr (Cache == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
+        AccumulationCacheMem* d_cache = reinterpret_cast<AccumulationCacheMem*>(launchParams.accumulationCache);
+        auto sampler = makeAccumulationSampler(model, d_cache, seed);
         ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
     } else {
         auto sampler = makeDirectSampler(model);
@@ -175,8 +217,12 @@ __device__ void delta_tracking_impl(
     const int dims_y = (int)dims.y;
     const int dims_z = (int)dims.z;
     
-    // Lambda for processing each macrocell
-    auto process_cell = [&](int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
+    // Lambda for processing each macrocell - explicit captures for compiler optimization
+    auto process_cell = [&seed, &payload, &grid, &sampler,
+                         dims_x, dims_y, dims_z, dt, grid_dir_length,
+                         range_min, range_max, world_per_grid,
+                         ray_origin, ray_direction, timeStep]
+                        (int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
         // Validate cell indices with single branch
         if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
             cellIdx.y < 0 || cellIdx.y >= dims_y ||
@@ -273,6 +319,10 @@ __device__ void delta_tracking(const Ray &ray, float dt, float2 range,
     } else if constexpr (Cache == CacheStrategy::LAZY) {
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
+        AccumulationCacheMem* d_cache = reinterpret_cast<AccumulationCacheMem*>(launchParams.accumulationCache);
+        auto sampler = makeAccumulationSampler(model, d_cache, seed);
         delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
     } else {
         auto sampler = makeDirectSampler(model);
@@ -393,6 +443,10 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     float3 bgColor = launchParams.backgroundColor;
     float dt = launchParams.dt;
 
+    float t_light = 0.0f;
+    bool light_hit = launchParams.enablePointLight &&
+                     intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
+
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
     
@@ -401,6 +455,14 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     if (hit)
     {
         t_near = fmaxf(t_near, 0.0f);
+        if (light_hit) {
+            t_far = fminf(t_far, t_light);
+            if (t_far <= t_near) {
+                finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
+                set_pixel(framebuffer, x, y, width, finalColor);
+                return;
+            }
+        }
         
         if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
             ray_march<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), seed, payload);
@@ -447,19 +509,7 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
             else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
                 delta_tracking<Cache, INRModel>(shadow_ray, dt,
                     make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
-                if(!shadow_payload.hit)
-                {
-                    payload.color.x = 0.9f*launchParams.pointLightIntensity * payload.color.x+0.1f;
-                    payload.color.y = 0.9f*launchParams.pointLightIntensity * payload.color.y+0.1f;
-                    payload.color.z = 0.9f*launchParams.pointLightIntensity * payload.color.z+0.1f;
-                }
-                else
-                {
-                    // In shadow - darken color by light intensity factor
-                    payload.color.x *= 0.1f;
-                    payload.color.y *= 0.1f;
-                    payload.color.z *= 0.1f;
-                }
+                calculateAttenuation(payload.color, shadow_payload.hit);
             }
             else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
                 visualize_macrocells(shadow_ray, dt, 
@@ -467,6 +517,10 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
             }
         }
         finalColor = over(payload.color, finalColor);
+    }
+    else if (light_hit)
+    {
+        finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
     }
 
     // Apply accumulation blending if enabled
@@ -542,11 +596,13 @@ __global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
 template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::ACCUMULATION, DefaultINRModel>(unsigned char*, int, int);
 
 // DELTA_TRACKER needs all cache strategies
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::ACCUMULATION, DefaultINRModel>(unsigned char*, int, int);
 
 // MAJORANT_VISUALIZER doesn't use cache
 template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel>(unsigned char*, int, int);
@@ -567,6 +623,9 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
                 case CacheStrategy::LAZY:
                     render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
+                case CacheStrategy::ACCUMULATION:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h);
+                    break;
                 default:
                     render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
@@ -580,6 +639,9 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
                     break;
                 case CacheStrategy::LAZY:
                     render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h);
+                    break;
+                case CacheStrategy::ACCUMULATION:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h);
                     break;
                 default:
                     render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
@@ -664,17 +726,35 @@ __global__ void wf_init_rays_kernel(
     // Generate camera ray with jitter
     float2 jitter = make_float2(randf(seed), randf(seed));
     Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y), make_uint2(width, height), jitter);
+
+    float t_light = 0.0f;
+    bool light_hit = launchParams.enablePointLight &&
+                     intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
+    if (light_hit) {
+        ray.range.y = t_light;
+    }
     
     // Intersect with volume bounds
     float t_near, t_far;
     bool hit = intersect_box(ray, launchParams.inrBounds->min, launchParams.inrBounds->max, t_near, t_far);
     
     if (!hit || !grid_ptr || !grid_ptr->d_majorants_texture) {
-        ray_states[ray_idx] = TraversalState(ray, seed);
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
         return;
     }
     
     t_near = fmaxf(t_near, 0.0f);
+    if (light_hit) {
+        t_far = fminf(t_far, t_light);
+        if (t_far <= t_near) {
+            TraversalState state(ray, seed);
+            state.light_hit = light_hit;
+            ray_states[ray_idx] = state;
+            return;
+        }
+    }
     ray.range = make_float2(t_near, t_far);
     
     // Cache grid information
@@ -691,7 +771,9 @@ __global__ void wf_init_rays_kernel(
     float grid_dir_length = length_f3(grid_dir_unnormalized);
     
     if (grid_dir_length <= 1e-8f) {
-        ray_states[ray_idx] = TraversalState(ray, seed);
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
         return;
     }
     
@@ -706,12 +788,18 @@ __global__ void wf_init_rays_kernel(
     dda::DDAState dda_state;
     dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
     if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
-        ray_states[ray_idx] = TraversalState(ray, seed);
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
         return;
     }
     
     // Ray is valid and active - use full constructor
-    ray_states[ray_idx] = TraversalState(ray, seed, dda_state);
+    {
+        TraversalState state(ray, seed, dda_state);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
+    }
 }
 
 __global__ void wf_traverse_kernel(
@@ -800,8 +888,14 @@ __global__ void wf_traverse_kernel(
     bool need_sample = false;
     float3 sample_world_pos;
     
-    // Lambda for delta tracking within each macrocell
-    auto process_cell = [&](int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+    // Lambda for delta tracking within each macrocell - explicit captures for compiler optimization
+    auto process_cell = [&seed, &state, &steps, &need_sample, &sample_world_pos, &grid,
+                         sample_coords, sample_ray_indices, sample_count,
+                         dt, grid_dir_length, inv_grid_dir_length,
+                         range_x, range_y, ray_origin, ray_direction,
+                         timeStep, ray_idx, batch_capacity]
+                        (int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+        constexpr int MAX_STEPS_PER_LAUNCH = 64;
         // Get majorant for current cell
         float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
@@ -930,6 +1024,10 @@ __global__ void unified_inr_evaluate_kernel(
         CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
         auto sampler = makeLazySampler(model, d_cache);
         value = sampler.sample(coord);
+    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
+        AccumulationCacheMem* d_cache = reinterpret_cast<AccumulationCacheMem*>(launchParams.accumulationCache);
+        auto sampler = makeAccumulationSampler(model, d_cache, seed);
+        value = sampler.sample(coord);
     } else {
         auto sampler = makeDirectSampler(model);
         value = sampler.sample(coord);
@@ -994,7 +1092,9 @@ __global__ void unified_finalize_kernel(
             hit_color.w = 1.0f;
             finalColor = over(hit_color, bg);
         } else {
-            finalColor = bg;
+            finalColor = (launchParams.enablePointLight && state.light_hit)
+                ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+                : bg;
         }
     } else {
         // MIS-weighted mode: use accumulated weighted colors in RGB space
@@ -1014,7 +1114,9 @@ __global__ void unified_finalize_kernel(
             hit_color.w = 1.0f;
             finalColor = over(hit_color, bg);
         } else {
-            finalColor = bg;
+            finalColor = (launchParams.enablePointLight && state.light_hit)
+                ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+                : bg;
         }
     }
     
@@ -1042,6 +1144,93 @@ __global__ void unified_finalize_kernel(
 }
 
 //=============================================================================
+// TENSOR CORE INR EVALUATION KERNEL (optimized batched inference)
+//=============================================================================
+
+/**
+ * @brief Tensor Core INR evaluate kernel using WMMA instructions
+ * 
+ * This kernel uses tensor cores for batched matrix multiplications in the
+ * neural network. Each warp processes 16 samples cooperatively.
+ * 
+ * Best for: Wavefront and multi-wavefront trackers with high sample counts
+ * Requirement: SM 7.0+ (Volta or later with tensor cores)
+ * 
+ * Note: The model must be FCNNModelDeviceBatched from launchParams.inrModelBatched
+ */
+__global__ void tc_inr_evaluate_kernel_internal(
+    const float4* __restrict__ sample_coords,
+    float* __restrict__ sample_values,
+    int sample_count)
+{
+    // Shared memory for this block - one TCSharedMemory per warp
+    extern __shared__ char shared_mem[];
+    
+    int warp_id = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int warps_per_block = blockDim.x / 32;
+    
+    neural::TCSharedMemory* smem = reinterpret_cast<neural::TCSharedMemory*>(shared_mem) + warp_id;
+    
+    // Warp-level batch processing
+    int warp_global_id = blockIdx.x * warps_per_block + warp_id;
+    int batch_start = warp_global_id * neural::TC_BATCH_SIZE;
+    
+    if (batch_start >= sample_count)
+        return;
+    
+    int batch_size = min(neural::TC_BATCH_SIZE, sample_count - batch_start);
+    
+    // Get batched model from launch params
+    const neural::FCNNModelDeviceBatched* model = 
+        reinterpret_cast<const neural::FCNNModelDeviceBatched*>(launchParams.inrModelBatched);
+    
+    // Use CRTP batched evaluation interface
+    model->evaluate_batch(
+        sample_coords + batch_start,
+        sample_values + batch_start,
+        *smem,
+        batch_size,
+        lane);
+}
+
+/**
+ * @brief Launch tensor core INR evaluation
+ * 
+ * This launcher configures the kernel for optimal tensor core utilization.
+ * Only use when launchParams.inrModelBatched is properly set.
+ * 
+ * @param sample_coords Device pointer to input coordinates
+ * @param sample_values Device pointer to output values  
+ * @param sample_count Number of samples to evaluate
+ */
+static void launch_tc_inr_evaluate(
+    float4* sample_coords,
+    float* sample_values,
+    int sample_count)
+{
+    if (sample_count <= 0) return;
+    
+    // Configure for tensor core efficiency
+    // 2 warps per block: 2 * ~35KB = ~70KB shared memory (union + double-buffered weight tiles)
+    // Down from ~86KB before union optimization — frees ~15KB for L1 cache
+    constexpr int WARPS_PER_BLOCK = 2;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * 32;
+    constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * neural::TC_BATCH_SIZE;  // 32 samples
+    
+    int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
+    size_t shared_mem_size = WARPS_PER_BLOCK * sizeof(neural::TCSharedMemory);
+    
+    // Opt-in to extended shared memory (>48KB)
+    cudaFuncSetAttribute(tc_inr_evaluate_kernel_internal,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(shared_mem_size));
+    
+    tc_inr_evaluate_kernel_internal<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
+        sample_coords, sample_values, sample_count);
+}
+
+//=============================================================================
 // UNIFIED KERNEL LAUNCHERS - Explicit Instantiation
 //=============================================================================
 
@@ -1050,47 +1239,107 @@ __global__ void unified_finalize_kernel(
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::NONE, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::LAZY, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::TSS, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::ACCUMULATION, INREvalOutputMode::SINGLE_SAMPLE, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 
 // Multi-wavefront mode (BATCH_ARRAY output)
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::NONE, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::LAZY, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 template __global__ void unified_inr_evaluate_kernel<CacheStrategy::TSS, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
+template __global__ void unified_inr_evaluate_kernel<CacheStrategy::ACCUMULATION, INREvalOutputMode::BATCH_ARRAY, DefaultINRModel>(float4*, int*, TraversalState*, float*, int);
 
 // Explicit instantiation for unified finalize kernel
 template __global__ void unified_finalize_kernel<FinalizeMode::SINGLE_HIT>(unsigned char*, TraversalState*, int, int);
 template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(unsigned char*, TraversalState*, int, int);
 
-// Unified INR evaluate launcher (host-side dispatch on cache + output mode)
-template<INREvalOutputMode OutputMode>
-static void launch_unified_inr_evaluate(
+//=============================================================================
+// BRANCHLESS DISPATCH INFRASTRUCTURE
+//=============================================================================
+
+// Forward declarations for dispatch table
+template<CacheStrategy Cache, INREvalOutputMode OutputMode>
+static void launch_unified_inr_kernel(float4*, int*, TraversalState*, float*, int, dim3, dim3);
+
+// Kernel launcher function pointer type
+using INRKernelLauncher = void(*)(float4*, int*, TraversalState*, float*, int, dim3, dim3);
+
+/**
+ * @brief Compile-time specialized kernel launcher
+ * 
+ * This template generates type-safe launchers for each Cache × OutputMode combination.
+ * No runtime branching occurs within the launcher itself.
+ */
+template<CacheStrategy Cache, INREvalOutputMode OutputMode>
+static void launch_unified_inr_kernel(
     float4* coords, int* indices, TraversalState* states, float* values,
-    int count, dim3 grid, dim3 block, int cacheStrategy)
+    int count, dim3 grid, dim3 block)
 {
-    switch (static_cast<CacheStrategy>(cacheStrategy)) {
-        case CacheStrategy::TSS:
-            unified_inr_evaluate_kernel<CacheStrategy::TSS, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
-            break;
-        case CacheStrategy::LAZY:
-            unified_inr_evaluate_kernel<CacheStrategy::LAZY, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
-            break;
-        default:
-            unified_inr_evaluate_kernel<CacheStrategy::NONE, OutputMode, DefaultINRModel><<<grid, block>>>(coords, indices, states, values, count);
-            break;
-    }
+    unified_inr_evaluate_kernel<Cache, OutputMode, DefaultINRModel><<<grid, block>>>(
+        coords, indices, states, values, count);
 }
 
-// Wavefront INR evaluate (backward compatible wrapper)
-static void launch_wf_inr_evaluate(float4* coords, int* indices, TraversalState* states, 
-                                   int count, dim3 grid, dim3 block, int cacheStrategy)
+/**
+ * @brief Static dispatch tables for branchless kernel selection
+ * 
+ * Tables are indexed by (cacheStrategy) to avoid runtime conditionals.
+ * For single-sample output mode (wavefront tracker with scatter writes).
+ */
+namespace dispatch {
+
+// Dispatch table for SINGLE_SAMPLE output mode (wavefront - scatter to ray states)
+constexpr INRKernelLauncher single_sample_launchers[4] = {
+    launch_unified_inr_kernel<CacheStrategy::NONE, INREvalOutputMode::SINGLE_SAMPLE>,
+    launch_unified_inr_kernel<CacheStrategy::LAZY, INREvalOutputMode::SINGLE_SAMPLE>,
+    launch_unified_inr_kernel<CacheStrategy::TSS, INREvalOutputMode::SINGLE_SAMPLE>,
+    launch_unified_inr_kernel<CacheStrategy::ACCUMULATION, INREvalOutputMode::SINGLE_SAMPLE>
+};
+
+} // namespace dispatch
+
+/**
+ * @brief Unified multi-wavefront INR evaluate with cache integration
+ * 
+ * Uses batched sampler infrastructure for both TC and scalar paths.
+ * This ensures TC (tensor core) path RESPECTS cache strategies.
+ * 
+ * Model, cache, and seed are read from launchParams constant memory
+ * inside the kernel - NO host-device synchronization!
+ */
+__forceinline__ static void launch_mwf_inr_evaluate_dispatch(
+    float4* coords, 
+    float* values,
+    int count, 
+    int cacheStrategy,
+    bool use_tensor_cores)
 {
-    launch_unified_inr_evaluate<INREvalOutputMode::SINGLE_SAMPLE>(coords, indices, states, nullptr, count, grid, block, cacheStrategy);
+    if (count <= 0) return;
+    
+    // Use unified batched sampler - reads model/cache from constant memory
+    batched_sampler::launch_batched_inr_evaluate(
+        coords, values, count,
+        cacheStrategy, use_tensor_cores
+    );
 }
 
-// Multi-wavefront INR evaluate (backward compatible wrapper)
-static void launch_mwf_inr_evaluate(float4* coords, float* values, 
-                                    int count, dim3 grid, dim3 block, int cacheStrategy)
+//=============================================================================
+// SCATTER KERNEL: Copy batched WMMA results to scattered ray state locations
+//=============================================================================
+
+/**
+ * @brief Scatter evaluated values from contiguous array to ray states
+ * 
+ * After WMMA batched evaluation writes results to a contiguous sample_values
+ * array, this kernel copies each result to the correct ray_states[ray_idx].sample.
+ */
+__global__ void scatter_values_to_ray_states(
+    const float* __restrict__ sample_values,
+    const int* __restrict__ sample_ray_indices,
+    TraversalState* __restrict__ ray_states,
+    int sample_count)
 {
-    launch_unified_inr_evaluate<INREvalOutputMode::BATCH_ARRAY>(coords, nullptr, nullptr, values, count, grid, block, cacheStrategy);
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= sample_count) return;
+    int ray_idx = sample_ray_indices[idx];
+    ray_states[ray_idx].sample = sample_values[idx];
 }
 
 extern "C" void launch_wavefront_init_rays(
@@ -1133,17 +1382,28 @@ extern "C" void launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
+    float* sample_values,
     int sample_count,
     int modelType,
     int cacheStrategy)
 {
     if (sample_count <= 0) return;
     
+    // Determine if tensor cores should be used based on model type
+    bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
+    
+    // Step 1: Evaluate ALL samples using WMMA batched sampler into contiguous array
+    // Model/cache/seed read from launchParams constant memory inside kernel - no host-device sync
+    batched_sampler::launch_batched_inr_evaluate(
+        sample_coords, sample_values, sample_count,
+        cacheStrategy, use_tc
+    );
+    
+    // Step 2: Scatter results from contiguous array to scattered ray_states[ray_idx].sample
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
-    
-    launch_wf_inr_evaluate(sample_coords, sample_ray_indices, ray_states, 
-                       sample_count, grid_size, block_size, cacheStrategy);
+    scatter_values_to_ray_states<<<grid_size, block_size>>>(
+        sample_values, sample_ray_indices, ray_states, sample_count);
 }
 
 extern "C" void launch_wavefront_finalize(
@@ -1363,23 +1623,13 @@ __global__ void wf_shadow_finalize_kernel(
         // Shadow hit is indicated by a non-NaN sample value after shadow traversal
         bool shadow_hit = !isnan(state.sample);
         
-        if (!shadow_hit) {
-            // Apply shadow shading - same calculation as non-wavefront delta tracker
-            color.x = 0.9f * launchParams.pointLightIntensity * color.x + 0.1f;
-            color.y = 0.9f * launchParams.pointLightIntensity * color.y + 0.1f;
-            color.z = 0.9f * launchParams.pointLightIntensity * color.z + 0.1f;
-        }
-        else
-        {
-            // In shadow - darken color by light intensity factor
-            color.x *= 0.1f * launchParams.pointLightIntensity;
-            color.y *= 0.1f * launchParams.pointLightIntensity;
-            color.z *= 0.1f * launchParams.pointLightIntensity;
-        }
+        calculateAttenuation(color, shadow_hit);
         
         finalColor = color;
     } else {
-        finalColor = bg;
+        finalColor = (launchParams.enablePointLight && state.light_hit)
+            ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+            : bg;
     }
     
     // Apply accumulation blending if enabled
@@ -1518,6 +1768,43 @@ extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dim
 }
 
 //=============================================================================
+// ACCUMULATION CACHE CLEAR KERNEL (float + uint: sum, count)
+//=============================================================================
+
+__global__ void clear_accumulation_cache_kernel(
+    cudaSurfaceObject_t value_cache, 
+    cudaSurfaceObject_t counter_cache, 
+    uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+    
+    // Reset value to 0.0f and counter to 0u
+    surf3Dwrite(0.0f, value_cache, x * sizeof(float), y, z);
+    surf3Dwrite(0u, counter_cache, x * sizeof(unsigned int), y, z);
+}
+
+extern "C" void launch_clear_accumulation_cache(
+    cudaSurfaceObject_t value_cache, 
+    cudaSurfaceObject_t counter_cache, 
+    uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+    
+    clear_accumulation_cache_kernel<<<grid_size, block_size>>>(value_cache, counter_cache, dims);
+}
+
+//=============================================================================
 // MULTI-WAVEFRONT DELTA TRACKING KERNELS
 // Note: Uses wf_init_rays_kernel (shared with single wavefront since 
 // TraversalState and MultiWaveTraversalState are now unified)
@@ -1606,9 +1893,15 @@ __global__ void mwf_traverse_kernel(
     // They accumulate contributions from ALL hits along the entire ray path
     state.num_pending_samples = 0;
     
-    // Lambda for multi-wave delta tracking - collect samples across cells
-    // Now also tracks accumulated optical depth (τ) for MIS
-    auto process_cell = [&](int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+    // Lambda for multi-wave delta tracking - explicit captures for compiler optimization
+    auto process_cell = [&seed, &state, &steps, &samples_collected, &grid,
+                         sample_coords, sample_ray_indices, sample_t_values,
+                         sample_collision_thresholds, sample_tau, sample_majorants, sample_count,
+                         dt, grid_dir_length, inv_grid_dir_length,
+                         range_x, range_y, ray_origin, ray_direction,
+                         timeStep, ray_idx, batch_capacity, numWaves]
+                        (int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+        constexpr int MAX_STEPS_PER_LAUNCH = 128;
         float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         
         // Track optical depth through empty cells too (τ += σ̂ · ℓ)
@@ -1911,11 +2204,15 @@ extern "C" void launch_multiwave_inr_evaluate(
 {
     if (sample_count <= 0) return;
     
-    dim3 block_size(256);
-    dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
+    // Determine if tensor cores should be used based on model type
+    // (launchParams.inrModelBatched is checked inside the kernel)
+    bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
     
-    // Use unified INR evaluate kernel with BATCH_ARRAY output mode
-    launch_mwf_inr_evaluate(sample_coords, sample_values, sample_count, grid_size, block_size, cacheStrategy);
+    // Direct dispatch - all pointers read from launchParams constant memory inside kernel
+    launch_mwf_inr_evaluate_dispatch(
+        sample_coords, sample_values, sample_count,
+        cacheStrategy, use_tc
+    );
 }
 
 extern "C" void launch_multiwave_process_samples(

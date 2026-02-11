@@ -136,6 +136,7 @@ private:
     bool enablePointLight = false;
     float3 pointLightPosition = {2.0f, 2.0f, 2.0f};
     float pointLightIntensity = 1.0f;
+    float ambientTerm = 0.1f;  // Ambient light contribution
 
     // Light orbital control parameters
     float lightDistance = 3.0f;
@@ -197,10 +198,11 @@ void Viewer::AddArguments()
     program->add_argument("--cache")
         .nargs(argparse::nargs_pattern::at_least_one)
         .default_value(std::vector<std::string>{"lazy", "1024"})
-        .help("Cache settings: strategy (none|lazy|tss) [size in MB] [temporal_sensitivity] (default: lazy 1024).\n"
-              "  none  - No caching, direct INR evaluation\n"
-              "  lazy  - Spatial-only lazy voxel cache\n"
-              "  tss   - Temporally Stochastic Sampler with stochastic refresh");
+        .help("Cache settings: strategy (none|lazy|tss|accumulation) [size in MB] [temporal_sensitivity] [accum_probability] (default: lazy 1024).\n"
+              "  none         - No caching, direct INR evaluation\n"
+              "  lazy         - Spatial-only lazy voxel cache\n"
+              "  tss          - Temporally Stochastic Sampler with stochastic refresh\n"
+              "  accumulation - Probabilistic refinement cache (uses 4th arg as probability 0-1)");
     program->add_argument("-w", "--waves")
         .default_value(4)
         .scan<'i', int>()
@@ -399,6 +401,7 @@ void Viewer::Run()
     std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "lazy";
     int cacheSizeMB = cacheArgs.size() > 1 ? std::stoi(cacheArgs[1]) : 384;
     float temporalSensitivity = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 1.0f;
+    float accumulationProbability = cacheArgs.size() > 3 ? std::stof(cacheArgs[3]) : 0.5f;
 
     // Validate strategy and set in renderer
     int cacheStrategyId = 1; // Default to lazy
@@ -419,6 +422,12 @@ void Viewer::Run()
         std::cout << "Cache strategy: TSS (Temporally Stochastic Sampler), size: "
                   << cacheSizeMB << " MB, sensitivity: " << temporalSensitivity << std::endl;
     }
+    else if (cacheStrategy == "accumulation")
+    {
+        cacheStrategyId = 3;
+        std::cout << "Cache strategy: Accumulation (Probabilistic Refinement), size: "
+                  << cacheSizeMB << " MB, probability: " << accumulationProbability << std::endl;
+    }
     else
     {
         std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy
@@ -431,6 +440,10 @@ void Viewer::Run()
     if (cacheStrategyId != 0)
     {
         renderer->setCacheSize(cacheSizeMB);
+    }
+    if (cacheStrategyId == 3)
+    {
+        renderer->setAccumulationProbability(accumulationProbability);
     }
     if (cacheStrategyId == 2)
     {
@@ -500,6 +513,7 @@ void Viewer::Run()
         renderer->setPointLightEnabled(enablePointLight);
         renderer->setPointLightPosition(pointLightPosition);
         renderer->setPointLightIntensity(pointLightIntensity);
+        renderer->setAmbientTerm(ambientTerm);
 
         // Render the checkerboard pattern
         renderer->render();
@@ -1105,6 +1119,7 @@ void Viewer::DrawGUI()
         // Intensity slider on its own line, same width
         ImGui::PushItemWidth(itemWidth);
         lightChanged |= ImGui::SliderFloat("Intensity", &pointLightIntensity, 0.0f, 5.0f, "%.2f");
+        lightChanged |= ImGui::SliderFloat("Ambient", &ambientTerm, 0.0f, 1.0f, "%.3f");
         ImGui::PopItemWidth();
         if (lightChanged)
         {
@@ -1139,6 +1154,16 @@ void Viewer::DrawGUI()
                 if (ImGui::SliderFloat("Temporal Sensitivity", &sensitivity, 0.1f, 10.0f, "%.2f"))
                 {
                     renderer->setTemporalSensitivity(sensitivity);
+                }
+            }
+            else if (strategy == 3)
+            {
+                ImGui::Text("Strategy: Accumulation Cache (Probabilistic Refinement)");
+                // Show and allow editing accumulation probability
+                float probability = renderer->getAccumulationProbability();
+                if (ImGui::SliderFloat("Refinement Probability", &probability, 0.0f, 1.0f, "%.3f"))
+                {
+                    renderer->setAccumulationProbability(probability);
                 }
             }
 

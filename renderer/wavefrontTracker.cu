@@ -110,6 +110,7 @@ extern "C" void launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
+    float* sample_values,
     int sample_count,
     int modelType,
     int cacheStrategy
@@ -205,11 +206,13 @@ extern "C" void launch_wavefront_tracking(
         if (sample_count == 0)
             break;
 
-        // Stage 2: Wavefront INR evaluation (uses global cache via launchParams)
+        // Stage 2: Wavefront INR evaluation using WMMA tensor cores
+        float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
         launch_wavefront_inr_evaluate(
             sample_coords,
             sample_ray_indices,
             ray_states,
+            sample_values,
             sample_count,
             modelType,
             cacheStrategy
@@ -249,10 +252,12 @@ extern "C" void launch_wavefront_tracking(
             if (shadow_sample_count == 0)
                 break;
 
+            float* shadow_sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
             launch_wavefront_inr_evaluate(
                 sample_coords,
                 sample_ray_indices,
                 ray_states,
+                shadow_sample_values,
                 shadow_sample_count,
                 modelType,
                 cacheStrategy
@@ -481,11 +486,13 @@ extern "C" void launch_multi_wavefront_tracking(
             if (shadow_sample_count == 0)
                 break;
 
-            // Reuse single-wavefront INR evaluate for shadow
+            // Reuse single-wavefront INR evaluate for shadow (now uses WMMA)
+            float* shadow_sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
             launch_wavefront_inr_evaluate(
                 sample_coords,
                 sample_ray_indices,
                 ray_states,
+                shadow_sample_values,
                 shadow_sample_count,
                 modelType,
                 cacheStrategy

@@ -4,6 +4,7 @@
 #include "activation.cuh"
 #include "linear.cuh"
 #include "encoding.cuh"
+#include "inr_model_interface.cuh"
 
 namespace neural {
 
@@ -127,8 +128,14 @@ struct FCNNModel {
 /**
  * Simplified FCNN Model wrapper that can be called from kernel
  * Stores device pointers to all weight data
+ * 
+ * Uses CRTP to inherit from INRModelBase for interface compatibility.
+ * This is a scalar evaluation model (one sample per thread).
  */
-struct FCNNModelDevice {
+struct FCNNModelDevice : public INRModelBase<FCNNModelDevice> {
+    // Evaluation tag for compile-time dispatch
+    using EvalTag = ScalarEvalTag;
+    
     // Model parameters on device
     float* d_gaussian_matrix;
     float* d_weights[6];  // Pointers to weight matrices for each layer
@@ -151,11 +158,10 @@ struct FCNNModelDevice {
     }
     
     /**
-     * Evaluate the INR at given coordinates
-     * @param coords float4 containing (x, y, z, t) coordinates
+     * Implementation of the CRTP evaluate interface
+     * @param coord float4 containing (x, y, z, t) coordinates
      */
-    __device__ float evaluate(float4 coord) const {
-        
+    __device__ float evaluate_impl(float4 coord) const {
         // Create model instance
         FCNNModel<4, 128, 256, 5> model(
             d_gaussian_matrix,
@@ -170,6 +176,14 @@ struct FCNNModelDevice {
         
         // Run inference
         return model.evaluate(coord);
+    }
+    
+    /**
+     * Legacy evaluate method - calls CRTP interface
+     * @param coord float4 containing (x, y, z, t) coordinates  
+     */
+    __device__ float evaluate(float4 coord) const {
+        return evaluate_impl(coord);
     }
 };
 

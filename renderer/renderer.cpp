@@ -38,6 +38,10 @@ extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t surface, uint3 dims)
 // Temporal cache clear kernel (defined in renderer.cu)
 extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t surface, uint3 dims);
 
+// Accumulation cache clear kernel (defined in renderer.cu)
+extern "C" void launch_clear_accumulation_cache(
+    cudaSurfaceObject_t value_cache, cudaSurfaceObject_t counter_cache, uint3 dims);
+
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
     do { \
@@ -107,6 +111,15 @@ struct Renderer::Impl {
     uint3 temporal_cache_dims;                 // Grid dimensions of temporal cache
     float temporal_sensitivity;                // Stochastic refresh sensitivity
     
+    // Accumulation 3D voxel cache (float + uint: sum, count)
+    cudaArray_t d_accum_value_array;           // 3D CUDA array for accumulated sums (float)
+    cudaArray_t d_accum_counter_array;         // 3D CUDA array for sample counters (uint)
+    cudaSurfaceObject_t d_accum_value_surface; // Surface object for value read/write
+    cudaSurfaceObject_t d_accum_counter_surface; // Surface object for counter read/write
+    AccumulationCacheMem* d_accumulation_cache; // Device memory for AccumulationCacheMem struct
+    uint3 accum_cache_dims;                    // Grid dimensions of accumulation cache
+    float accumulation_probability;            // Probability of refining cached samples
+    
     int cache_size_mb;                  // Cache size in MB
     int cache_strategy;                 // 0 = none, 1 = lazy, 2 = temporal_lazy
     
@@ -150,6 +163,13 @@ struct Renderer::Impl {
              d_temporal_cache(nullptr),
              temporal_cache_dims({0, 0, 0}),
              temporal_sensitivity(1.0f),
+             d_accum_value_array(nullptr),
+             d_accum_counter_array(nullptr),
+             d_accum_value_surface(0),
+             d_accum_counter_surface(0),
+             d_accumulation_cache(nullptr),
+             accum_cache_dims({0, 0, 0}),
+             accumulation_probability(0.5f),
              cache_size_mb(0),
              cache_strategy(1),  // Default to lazy cache
              current_render_resolution({0, 0}),
@@ -175,18 +195,23 @@ struct Renderer::Impl {
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
+        launchParams.inrModelBatched = nullptr;  // Batched/TC model pointer
+        launchParams.inrModelType = 0;           // 0 = scalar only, 1 = batched available
         launchParams.macrocellGrid = nullptr;  // Will be set when macrocell grid is initialized
         
         // Cache will be allocated via setCacheSize() call from viewer (if strategy != none)
         launchParams.surfaceCache = nullptr;
         launchParams.temporalCache = nullptr;
+        launchParams.accumulationCache = nullptr;
         launchParams.temporalSensitivity = 1.0f;  // Default sensitivity
+        launchParams.accumulationProbability = 0.5f;  // Default refinement probability
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
         
         // Initialize point light parameters
         launchParams.enablePointLight = false;
         launchParams.pointLightPosition = make_float3(2.0f, 2.0f, 2.0f);
         launchParams.pointLightIntensity = 1.0f;
+        launchParams.ambientTerm = 0.1f;  // Default ambient term
     }
     
     ~Impl() {
@@ -246,6 +271,29 @@ struct Renderer::Impl {
             d_temporal_cache = nullptr;
         }
         launchParams.temporalCache = nullptr;
+        
+        // Free accumulation cache
+        if (d_accum_value_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_accum_value_surface));
+            d_accum_value_surface = 0;
+        }
+        if (d_accum_counter_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_accum_counter_surface));
+            d_accum_counter_surface = 0;
+        }
+        if (d_accum_value_array) {
+            CUDA_CHECK(cudaFreeArray(d_accum_value_array));
+            d_accum_value_array = nullptr;
+        }
+        if (d_accum_counter_array) {
+            CUDA_CHECK(cudaFreeArray(d_accum_counter_array));
+            d_accum_counter_array = nullptr;
+        }
+        if (d_accumulation_cache) {
+            CUDA_CHECK(cudaFree(d_accumulation_cache));
+            d_accumulation_cache = nullptr;
+        }
+        launchParams.accumulationCache = nullptr;
         
         // Free host-side transfer function cache
         delete h_transferFunction;
@@ -615,6 +663,144 @@ struct Renderer::Impl {
         launch_clear_temporal_cache(d_temporal_surface, temporal_cache_dims);
     }
     
+    void allocateAccumulationCache(int sizeMB, float3 boundsMin, float3 boundsMax, float accum_prob) {
+        // Free existing accumulation cache if any
+        if (d_accum_value_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_accum_value_surface));
+            d_accum_value_surface = 0;
+        }
+        if (d_accum_counter_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_accum_counter_surface));
+            d_accum_counter_surface = 0;
+        }
+        if (d_accum_value_array) {
+            CUDA_CHECK(cudaFreeArray(d_accum_value_array));
+            d_accum_value_array = nullptr;
+        }
+        if (d_accum_counter_array) {
+            CUDA_CHECK(cudaFreeArray(d_accum_counter_array));
+            d_accum_counter_array = nullptr;
+        }
+        if (d_accumulation_cache) {
+            CUDA_CHECK(cudaFree(d_accumulation_cache));
+            d_accumulation_cache = nullptr;
+        }
+        
+        // Calculate total bytes available (split between two surfaces)
+        const size_t bytes_total = static_cast<size_t>(sizeMB) * 1024 * 1024;
+        
+        // Split memory: 50% for values (float), 50% for counters (uint)
+        const size_t bytes_per_surface = bytes_total / 2;
+        
+        // Calculate cubic dimension that fits in the memory
+        // Value surface: each voxel is a float (4 bytes)
+        const size_t value_voxels = bytes_per_surface / sizeof(float);
+        const size_t dimSize = static_cast<size_t>(cbrt(static_cast<double>(value_voxels)));
+        
+        // Ensure dimension is at least 2
+        const size_t finalDim = std::max(static_cast<size_t>(2), dimSize);
+        accum_cache_dims = make_uint3(
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim)
+        );
+        
+        // Create 3D CUDA arrays for surface memory
+        cudaChannelFormatDesc float_desc = cudaCreateChannelDesc<float>();
+        cudaChannelFormatDesc uint_desc = cudaCreateChannelDesc<unsigned int>();
+        cudaExtent extent = make_cudaExtent(accum_cache_dims.x, accum_cache_dims.y, accum_cache_dims.z);
+        
+        CUDA_CHECK(cudaMalloc3DArray(&d_accum_value_array, &float_desc, extent, cudaArraySurfaceLoadStore));
+        CUDA_CHECK(cudaMalloc3DArray(&d_accum_counter_array, &uint_desc, extent, cudaArraySurfaceLoadStore));
+        
+        // Initialize value array with 0.0f (no accumulation yet)
+        const size_t totalVoxels = static_cast<size_t>(accum_cache_dims.x) * 
+                                    accum_cache_dims.y * accum_cache_dims.z;
+        
+        float* h_init_values = new float[totalVoxels];
+        for (size_t i = 0; i < totalVoxels; i++) {
+            h_init_values[i] = 0.0f;
+        }
+        
+        cudaMemcpy3DParms valueParams = {0};
+        valueParams.srcPtr = make_cudaPitchedPtr(h_init_values, 
+                                                 accum_cache_dims.x * sizeof(float),
+                                                 accum_cache_dims.x, 
+                                                 accum_cache_dims.y);
+        valueParams.dstArray = d_accum_value_array;
+        valueParams.extent = extent;
+        valueParams.kind = cudaMemcpyHostToDevice;
+        CUDA_CHECK(cudaMemcpy3D(&valueParams));
+        
+        delete[] h_init_values;
+        
+        // Initialize counter array with 0u
+        unsigned int* h_init_counters = new unsigned int[totalVoxels];
+        for (size_t i = 0; i < totalVoxels; i++) {
+            h_init_counters[i] = 0u;
+        }
+        
+        cudaMemcpy3DParms counterParams = {0};
+        counterParams.srcPtr = make_cudaPitchedPtr(h_init_counters, 
+                                                   accum_cache_dims.x * sizeof(unsigned int),
+                                                   accum_cache_dims.x, 
+                                                   accum_cache_dims.y);
+        counterParams.dstArray = d_accum_counter_array;
+        counterParams.extent = extent;
+        counterParams.kind = cudaMemcpyHostToDevice;
+        CUDA_CHECK(cudaMemcpy3D(&counterParams));
+        
+        delete[] h_init_counters;
+        
+        // Create surface objects
+        cudaResourceDesc valueResDesc;
+        memset(&valueResDesc, 0, sizeof(valueResDesc));
+        valueResDesc.resType = cudaResourceTypeArray;
+        valueResDesc.res.array.array = d_accum_value_array;
+        
+        cudaResourceDesc counterResDesc;
+        memset(&counterResDesc, 0, sizeof(counterResDesc));
+        counterResDesc.resType = cudaResourceTypeArray;
+        counterResDesc.res.array.array = d_accum_counter_array;
+        
+        CUDA_CHECK(cudaCreateSurfaceObject(&d_accum_value_surface, &valueResDesc));
+        CUDA_CHECK(cudaCreateSurfaceObject(&d_accum_counter_surface, &counterResDesc));
+        
+        // Allocate and initialize the AccumulationCacheMem struct on device
+        CUDA_CHECK(cudaMalloc(&d_accumulation_cache, sizeof(AccumulationCacheMem)));
+        
+        // Initialize on host then copy to device
+        AccumulationCacheMem h_accum_cache;
+        h_accum_cache.value_cache = d_accum_value_surface;
+        h_accum_cache.counter_cache = d_accum_counter_surface;
+        h_accum_cache.dims = accum_cache_dims;
+        h_accum_cache.bounds_min = boundsMin;
+        h_accum_cache.bounds_max = boundsMax;
+        h_accum_cache.accumulation_probability = accum_prob;
+        
+        CUDA_CHECK(cudaMemcpy(d_accumulation_cache, &h_accum_cache, sizeof(AccumulationCacheMem), cudaMemcpyHostToDevice));
+        
+        // Update launch params
+        launchParams.accumulationCache = d_accumulation_cache;
+        launchParams.accumulationProbability = accum_prob;
+        accumulation_probability = accum_prob;
+        cache_size_mb = sizeMB;
+        
+        std::cout << "Allocated accumulation cache: " << accum_cache_dims.x << "x" 
+                  << accum_cache_dims.y << "x" << accum_cache_dims.z 
+                  << " (" << sizeMB << " MB, " << totalVoxels << " voxels)"
+                  << " probability=" << accum_prob << std::endl;
+    }
+    
+    void clearAccumulationCache() {
+        if (!d_accum_value_surface || !d_accum_counter_surface || accum_cache_dims.x == 0) {
+            return;
+        }
+        
+        // Reinitialize both surfaces to 0 using GPU kernels
+        launch_clear_accumulation_cache(d_accum_value_surface, d_accum_counter_surface, accum_cache_dims);
+    }
+    
     void checkTimeStepChange(float currentTimeStep) {
         if (!launchParams.macrocellGrid || numTemporalGrids <= 1) {
             return;
@@ -711,7 +897,9 @@ void Renderer::render() {
     }
     
     // Build render context
-    int modelType = pimpl_->inrModel ? static_cast<int>(pimpl_->inrModel->getModelType()) : 0;
+    // Use inrModelType from launchParams which indicates if batched TC model is available
+    // (0 = scalar only, 1 = batched TC available)
+    int modelType = pimpl_->launchParams.inrModelType;
     renderer::pipeline::RenderContext ctx;
     ctx.framebuffer = pimpl_->d_render_framebuffer;
     ctx.width = frameResolution.x;
@@ -914,9 +1102,7 @@ void Renderer::SetTFRange(float2 range) {
 
 void Renderer::setEnableAccumulation(bool enable) {
     pimpl_->launchParams.enableAccumulation = enable;
-    if (!enable) {
-        pimpl_->resetAccumulation();
-    }
+    pimpl_->resetAccumulation();
 }
 
 void Renderer::resetAccumulation() {
@@ -1020,7 +1206,15 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
     // Store device pointer in launch parameters for GPU kernels
     pimpl_->launchParams.inrModel = d_model;
     
+    // Also set batched model pointer for tensor core rendering
+    void* d_model_batched = pimpl_->inrModel->getDeviceModelBatched();
+    pimpl_->launchParams.inrModelBatched = d_model_batched;
+    pimpl_->launchParams.inrModelType = (d_model_batched != nullptr) ? 1 : 0;  // 1 = batched available
+    
     std::cout << "INR model set: " << pimpl_->inrModel->getModelInfo() << std::endl;
+    if (d_model_batched) {
+        std::cout << "Batched (tensor core) INR model also available" << std::endl;
+    }
     
     // Initialize macrocell grid with the loaded model
     pimpl_->initializeMacrocellGrid(d_model);
@@ -1051,8 +1245,8 @@ INR::ModelType Renderer::getModelType() const {
 }
 
 void Renderer::setCacheStrategy(int strategy) {
-    // Support NONE (0), LAZY (1), and TEMPORAL_LAZY (2)
-    if (strategy < 0 || strategy > 2) {
+    // Support NONE (0), LAZY (1), TEMPORAL_LAZY (2), and ACCUMULATION (3)
+    if (strategy < 0 || strategy > 3) {
         std::cout << "Invalid cache strategy " << strategy << ". Using NONE." << std::endl;
         strategy = 0;
     }
@@ -1073,6 +1267,13 @@ void Renderer::setCacheStrategy(int strategy) {
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
         pimpl_->allocateTemporalCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max, pimpl_->temporal_sensitivity);
+    }
+    
+    // If switching TO accumulation cache and it's not allocated, allocate it
+    if (strategy == 3 && oldStrategy != 3 && pimpl_->cache_size_mb > 0 && !pimpl_->d_accumulation_cache) {
+        AABox<float3> h_bounds;
+        CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
+        pimpl_->allocateAccumulationCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max, pimpl_->accumulation_probability);
     }
     
     resetAccumulation();
@@ -1100,6 +1301,9 @@ void Renderer::setCacheSize(int sizeMB) {
     } else if (pimpl_->cache_strategy == 2) {
         // Temporal lazy cache
         pimpl_->allocateTemporalCache(sizeMB, h_bounds.min, h_bounds.max, pimpl_->temporal_sensitivity);
+    } else if (pimpl_->cache_strategy == 3) {
+        // Accumulation cache
+        pimpl_->allocateAccumulationCache(sizeMB, h_bounds.min, h_bounds.max, pimpl_->accumulation_probability);
     }
 }
 
@@ -1119,6 +1323,25 @@ void Renderer::setTemporalSensitivity(float sensitivity) {
 
 float Renderer::getTemporalSensitivity() const {
     return pimpl_->temporal_sensitivity;
+}
+
+void Renderer::setAccumulationProbability(float probability) {
+    probability = std::max(0.0f, std::min(1.0f, probability));  // Clamp to [0, 1]
+    pimpl_->accumulation_probability = probability;
+    pimpl_->launchParams.accumulationProbability = probability;
+    
+    // Update in device struct if allocated
+    if (pimpl_->d_accumulation_cache) {
+        // Read, modify, write back
+        AccumulationCacheMem h_cache;
+        CUDA_CHECK(cudaMemcpy(&h_cache, pimpl_->d_accumulation_cache, sizeof(AccumulationCacheMem), cudaMemcpyDeviceToHost));
+        h_cache.accumulation_probability = probability;
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_accumulation_cache, &h_cache, sizeof(AccumulationCacheMem), cudaMemcpyHostToDevice));
+    }
+}
+
+float Renderer::getAccumulationProbability() const {
+    return pimpl_->accumulation_probability;
 }
 
 void Renderer::setNumWaves(int numWaves) {
@@ -1144,6 +1367,10 @@ void Renderer::setPointLightIntensity(const float intensity) {
     pimpl_->launchParams.pointLightIntensity = intensity;
 }
 
+void Renderer::setAmbientTerm(const float ambient) {
+    pimpl_->launchParams.ambientTerm = ambient;
+}
+
 bool Renderer::getPointLightEnabled() const {
     return pimpl_->launchParams.enablePointLight;
 }
@@ -1156,6 +1383,10 @@ float Renderer::getPointLightIntensity() const {
     return pimpl_->launchParams.pointLightIntensity;
 }
 
+float Renderer::getAmbientTerm() const {
+    return pimpl_->launchParams.ambientTerm;
+}
+
 int Renderer::getCacheSizeMB() const {
     return pimpl_->cache_size_mb;
 }
@@ -1165,6 +1396,8 @@ void Renderer::clearCache() {
         pimpl_->clearLazyCache();
     } else if (pimpl_->cache_strategy == 2) {
         pimpl_->clearTemporalCache();
+    } else if (pimpl_->cache_strategy == 3) {
+        pimpl_->clearAccumulationCache();
     }
     resetAccumulation();
 }

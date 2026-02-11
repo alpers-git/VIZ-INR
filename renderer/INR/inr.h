@@ -85,11 +85,18 @@ public:
     virtual float* evaluate(const float4* d_coordinates, size_t count) const = 0;
 
     /**
-     * Get the raw device pointer to the GPU model
+     * Get the raw device pointer to the GPU model (scalar version)
      * Used by kernels that need direct access to the model structure
      * @return Opaque void pointer to device model, or nullptr if not ready
      */
     virtual void* getDeviceModel() const = 0;
+    
+    /**
+     * Get the raw device pointer to the batched GPU model (tensor core version)
+     * Used by wavefront/multi-wavefront trackers for batched evaluation
+     * @return Opaque void pointer to batched device model, or nullptr if not supported
+     */
+    virtual void* getDeviceModelBatched() const { return nullptr; }
 
 protected:
     std::string model_path_;
@@ -140,10 +147,12 @@ public:
     float evaluate(float4 coords) const override;
     float* evaluate(const float4* d_coordinates, size_t count) const override;
     void* getDeviceModel() const override { return device_model_; }
+    void* getDeviceModelBatched() const override { return device_model_batched_; }
 
 private:
     AABox<float3> bounding_box_;
-    void* device_model_ = nullptr;  // Opaque pointer to neural::FCNNModelDevice on GPU
+    void* device_model_ = nullptr;          // Opaque pointer to neural::FCNNModelDevice on GPU
+    void* device_model_batched_ = nullptr;  // Opaque pointer to neural::FCNNModelDeviceBatched on GPU
 };
 
 /**

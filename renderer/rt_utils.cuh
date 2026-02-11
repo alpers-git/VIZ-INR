@@ -75,6 +75,42 @@ __device__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 re
     return Ray(position, ray_direction);
 }
 
+// Ray-sphere intersection test
+// Returns true if ray hits sphere, with hit distance in t_hit
+__device__ bool intersect_sphere(const Ray &ray, float3 center, float radius, float &t_hit)
+{
+    float3 oc = make_float3(
+        ray.origin.x - center.x,
+        ray.origin.y - center.y,
+        ray.origin.z - center.z
+    );
+
+    float a = ray.direction.x * ray.direction.x +
+              ray.direction.y * ray.direction.y +
+              ray.direction.z * ray.direction.z;
+    float b = oc.x * ray.direction.x +
+              oc.y * ray.direction.y +
+              oc.z * ray.direction.z;
+    float c = oc.x * oc.x + oc.y * oc.y + oc.z * oc.z - radius * radius;
+
+    float discriminant = b * b - a * c;
+    if (discriminant < 0.0f)
+        return false;
+
+    float sqrt_d = sqrtf(discriminant);
+    float t0 = (-b - sqrt_d) / a;
+    if (t0 > 0.0f) {
+        t_hit = t0;
+        return true;
+    }
+    float t1 = (-b + sqrt_d) / a;
+    if (t1 > 0.0f) {
+        t_hit = t1;
+        return true;
+    }
+    return false;
+}
+
 // Ray-box intersection test using slab method (optimized)
 __device__ bool intersect_box(const Ray &ray, float3 box_min, float3 box_max, float &t_near, float &t_far)
 {

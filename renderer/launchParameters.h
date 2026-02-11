@@ -10,6 +10,13 @@ struct MacrocellGrid;
 
 namespace neural {
     struct FCNNModelDevice;
+    struct FCNNModelDeviceBatched;
+    
+    // INR Model type enum for runtime dispatch
+    enum class INRModelType : int {
+        FCNN_SCALAR = 0,    // Per-sample FCNN evaluation (default)
+        FCNN_BATCHED = 1    // Tensor-core batched FCNN evaluation
+    };
 }
 
 /**
@@ -28,8 +35,10 @@ struct LaunchParameters {
     Camera* camera;                      // Device pointer to Camera
     AABox<float3>* inrBounds;           // Device pointer to bounding box
     TransferFunction* transferFunction;  // Device pointer to transfer function
-    void* inrModel;                     // Device pointer to INR model
-    float timeStep;                    // Time step for dynamic scenes
+    void* inrModel;                     // Device pointer to INR model (FCNNModelDevice)
+    void* inrModelBatched;              // Device pointer to batched INR model (FCNNModelDeviceBatched)
+    int inrModelType;                   // INR model type (0 = scalar, 1 = batched)
+    float timeStep;                     // Time step for dynamic scenes
 
     MacrocellGrid* macrocellGrid;       // Device pointer to macrocell grid
     
@@ -45,10 +54,12 @@ struct LaunchParameters {
     unsigned int frameID;               // Current frame ID for temporal effects
     
     // Cache parameters
-    int cacheStrategy;                  // 0 = none, 1 = lazy, 2 = temporal_lazy (see CacheStrategy enum)
+    int cacheStrategy;                  // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accumulation
     void* surfaceCache;                 // Device pointer to CacheMem struct (3D voxel cache)
     void* temporalCache;                // Device pointer to TemporalCacheMem struct (float2 cache)
+    void* accumulationCache;            // Device pointer to AccumulationCacheMem struct
     float temporalSensitivity;          // Controls stochastic refresh rate (higher = more aggressive)
+    float accumulationProbability;      // Probability of refining cached samples (0-1, higher = more refinement)
     
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)
@@ -57,4 +68,5 @@ struct LaunchParameters {
     bool enablePointLight;              // Whether point light is enabled
     float3 pointLightPosition;          // World space position of point light
     float pointLightIntensity;         // Intensity of point light
+    float ambientTerm;                  // Ambient light contribution factor
 };

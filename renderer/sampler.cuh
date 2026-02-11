@@ -51,7 +51,8 @@
 enum class CacheStrategy : int {
     NONE = 0,           // Use DirectSampler
     LAZY = 1,           // Use LazySampler (spatial only)
-    TSS = 2             // Use TemporallyStochasticSampler (stochastic temporal refresh)
+    TSS = 2,            // Use TemporallyStochasticSampler (stochastic temporal refresh)
+    ACCUMULATION = 3    // Use AccumulationSampler (probabilistic accumulation refinement)
 };
 
 // ================================
@@ -198,6 +199,112 @@ struct TemporalCacheMem {
         int3 idx = worldToGrid(world_pos);
         if (isValidIndex(idx)) {
             write(idx, make_float2(value, time));
+        }
+    }
+#endif // __CUDACC__
+};
+
+// ================================
+// Accumulation Cache Memory Layout (float, uint: value_sum, count)
+// ================================
+
+/**
+ * @brief GPU-resident 3D voxel cache with accumulation counters
+ * 
+ * Stores accumulated value sum and sample count per voxel for 
+ * progressive refinement. Uses two surface objects:
+ * - cache: float per voxel (accumulated sum)
+ * - counters: uint per voxel (sample count)
+ * 
+ * Mean value = cache / counters
+ * Stochastically queries INR with given probability to refine estimates.
+ */
+struct AccumulationCacheMem {
+    cudaSurfaceObject_t value_cache;    // Accumulated sum per voxel (float)
+    cudaSurfaceObject_t counter_cache;  // Sample count per voxel (uint)
+    uint3 dims;                          // Grid dimensions
+    float3 bounds_min;                   // World-space bounds min
+    float3 bounds_max;                   // World-space bounds max
+    float accumulation_probability;     // Probability of refining on cache hit (0-1)
+    
+#ifdef __CUDACC__
+    // Convert world coordinates to grid indices
+    __device__ __forceinline__ int3 worldToGrid(float3 world_pos) const {
+        float3 normalized = make_float3(
+            (world_pos.x - bounds_min.x) / (bounds_max.x - bounds_min.x),
+            (world_pos.y - bounds_min.y) / (bounds_max.y - bounds_min.y),
+            (world_pos.z - bounds_min.z) / (bounds_max.z - bounds_min.z)
+        );
+        return make_int3(
+            __float2int_rd(normalized.x * dims.x),
+            __float2int_rd(normalized.y * dims.y),
+            __float2int_rd(normalized.z * dims.z)
+        );
+    }
+    
+    // Check if grid index is valid
+    __device__ __forceinline__ bool isValidIndex(int3 idx) const {
+        return idx.x >= 0 && idx.x < (int)dims.x &&
+               idx.y >= 0 && idx.y < (int)dims.y &&
+               idx.z >= 0 && idx.z < (int)dims.z;
+    }
+    
+    // Read accumulated sum from cache
+    __device__ __forceinline__ float readValue(int3 idx) const {
+        float val;
+        surf3Dread(&val, value_cache, idx.x * sizeof(float), idx.y, idx.z);
+        return val;
+    }
+    
+    // Read counter from cache
+    __device__ __forceinline__ unsigned int readCounter(int3 idx) const {
+        unsigned int cnt;
+        surf3Dread(&cnt, counter_cache, idx.x * sizeof(unsigned int), idx.y, idx.z);
+        return cnt;
+    }
+    
+    // Write accumulated sum to cache
+    __device__ __forceinline__ void writeValue(int3 idx, float value) const {
+        surf3Dwrite(value, value_cache, idx.x * sizeof(float), idx.y, idx.z);
+    }
+    
+    // Write counter to cache
+    __device__ __forceinline__ void writeCounter(int3 idx, unsigned int count) const {
+        surf3Dwrite(count, counter_cache, idx.x * sizeof(unsigned int), idx.y, idx.z);
+    }
+    
+    // Get cached mean value and sample count
+    __device__ __forceinline__ bool get(float3 world_pos, float& mean_value, unsigned int& count) const {
+        int3 idx = worldToGrid(world_pos);
+        if (!isValidIndex(idx)) return false;
+        
+        float sum = readValue(idx);
+        unsigned int cnt = readCounter(idx);
+        
+        // If count is 0, value is uninitialized (NaN)
+        if (cnt == 0) return false;
+        
+        mean_value = sum / (float)cnt;
+        count = cnt;
+        return true;
+    }
+    
+    // Accumulate a new sample into the cache
+    __device__ __forceinline__ void accumulate(float3 world_pos, float new_value) const {
+        int3 idx = worldToGrid(world_pos);
+        if (!isValidIndex(idx)) return;
+        
+        float old_sum = readValue(idx);
+        unsigned int old_count = readCounter(idx);
+        
+        // If uninitialized, start fresh
+        if (old_count == 0) {
+            writeValue(idx, new_value);
+            writeCounter(idx, 1u);
+        } else {
+            // Accumulate: new_sum = old_sum + new_value, new_count = old_count + 1
+            writeValue(idx, old_sum + new_value);
+            writeCounter(idx, old_count + 1u);
         }
     }
 #endif // __CUDACC__
@@ -407,6 +514,85 @@ public:
 };
 
 // ================================
+// Accumulation Sampler (Refinement Cache)
+// ================================
+
+/**
+ * @brief Accumulation-based sampler with probabilistic refinement
+ * 
+ * Maintains running mean of sampled values per voxel using counters.
+ * On cache hit:
+ *   - With probability P, queries INR and accumulates result
+ *   - With probability 1-P, returns cached mean directly
+ * On cache miss:
+ *   - Queries INR and initializes cache entry
+ * 
+ * This strategy improves estimates over time without strict coherence.
+ * Higher probability = faster convergence, lower = more cache reuse.
+ */
+template<typename INRModel>
+class AccumulationSampler : public SamplerBase<AccumulationSampler<INRModel>, INRModel> {
+    using Base = SamplerBase<AccumulationSampler<INRModel>, INRModel>;
+    
+    AccumulationCacheMem cache_;
+    unsigned int seed_;  // Per-sampler RNG state
+    
+    // Simple LCG random
+    __device__ __forceinline__ float randf() {
+        seed_ = seed_ * 1664525u + 1013904223u;
+        return float(seed_) * (1.0f / 4294967296.0f);
+    }
+    
+public:
+    /**
+     * @brief Construct accumulation sampler
+     * @param model Pointer to INR model on device
+     * @param cache Accumulation cache memory descriptor
+     * @param seed Initial RNG seed (should vary per thread)
+     */
+    __device__ __forceinline__ AccumulationSampler(
+        const INRModel* model, 
+        AccumulationCacheMem cache,
+        unsigned int seed)
+        : Base(model), cache_(cache), seed_(seed) {}
+    
+    __device__ __forceinline__ float sample_impl(float4 coord) {
+        float3 world_pos = make_float3(coord.x, coord.y, coord.z);
+        
+        // Early decision: will we refine this sample?
+        // Check probability FIRST to avoid unnecessary cache reads
+        bool will_refine = (randf() < cache_.accumulation_probability);
+        
+        if (!will_refine && cache_.value_cache) {
+            // Only read cache when we're NOT going to refine
+            float cached_mean;
+            unsigned int count;
+            if (cache_.get(world_pos, cached_mean, count)) {
+                // Cache hit - return cached mean without INR query
+                return cached_mean;
+            }
+        }
+        
+        // Cache miss or probabilistic refinement - evaluate INR
+        const float result = Base::model_->evaluate(coord);
+        
+        // Accumulate into cache
+        if (cache_.value_cache) {
+            cache_.accumulate(world_pos, result);
+        }
+        
+        return result;
+    }
+    
+    /**
+     * @brief Get the cache descriptor
+     */
+    __device__ __forceinline__ const AccumulationCacheMem& getCache() const {
+        return cache_;
+    }
+};
+
+// ================================
 // Sampler Factory Functions
 // ================================
 
@@ -478,6 +664,38 @@ makeTSSSampler(const INRModel* model, TemporalCacheMem* d_cache, unsigned int se
         cache.temporal_sensitivity = 1.0f;
     }
     return TemporallyStochasticSampler<INRModel>(model, cache, seed);
+}
+
+/**
+ * @brief Create an accumulation sampler
+ */
+template<typename INRModel>
+__device__ __forceinline__ AccumulationSampler<INRModel> 
+makeAccumulationSampler(const INRModel* model, AccumulationCacheMem cache, unsigned int seed) {
+    return AccumulationSampler<INRModel>(model, cache, seed);
+}
+
+/**
+ * @brief Create an accumulation sampler from device pointer
+ * 
+ * Convenience function that reads AccumulationCacheMem from device pointer.
+ * Use when cache descriptor is stored in launch params.
+ */
+template<typename INRModel>
+__device__ __forceinline__ AccumulationSampler<INRModel> 
+makeAccumulationSampler(const INRModel* model, AccumulationCacheMem* d_cache, unsigned int seed) {
+    AccumulationCacheMem cache;
+    if (d_cache) {
+        cache = *d_cache;  // Copy from device memory to registers
+    } else {
+        cache.value_cache = 0;
+        cache.counter_cache = 0;
+        cache.dims = make_uint3(0, 0, 0);
+        cache.bounds_min = make_float3(0, 0, 0);
+        cache.bounds_max = make_float3(0, 0, 0);
+        cache.accumulation_probability = 0.5f;
+    }
+    return AccumulationSampler<INRModel>(model, cache, seed);
 }
 
 #endif // __CUDACC__

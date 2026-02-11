@@ -80,6 +80,9 @@ struct TraversalState {
     bool had_primary_hit;        // Whether primary ray found a hit
     float4 primary_color;        // Color from primary ray (before shadow)
     float primary_hitT;          // Hit distance from primary ray (shadow ray origin)
+
+    // Light marker support (for compositing light behind volume)
+    bool light_hit;              // Whether the ray hit the light marker sphere
     
     // Default constructor - inactive state
     __device__ __host__ TraversalState() :
@@ -100,7 +103,8 @@ struct TraversalState {
         mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f) {}
+        primary_hitT(0.0f),
+        light_hit(false) {}
     
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -121,7 +125,8 @@ struct TraversalState {
         mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f) {}
+        primary_hitT(0.0f),
+        light_hit(false) {}
     
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -142,7 +147,8 @@ struct TraversalState {
         mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f) {}
+        primary_hitT(0.0f),
+        light_hit(false) {}
         
     // Reset multi-wave fields for new iteration
     __device__ __host__ void resetMultiWave() {

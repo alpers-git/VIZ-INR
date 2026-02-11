@@ -139,9 +139,11 @@ public:
     virtual void setPointLightEnabled(bool enabled) = 0;
     virtual void setPointLightPosition(const float3& position) = 0;
     virtual void setPointLightIntensity(const float intensity) = 0;
+    virtual void setAmbientTerm(const float ambient) = 0;
     virtual bool getPointLightEnabled() const = 0;
     virtual float3 getPointLightPosition() const = 0;
     virtual float getPointLightIntensity() const = 0;
+    virtual float getAmbientTerm() const = 0;
 };
 
 //=============================================================================
@@ -228,6 +230,9 @@ public:
     void setTemporalSensitivity(float sensitivity);  // For temporal_lazy cache
     float getTemporalSensitivity() const;
     
+    void setAccumulationProbability(float probability);  // For accumulation cache
+    float getAccumulationProbability() const;
+    
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
     int getNumWaves() const;
@@ -236,9 +241,11 @@ public:
     void setPointLightEnabled(bool enabled) override;
     void setPointLightPosition(const float3& position) override;
     void setPointLightIntensity(const float intensity) override;
+    void setAmbientTerm(const float ambient) override;
     bool getPointLightEnabled() const override;
     float3 getPointLightPosition() const override;
     float getPointLightIntensity() const override;
+    float getAmbientTerm() const override;
 
     // Public members for backward compatibility
     Camera camera;
