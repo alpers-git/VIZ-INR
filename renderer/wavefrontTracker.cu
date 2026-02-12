@@ -335,6 +335,16 @@ extern "C" void launch_multiwave_finalize(
     int height
 );
 
+extern "C" void launch_multiwave_morton_sort(
+    float4* sample_coords,
+    int*    sample_ray_indices,
+    float*  sample_t_values,
+    float*  sample_collision_thresholds,
+    float*  sample_tau,
+    float*  sample_majorants,
+    int     sample_count
+);
+
 extern "C" void launch_multiwave_inr_evaluate(
     float4* sample_coords,
     float* sample_values,
@@ -416,7 +426,15 @@ extern "C" void launch_multi_wavefront_tracking(
         if (sample_count == 0)
             break;
 
-        // Stage 2: Wavefront INR evaluation for all samples
+        // Stage 2a: Morton-code sort for spatial coherence (TC batches)
+        launch_multiwave_morton_sort(
+            sample_coords, sample_ray_indices,
+            sample_t_values, sample_collision_thresholds,
+            sample_tau, sample_majorants,
+            sample_count
+        );
+
+        // Stage 2b: Wavefront INR evaluation for all samples
         launch_multiwave_inr_evaluate(
             sample_coords,
             sample_values,

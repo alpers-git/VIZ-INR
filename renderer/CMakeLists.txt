@@ -15,9 +15,10 @@ set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v1
 #=============================================================================
 
 # 1. Target ONLY your GPU architecture (RTX 4070 = sm_89)
-#    This dramatically reduces compile time by not generating code for old GPUs
-#    Change this if you have a different GPU
-set(CMAKE_CUDA_ARCHITECTURES "89" CACHE STRING "CUDA architectures to compile for")
+#    "89-real" = cubin only, no PTX forward-compatibility pass (faster compile).
+#    Change this if you have a different GPU.
+# Force-set so cached "89" from old builds doesn't override it
+set(CMAKE_CUDA_ARCHITECTURES "89-real" CACHE STRING "CUDA architectures to compile for" FORCE)
 
 # 2. Enable parallel CUDA compilation within each file (use all CPU threads)
 #    This uses multiple threads for CUDA's internal compilation phases
@@ -34,16 +35,18 @@ endif()
 # 4. Keep separable compilation OFF - it adds linking overhead
 set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)
 
-# 5. Use -lineinfo instead of full debug for faster builds
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
+# 5. -lineinfo only for Debug / RelWithDebInfo — adds symbol work in every build
+if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
+endif()
 
-# 6. Target only sm_89 (no PTX)
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --generate-code arch=compute_89,code=sm_89")
+# NOTE: --generate-code arch=compute_89,code=sm_89 was removed.
+#   CMAKE_CUDA_ARCHITECTURES "89-real" already emits -gencode arch=compute_89,code=sm_89.
+#   Having both caused ptxas to compile every kernel twice.
 
-# 7. Optimization flags (quiet mode - no verbose ptxas output)
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xptxas -O3")
+# NOTE: -Xptxas -O3 was removed — ptxas defaults to -O3 already.
 
-# 8. Relaxed constexpr for templates
+# 6. Relaxed constexpr for templates
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 
 # Add argparse header-only library

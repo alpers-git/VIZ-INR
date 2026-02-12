@@ -60,21 +60,20 @@ struct TCSharedMemory {
         float projections[TC_BATCH_SIZE * 128];         // 8KB  — Gaussian encoding scratch
     };
     
-    // Double-buffered weight tiles for cp.async prefetching.
-    // While mma_sync executes on buffer[k&1], the next weight tile
-    // is asynchronously loaded into buffer[1-(k&1)] via the hardware
-    // copy engine, hiding global memory latency.
-    half weight_tile[2 * WMMA_M * WMMA_K];             // 1KB  (2 × 512 bytes)
-    half input_tile[WMMA_K * WMMA_N];                   // 512 bytes
-    
-    // WMMA output scratch buffer (must be in shared memory for store_matrix_sync)
-    float wmma_scratch[WMMA_M * WMMA_N];                // 1KB
-    
+    // Triple-buffered weight tiles for 3-stage cp.async prefetching.
+    // While mma_sync executes on buffer[k%3], up to 2 future tiles
+    // are asynchronously in-flight via the hardware copy engine,
+    // hiding the ~400–800 cycle global memory latency.
+    half weight_tile[3 * WMMA_M * WMMA_K];             // 1.5KB (3 × 512 bytes)
+
     // Final outputs (one float per sample)
     float outputs[TC_BATCH_SIZE];                        // 64 bytes
-    
-    // Total per warp: 8 + 8 + 16 + 1 + 0.5 + 1 + 0.0625 ≈ 34.6KB
-    // (Down from ~42KB before union + double-buffer. Frees ~15KB for L1 cache at 2 warps/block.)
+
+    // Total per warp: 8 + 8 + 16 + 1.5 + 0.0625 ≈ 33.6KB
+    // Inter-layer activations stored in tiled col-major format:
+    //   [NUM_K_TILES][WMMA_N][WMMA_K] — load_matrix_sync reads B fragments
+    //   directly, eliminating the per-(m_tile, k_tile) transpose that
+    //   previously caused 240 redundant shared-memory copy operations per layer.
 };
 
 /**
@@ -169,17 +168,26 @@ __device__ void batch_gaussian_encoding_cooperative(
     
     __syncwarp();
     
-    // Second pass: apply sin/cos and store as FP16
-    int total_encoded = batch_size * EncodedDim;
-    for (int idx = lane; idx < total_encoded; idx += 32) {
-        int sample_idx = idx / EncodedDim;
-        int enc_idx = idx % EncodedDim;
-        int proj_idx = enc_idx < NumFeatures ? enc_idx : enc_idx - NumFeatures;
-        
-        float proj = smem_projections[sample_idx * NumFeatures + proj_idx];
-        float val = enc_idx < NumFeatures ? cosf(proj) : sinf(proj);
-        
-        smem_encoded[idx] = __float2half(val);
+    // Second pass: apply sin/cos with sincosf and store as FP16 in tiled col-major
+    // Tiled format: [NUM_K_TILES][WMMA_N][WMMA_K] for direct load_matrix_sync.
+    // Each iteration computes both cos and sin, halving the loop count.
+    int total = batch_size * NumFeatures;
+    for (int idx = lane; idx < total; idx += 32) {
+        int sample = idx / NumFeatures;
+        int feat   = idx % NumFeatures;
+
+        float proj = smem_projections[idx];
+        float s, c;
+        sincosf(proj, &s, &c);
+
+        // cos → feature index feat;  sin → feature index feat + NumFeatures
+        int k_tile_c = feat / WMMA_K;
+        int local_c  = feat % WMMA_K;
+        int k_tile_s = (feat + NumFeatures) / WMMA_K;
+        int local_s  = (feat + NumFeatures) % WMMA_K;
+
+        smem_encoded[k_tile_c * (WMMA_K * WMMA_N) + sample * WMMA_K + local_c] = __float2half(c);
+        smem_encoded[k_tile_s * (WMMA_K * WMMA_N) + sample * WMMA_K + local_s] = __float2half(s);
     }
     
     __syncwarp();
@@ -238,7 +246,7 @@ struct FCNNModelTC {
         batch_size = min(batch_size, TC_BATCH_SIZE);
         
         // Step 1: Gaussian Fourier Feature encoding
-        // Output: smem.buffer_a contains encoded inputs [batch_size, 256]
+        // Output: smem.buffer_a in tiled col-major [NUM_K_TILES][WMMA_N][WMMA_K]
         batch_gaussian_encoding_cooperative<4, 128>(
             coords, gaussian_matrix, 
             smem.buffer_a, smem.projections,
@@ -253,25 +261,39 @@ struct FCNNModelTC {
         #pragma unroll 1
         for (int layer = 0; layer < 5; ++layer) {
             WMMALinear<HIDDEN_DIM, HIDDEN_DIM> linear(layer_weights_fp16[layer], layer_biases[layer]);
-            
+
             // Compute linear transformation via tensor cores
+            // Input is tiled col-major — load_matrix_sync reads B fragments directly.
             linear.forward_batch(
                 current_input,
                 smem.accum,
                 smem.weight_tile,
-                smem.input_tile,
-                smem.wmma_scratch,  // Shared memory scratch for WMMA store
                 batch_size,
                 lane);
-            
+
             __syncwarp();
-            
-            // Apply Swish activation and convert to FP16
-            int total_elements = batch_size * HIDDEN_DIM;
+
+            // Fused bias + Swish activation + FP16 conversion + tiled col-major write.
+            // Bias is register-cached: each thread owns 8 of the 256 bias values
+            // (same 8 features it processes every sample), eliminating the separate
+            // per-m_tile bias pass that WMMALinear previously performed.
+            const float* layer_bias = layer_biases[layer];
+            float bias_reg[8];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                bias_reg[b] = layer_bias[lane + b * 32];
+            }
+
+            constexpr int total_elements = TC_BATCH_SIZE * HIDDEN_DIM;
             for (int i = lane; i < total_elements; i += 32) {
-                float x = smem.accum[i];
-                float swish = x / (1.0f + expf(-x));
-                next_input[i] = __float2half(swish);
+                int sample = i / HIDDEN_DIM;
+                int feat   = i % HIDDEN_DIM;
+                int k_tile  = feat >> 4;    // feat / WMMA_K  (power-of-2)
+                int local_k = feat & 0xF;   // feat % WMMA_K
+
+                float x = smem.accum[i] + bias_reg[(i >> 5) & 7];
+                float swish = x * __frcp_rn(1.0f + __expf(-x));
+                next_input[k_tile * (WMMA_K * WMMA_N) + sample * WMMA_K + local_k] = __float2half(swish);
             }
             
             __syncwarp();
@@ -290,43 +312,69 @@ struct FCNNModelTC {
     
 private:
     /**
-     * @brief Compute final 256->1 linear layer
+     * @brief Compute final 256->1 linear layer — batch-parallel
      * 
-     * Since output dimension is 1, tensor cores aren't beneficial.
-     * Use warp-parallel reduction instead.
+     * Preloads the 256 output weights into registers once, then each thread
+     * accumulates partial dot products for ALL 16 samples simultaneously
+     * before reducing.  This eliminates 15 redundant weight loads from global
+     * memory (L1 hits at best) and gives the compiler ILP across samples.
      */
     __device__ void compute_output_layer(
-        const half* __restrict__ input,  // [batch_size, 256]
+        const half* __restrict__ input,  // tiled col-major [NUM_K_TILES][WMMA_N][WMMA_K]
         float* __restrict__ outputs,     // [batch_size]
         TCSharedMemory& smem,
         int batch_size,
         int lane) const
     {
-        const float* w = output_weight;     // [1, 256] FP32 for dot product precision
+        const float* w = output_weight;     // [1, 256] FP32
         const float* b = layer_biases[5];   // [1]
         
-        // Each sample's output: y = sum(w[i] * x[i]) + b
-        // With 32 threads and 256 elements, each thread handles 8 elements
-        for (int sample = 0; sample < batch_size; ++sample) {
-            float partial_sum = 0.0f;
-            
-            // Each thread accumulates 8 elements
-            #pragma unroll 8
-            for (int i = lane; i < HIDDEN_DIM; i += 32) {
-                float x_val = __half2float(input[sample * HIDDEN_DIM + i]);
-                partial_sum += w[i] * x_val;
+        // ---- Preload weights into registers (each thread owns 8 of 256) ----
+        float w_reg[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            w_reg[k] = w[lane + k * 32];
+        }
+        
+        // ---- Accumulate partial sums for ALL samples simultaneously ----
+        float partial[TC_BATCH_SIZE];
+        #pragma unroll
+        for (int s = 0; s < TC_BATCH_SIZE; ++s) {
+            partial[s] = 0.0f;
+        }
+        
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int feat    = lane + k * 32;
+            int k_tile  = feat >> 4;    // feat / WMMA_K
+            int local_k = feat & 0xF;   // feat % WMMA_K
+            float wk = w_reg[k];
+            #pragma unroll
+            for (int s = 0; s < TC_BATCH_SIZE; ++s) {
+                // Input is tiled col-major: [NUM_K_TILES][WMMA_N][WMMA_K].
+                // Consecutive samples are only 16 halfs apart (vs 256 row-major),
+                // improving cache-line reuse across the sample loop.
+                partial[s] += wk * __half2float(input[k_tile * (WMMA_K * WMMA_N) + s * WMMA_K + local_k]);
             }
-            
-            // Warp reduction
+        }
+        
+        // ---- Warp-reduce every sample ----
+        float bias_val = b[0];
+        #pragma unroll
+        for (int s = 0; s < TC_BATCH_SIZE; ++s) {
             #pragma unroll
             for (int offset = 16; offset > 0; offset /= 2) {
-                partial_sum += __shfl_down_sync(0xFFFFFFFF, partial_sum, offset);
+                partial[s] += __shfl_down_sync(0xFFFFFFFF, partial[s], offset);
             }
-            
-            // Lane 0 writes output
-            if (lane == 0) {
-                float result = (partial_sum + b[0]) * scale_lac;
-                outputs[sample] = result;
+        }
+        
+        // Lane 0 writes all valid outputs
+        if (lane == 0) {
+            #pragma unroll
+            for (int s = 0; s < TC_BATCH_SIZE; ++s) {
+                if (s < batch_size) {
+                    outputs[s] = (partial[s] + bias_val) * scale_lac;
+                }
             }
         }
         

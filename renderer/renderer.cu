@@ -3,8 +3,7 @@
 #include "mathHelpers.h"
 #include "transferFunction.h"
 #include "launchParameters.h"
-#include "INR/fcnn_model.cuh"
-#include "INR/fcnn_model_tc.cuh"  // Tensor core optimized model
+#include "INR/fcnn_model_tc.cuh"  // Tensor core optimized model (includes fcnn_model.cuh)
 #include "renderer.h"
 #include "macrocellGrid.cuh"
 #include "dda.h"
@@ -15,6 +14,8 @@ __constant__ LaunchParameters launchParams;
 
 // Include batched_sampler AFTER launchParams definition so it can access it
 #include "batched_sampler.cuh"  // Unified batched evaluation with cache integration
+#include "spatial_sort.cuh"    // Morton-code sorting for tensor-core batch coherence
+#include "ray_coherence.cuh"   // Active-ray compaction + macrocell Morton sort
 
 constexpr float kLightMarkerRadius = 0.05f;
 constexpr float kLightMarkerColorR = 1.0f;
@@ -810,15 +811,23 @@ __global__ void wf_traverse_kernel(
     int batch_capacity,
     int width,
     int height,
-    MacrocellGrid* grid_ptr)
+    MacrocellGrid* grid_ptr,
+    const int* sorted_ray_indices,  // non-null → 1D sorted mode
+    int active_ray_count)           // used in sorted mode
 {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    
-    if (x >= width || y >= height)
-        return;
-    
-    int ray_idx = y * width + x;
+    int ray_idx;
+    if (sorted_ray_indices) {
+        // 1D sorted mode: each thread processes one active ray in Morton order
+        int flat = blockIdx.x * blockDim.x + threadIdx.x;
+        if (flat >= active_ray_count) return;
+        ray_idx = sorted_ray_indices[flat];
+    } else {
+        // Original 2D pixel-grid mode
+        int x = blockIdx.x * blockDim.x + threadIdx.x;
+        int y = blockIdx.y * blockDim.y + threadIdx.y;
+        if (x >= width || y >= height) return;
+        ray_idx = y * width + x;
+    }
     TraversalState& state = ray_states[ray_idx];
     
     // Only process active rays
@@ -1368,13 +1377,24 @@ extern "C" void launch_wavefront_traverse(
     int height,
     MacrocellGrid* grid)
 {
-    dim3 block_size(16, 16);
-    dim3 grid_size((width + block_size.x - 1) / block_size.x,
-                   (height + block_size.y - 1) / block_size.y);
-    
-    wf_traverse_kernel<<<grid_size, block_size>>>(
+    // Compact active rays and sort by macrocell Morton code.
+    // This groups spatially nearby rays together so each TC batch
+    // of 16 samples comes from the same 3D neighbourhood.
+    const int* sorted_indices = nullptr;
+    int active_count = 0;
+    ray_coherence::compact_and_sort(ray_states, width * height, sorted_indices, active_count);
+
+    if (active_count == 0) return;
+
+    // Launch 1D over sorted active rays (no wasted threads on inactive pixels)
+    constexpr int BLOCK = 128;
+    dim3 block_1d(BLOCK);
+    dim3 grid_1d((active_count + BLOCK - 1) / BLOCK);
+
+    wf_traverse_kernel<<<grid_1d, block_1d>>>(
         ray_states, sample_coords, sample_ray_indices, sample_count,
-        batch_capacity, width, height, grid
+        batch_capacity, width, height, grid,
+        sorted_indices, active_count
     );
 }
 
@@ -1388,22 +1408,33 @@ extern "C" void launch_wavefront_inr_evaluate(
     int cacheStrategy)
 {
     if (sample_count <= 0) return;
-    
+
     // Determine if tensor cores should be used based on model type
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
-    
+
+    // Sort samples by 3D Morton code so consecutive TC batches of 16 are spatially
+    // coherent — improves L1/L2 hit rate for weight tiles and spatial caches.
+    float4* eval_coords      = sample_coords;
+    int*    eval_ray_indices  = sample_ray_indices;
+    if (use_tc && sample_count > 1) {
+        spatial_sort::sort_samples(
+            sample_coords, sample_ray_indices, sample_count,
+            eval_coords, eval_ray_indices);
+    }
+
     // Step 1: Evaluate ALL samples using WMMA batched sampler into contiguous array
     // Model/cache/seed read from launchParams constant memory inside kernel - no host-device sync
     batched_sampler::launch_batched_inr_evaluate(
-        sample_coords, sample_values, sample_count,
+        eval_coords, sample_values, sample_count,
         cacheStrategy, use_tc
     );
-    
+
     // Step 2: Scatter results from contiguous array to scattered ray_states[ray_idx].sample
+    // Uses sorted ray_indices so sample_values[i] maps to the correct ray.
     dim3 block_size(256);
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
     scatter_values_to_ray_states<<<grid_size, block_size>>>(
-        sample_values, sample_ray_indices, ray_states, sample_count);
+        sample_values, eval_ray_indices, ray_states, sample_count);
 }
 
 extern "C" void launch_wavefront_finalize(
@@ -1831,23 +1862,29 @@ __global__ void mwf_traverse_kernel(
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
-    float* sample_tau,       // Optical depth to each sample point
-    float* sample_majorants, // Majorant at each sample point
+    float* sample_tau,
+    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int width,
     int height,
-    MacrocellGrid* grid_ptr)
+    MacrocellGrid* grid_ptr,
+    const int* sorted_ray_indices,  // non-null → 1D sorted mode
+    int active_ray_count)
 {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-    
-    if (x >= width || y >= height)
-        return;
-    
-    int ray_idx = y * width + x;
+    int ray_idx;
+    if (sorted_ray_indices) {
+        int flat = blockIdx.x * blockDim.x + threadIdx.x;
+        if (flat >= active_ray_count) return;
+        ray_idx = sorted_ray_indices[flat];
+    } else {
+        int x = blockIdx.x * blockDim.x + threadIdx.x;
+        int y = blockIdx.y * blockDim.y + threadIdx.y;
+        if (x >= width || y >= height) return;
+        ray_idx = y * width + x;
+    }
     TraversalState& state = ray_states[ray_idx];
-    
+
     // Only process active rays
     if (!state.active)
         return;
@@ -2178,21 +2215,46 @@ extern "C" void launch_multiwave_traverse(
     float* sample_majorants,
     int* sample_count,
     int batch_capacity,
-    int num_waves,  // Unused - read from launchParams
+    int num_waves,
     int width,
     int height,
     MacrocellGrid* grid)
 {
-    dim3 block_size(16, 16);
-    dim3 grid_size((width + block_size.x - 1) / block_size.x,
-                   (height + block_size.y - 1) / block_size.y);
-    
-    mwf_traverse_kernel<<<grid_size, block_size>>>(
+    // Compact + sort active rays by macrocell Morton code
+    const int* sorted_indices = nullptr;
+    int active_count = 0;
+    ray_coherence::compact_and_sort(ray_states, width * height, sorted_indices, active_count);
+
+    if (active_count == 0) return;
+
+    constexpr int BLOCK = 128;
+    dim3 block_1d(BLOCK);
+    dim3 grid_1d((active_count + BLOCK - 1) / BLOCK);
+
+    mwf_traverse_kernel<<<grid_1d, block_1d>>>(
         ray_states, sample_coords, sample_ray_indices,
         sample_t_values, sample_collision_thresholds,
         sample_tau, sample_majorants, sample_count,
-        batch_capacity, width, height, grid
+        batch_capacity, width, height, grid,
+        sorted_indices, active_count
     );
+}
+
+extern "C" void launch_multiwave_morton_sort(
+    float4* sample_coords,
+    int*    sample_ray_indices,
+    float*  sample_t_values,
+    float*  sample_collision_thresholds,
+    float*  sample_tau,
+    float*  sample_majorants,
+    int     sample_count)
+{
+    if (sample_count <= 1) return;
+    spatial_sort::sort_samples_multiwave(
+        sample_coords, sample_ray_indices,
+        sample_t_values, sample_collision_thresholds,
+        sample_tau, sample_majorants,
+        sample_count);
 }
 
 extern "C" void launch_multiwave_inr_evaluate(
@@ -2203,11 +2265,11 @@ extern "C" void launch_multiwave_inr_evaluate(
     int cacheStrategy)
 {
     if (sample_count <= 0) return;
-    
+
     // Determine if tensor cores should be used based on model type
     // (launchParams.inrModelBatched is checked inside the kernel)
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
-    
+
     // Direct dispatch - all pointers read from launchParams constant memory inside kernel
     launch_mwf_inr_evaluate_dispatch(
         sample_coords, sample_values, sample_count,

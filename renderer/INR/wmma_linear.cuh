@@ -133,8 +133,8 @@ __device__ __forceinline__ void load_weight_tile_fp16(
  * while the copy is in flight.
  * 
  * Each thread issues one 16-byte async copy (8 halfs) for maximum throughput.
- * Caller must __pipeline_commit() after this call and __pipeline_wait_prior(0)
- * before using the data.
+ * Caller must __pipeline_commit() after this call and __pipeline_wait_prior()
+ * before using the data (argument depends on pipeline depth).
  * 
  * @param weights_fp16 Global FP16 weight matrix (pre-converted on upload)
  * @param smem_tile Shared memory FP16 tile destination [WMMA_M × WMMA_K]
@@ -258,36 +258,34 @@ struct WMMALinear {
     __device__ WMMALinear(const half* w, const float* b) : weight(w), bias(b) {}
     
     /**
-     * @brief Forward pass for a batch of samples with cp.async weight prefetching
+     * @brief Forward pass for a batch of samples with 3-stage cp.async pipeline
      * 
      * The warp cooperatively computes the linear transformation using tensor cores.
      * Input and output are in shared memory as FP16.
      * 
-     * Uses double-buffered weight tiles with cp.async to overlap global memory
-     * loads with tensor core computation. While mma_sync executes on the current
-     * weight tile, the next tile is asynchronously loaded via the hardware copy
-     * engine (cp.async on SM 8.0+), hiding memory latency.
+     * Uses triple-buffered weight tiles with a 3-stage cp.async pipeline:
+     * 1 tile being computed + up to 2 tiles in-flight from global memory.
+     * This hides the ~400-800 cycle global memory latency behind ~8-cycle
+     * mma_sync operations far more effectively than a 2-stage pipeline.
      * 
-     * @param smem_input Input batch [WMMA_N, InFeatures] in shared memory (FP16, row-major)
+     * @param smem_input Input batch in tiled col-major format [NUM_K_TILES][WMMA_N][WMMA_K] (FP16).
+     *                   Each k_tile is a contiguous 16x16 col-major block that load_matrix_sync
+     *                   can consume directly, eliminating per-tile transposition overhead.
      * @param smem_output Output batch [WMMA_N, OutFeatures] in shared memory (FP32, row-major)
-     * @param smem_weight_tile_db Double-buffered weight tiles [2 * WMMA_M * WMMA_K] (FP16)
-     * @param smem_input_tile Scratch space for input tile [WMMA_K × WMMA_N] (FP16)
-     * @param smem_wmma_scratch Scratch space for WMMA store [WMMA_M × WMMA_N] (FP32, shared memory required)
+     * @param smem_weight_tile_tb Triple-buffered weight tiles [3 * WMMA_M * WMMA_K] (FP16)
      * @param batch_size Actual number of samples in batch (for boundary handling)
      * @param lane Lane ID within warp [0-31]
      */
     __device__ void forward_batch(
         const half* __restrict__ smem_input,
         float* __restrict__ smem_output,
-        half* __restrict__ smem_weight_tile_db,
-        half* __restrict__ smem_input_tile,
-        float* __restrict__ smem_wmma_scratch,
+        half* __restrict__ smem_weight_tile_tb,
         int batch_size,
         int lane) const
     {
         constexpr int WT_SIZE = WMMA_M * WMMA_K;  // 256 halfs per weight tile buffer
+        constexpr int STAGES = 3;                  // Pipeline depth (triple-buffered)
         
-        // Output is [OutFeatures, BatchSize] but we store it [BatchSize, OutFeatures] row-major
         // Process each output tile row (M dimension = output features)
         #pragma unroll 1
         for (int m_tile = 0; m_tile < NUM_M_TILES; ++m_tile) {
@@ -299,69 +297,68 @@ struct WMMALinear {
             // Initialize accumulator to zero
             fill_fragment(frag_c, 0.0f);
             
-            // Prefetch first weight tile asynchronously into buffer 0
-            async_load_weight_tile_fp16(
-                weight, smem_weight_tile_db, m_tile, 0, InFeatures, lane);
-            __pipeline_commit();
+            // Prologue: fill the pipeline with up to STAGES weight tiles
+            constexpr int PREFETCH_COUNT = STAGES < NUM_K_TILES ? STAGES : NUM_K_TILES;
+            #pragma unroll
+            for (int s = 0; s < PREFETCH_COUNT; ++s) {
+                async_load_weight_tile_fp16(
+                    weight, smem_weight_tile_tb + (s % STAGES) * WT_SIZE,
+                    m_tile, s, InFeatures, lane);
+                __pipeline_commit();
+            }
             
-            // Accumulate over input tiles (K dimension = input features)
-            // cp.async pipeline: while mma_sync executes on buffer[k&1],
-            // we prefetch the next weight tile into buffer[1-(k&1)].
+            // Main loop: 3-stage pipeline keeps up to 2 copies in-flight
+            // while mma_sync executes on the current tile.
             #pragma unroll 1
             for (int k_tile = 0; k_tile < NUM_K_TILES; ++k_tile) {
-                half* cur_wt = smem_weight_tile_db + (k_tile & 1) * WT_SIZE;
-                half* nxt_wt = smem_weight_tile_db + (1 - (k_tile & 1)) * WT_SIZE;
-                
-                // Wait for current weight tile's async copy to complete
-                __pipeline_wait_prior(0);
+                // Drain just enough so tile k_tile is ready.
+                // Steady state (STAGES tiles in pipeline): wait_prior(STAGES-1).
+                // Near the tail, fewer tiles remain so we lower the limit.
+                if (k_tile + (STAGES - 1) < NUM_K_TILES)
+                    __pipeline_wait_prior(STAGES - 1);   // steady: keep 2 in-flight
+                else if (k_tile + 1 < NUM_K_TILES)
+                    __pipeline_wait_prior(1);             // tail: keep 1 in-flight
+                else
+                    __pipeline_wait_prior(0);             // last tile: drain all
                 __syncwarp();
                 
-                // Load input tile synchronously (shared → shared, fast)
-                load_input_tile_transposed(
-                    smem_input, smem_input_tile, k_tile, InFeatures, batch_size, lane);
-                __syncwarp();
+                half* cur_wt = smem_weight_tile_tb + (k_tile % STAGES) * WT_SIZE;
                 
-                // Load WMMA fragments from shared memory into registers
-                load_matrix_sync(frag_a, cur_wt, WMMA_K);          // Row-major [M, K]
-                load_matrix_sync(frag_b, smem_input_tile, WMMA_N); // Col-major [K, N]
+                // Load WMMA fragments directly from pre-tiled shared memory
+                load_matrix_sync(frag_a, cur_wt, WMMA_K);
+                // Input is tiled col-major: tile k at smem_input + k*(K*N), ldB = WMMA_K
+                load_matrix_sync(frag_b, smem_input + k_tile * (WMMA_K * WMMA_N), WMMA_K);
                 
-                // Start async prefetch of next weight tile (overlaps with mma_sync)
-                if (k_tile + 1 < NUM_K_TILES) {
+                // Issue async prefetch for tile k_tile + STAGES into freed buffer.
+                // (k_tile + STAGES) % STAGES == k_tile % STAGES, so we reuse the
+                // buffer we just consumed — safe because load_matrix_sync already
+                // captured the data into register fragments.
+                if (k_tile + STAGES < NUM_K_TILES) {
                     async_load_weight_tile_fp16(
-                        weight, nxt_wt, m_tile, k_tile + 1, InFeatures, lane);
+                        weight,
+                        smem_weight_tile_tb + ((k_tile + STAGES) % STAGES) * WT_SIZE,
+                        m_tile, k_tile + STAGES, InFeatures, lane);
                     __pipeline_commit();
                 }
                 
                 // Tensor core: C[M,N] += A[M,K] @ B[K,N]
-                // Overlaps with the async weight prefetch above
                 mma_sync(frag_c, frag_a, frag_b, frag_c);
             }
             
             __syncwarp();
             
-            // Store result to shared memory scratch (not local memory - WMMA requirement)
-            // WMMA stores C in row-major [M, N] = [output_features, batch_size]
-            store_matrix_sync(smem_wmma_scratch, frag_c, WMMA_N, mem_row_major);
-            
-            __syncwarp();
-            
-            // Transpose from [M, N] to [N, M] and add bias
-            // Each thread handles its share of the transposition
+            // Store directly to output in [batch, features] layout.
+            // Col-major store with stride=OutFeatures places C[m,n] at
+            // smem_output[start_out_row + n*OutFeatures + m], which is
+            // exactly accum[sample_n, feature_start + m].
             int start_out_row = m_tile * WMMA_M;
-            for (int i = lane; i < WMMA_M * WMMA_N; i += 32) {
-                int m = i / WMMA_N;  // Output feature within tile
-                int n = i % WMMA_N;  // Batch index
-                
-                if (n < batch_size) {
-                    // smem_wmma_scratch[m, n] -> smem_output[n, start_out_row + m]
-                    float val = smem_wmma_scratch[m * WMMA_N + n];
-                    val += bias[start_out_row + m];  // Add bias for this output feature
-                    smem_output[n * OutFeatures + start_out_row + m] = val;
-                }
-            }
+            store_matrix_sync(smem_output + start_out_row, frag_c, OutFeatures, mem_col_major);
         }
-        
+
         __syncwarp();
+        // NOTE: Bias is NOT applied here — callers fuse bias into
+        // their activation/conversion pass to avoid a separate read-modify-write
+        // over the full accum buffer.
     }
 };
 
@@ -377,7 +374,7 @@ __device__ __forceinline__ void apply_swish_warp(
 {
     for (int i = lane; i < count; i += 32) {
         float x = data[i];
-        data[i] = x / (1.0f + expf(-x));
+        data[i] = x * __frcp_rn(1.0f + __expf(-x));
     }
 }
 
@@ -426,12 +423,10 @@ struct WMMALinearSwish {
      * 
      * Output is converted back to FP16 for chaining to next layer.
      * 
-     * @param smem_input FP16 input [WMMA_N, InFeatures]
+     * @param smem_input FP16 input in tiled col-major [NUM_K_TILES][WMMA_N][WMMA_K]
      * @param smem_output_fp32 FP32 output scratch [WMMA_N, OutFeatures]
      * @param smem_output_fp16 FP16 output for next layer [WMMA_N, OutFeatures]
-     * @param smem_weight_tile Double-buffered weight tile scratch [2 * WMMA_M × WMMA_K]
-     * @param smem_input_tile Input tile scratch [WMMA_K × WMMA_N]
-     * @param smem_wmma_scratch WMMA store scratch [WMMA_M × WMMA_N] (shared memory required)
+     * @param smem_weight_tile Triple-buffered weight tile scratch [3 * WMMA_M x WMMA_K]
      * @param batch_size Actual batch size
      * @param lane Warp lane ID
      */
@@ -440,13 +435,11 @@ struct WMMALinearSwish {
         float* __restrict__ smem_output_fp32,
         half* __restrict__ smem_output_fp16,
         half* __restrict__ smem_weight_tile,
-        half* __restrict__ smem_input_tile,
-        float* __restrict__ smem_wmma_scratch,
         int batch_size,
         int lane) const
     {
         // Linear transformation via tensor cores
-        linear.forward_batch(smem_input, smem_output_fp32, smem_weight_tile, smem_input_tile, smem_wmma_scratch, batch_size, lane);
+        linear.forward_batch(smem_input, smem_output_fp32, smem_weight_tile, batch_size, lane);
         
         __syncwarp();
         
