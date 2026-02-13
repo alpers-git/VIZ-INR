@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(viewer LANGUAGES CXX CUDA)
+project(viewer LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,8 +32,11 @@ if(MSVC)
     string(REPLACE "/Gm" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
 endif()
 
-# 4. Keep separable compilation OFF - it adds linking overhead
-set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)
+# 4. Separable compilation ON — required so renderer.cu, renderer_tc.cu,
+#    renderer_sort.cu, renderer_wavefront.cu, renderer_multiwave.cu, and
+#    renderer_std.cu share the __constant__ LaunchParameters launchParams
+#    symbol via nvlink.
+set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 
 # 5. -lineinfo only for Debug / RelWithDebInfo — adds symbol work in every build
 if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR NOT CMAKE_BUILD_TYPE)
@@ -98,6 +101,11 @@ add_executable(viewer
     INR/inr.cu
     renderer.cpp
     renderer.cu
+    renderer_tc.cu
+    renderer_sort.cu
+    renderer_wavefront.cu
+    renderer_multiwave.cu
+    renderer_std.cu
     renderer_factory.cu
     macrocellGrid.cu
     wavefrontTracker.cu
@@ -115,8 +123,12 @@ target_link_libraries(viewer PRIVATE
     opengl32
 )
 
+# Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
+option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spatial sorting" OFF)
+
 target_compile_definitions(viewer PRIVATE
-    -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
+    -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
+    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
 
 # Set CUDA-specific compile options for viewer
 set_target_properties(viewer PROPERTIES

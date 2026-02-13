@@ -1,0 +1,893 @@
+/**
+ * @file renderer_wavefront.cu
+ * @brief Wavefront traversal, finalize, shadow, and cache-clear kernels.
+ *
+ * Split from renderer.cu to enable parallel compilation.  These kernels do NOT
+ * require the heavy WMMA / tensor-core headers, significantly reducing compile
+ * time for this translation unit.
+ *
+ * Requires CUDA_SEPARABLE_COMPILATION ON (set in CMakeLists.txt).
+ */
+
+#include <cuda_runtime.h>
+#include "rt_utils.cuh"
+#include "mathHelpers.h"
+#include "transferFunction.h"
+#include "launchParameters.h"
+#include "INR/fcnn_model.cuh"
+#include "macrocellGrid.cuh"
+#include "dda.h"
+#include "wavefrontTracker.cuh"
+
+// launchParams is DEFINED in renderer.cu — declare extern here.
+extern __constant__ LaunchParameters launchParams;
+
+// Include headers that require launchParams to be declared/defined first.
+#include "renderer_device_helpers.cuh"
+#include "ray_coherence.cuh"  // uses morton_utils.cuh (lightweight, no CUB kernels)
+
+//=============================================================================
+// Wavefront DELTA TRACKING KERNELS
+//=============================================================================
+
+/**
+ * @brief Stage 0: Initialize ray states for all pixels
+ */
+__global__ void wf_init_rays_kernel(
+    TraversalState* ray_states,
+    int* active_ray_count,
+    int width,
+    int height,
+    MacrocellGrid* grid_ptr)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= width || y >= height)
+        return;
+
+    int ray_idx = y * width + x;
+
+    // Initialize RNG seed
+    unsigned int seed = launchParams.rngSeed ^ launchParams.frameID ^ (x * 73856093u) ^ (y * 19349663u);
+
+    // Generate camera ray with jitter
+    float2 jitter = make_float2(randf(seed), randf(seed));
+    Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y), make_uint2(width, height), jitter);
+
+    float t_light = 0.0f;
+    bool light_hit = launchParams.enablePointLight &&
+                     intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
+    if (light_hit) {
+        ray.range.y = t_light;
+    }
+
+    // Intersect with volume bounds
+    float t_near, t_far;
+    bool hit = intersect_box(ray, launchParams.inrBounds->min, launchParams.inrBounds->max, t_near, t_far);
+
+    if (!hit || !grid_ptr || !grid_ptr->d_majorants_texture) {
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
+        return;
+    }
+
+    t_near = fmaxf(t_near, 0.0f);
+    if (light_hit) {
+        t_far = fminf(t_far, t_light);
+        if (t_far <= t_near) {
+            TraversalState state(ray, seed);
+            state.light_hit = light_hit;
+            ray_states[ray_idx] = state;
+            return;
+        }
+    }
+    ray.range = make_float2(t_near, t_far);
+    // printf("Ray [%d, %d]: t_near = %f, t_far = %f, light_hit = %d\n", x, y, t_near, t_far, light_hit);
+
+    // Cache grid information
+    const MacrocellGrid& grid = *grid_ptr;
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+
+    // Compute grid direction
+    float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+
+    if (grid_dir_length <= 1e-8f) {
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
+        return;
+    }
+
+    float3 grid_direction = grid_dir_unnormalized * (1.0f / grid_dir_length);
+
+    // Setup DDA traversal
+    float3 world_start = ray.origin + t_near * ray.direction;
+    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
+    float t_max_grid = (t_far - t_near) * grid_dir_length;
+
+    // Initialize DDA state
+    dda::DDAState dda_state;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
+        TraversalState state(ray, seed);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
+        return;
+    }
+
+    // Ray is valid and active - use full constructor
+    {
+        TraversalState state(ray, seed, dda_state);
+        state.light_hit = light_hit;
+        ray_states[ray_idx] = state;
+    }
+}
+
+__global__ void wf_traverse_kernel(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    int* sample_count,
+    int batch_capacity,
+    int width,
+    int height,
+    MacrocellGrid* grid_ptr,
+    const int* sorted_ray_indices,  // non-null -> 1D sorted mode
+    int active_ray_count)           // used in sorted mode
+{
+    int ray_idx;
+    if (sorted_ray_indices) {
+        // 1D sorted mode: each thread processes one active ray in Morton order
+        int flat = blockIdx.x * blockDim.x + threadIdx.x;
+        if (flat >= active_ray_count) return;
+        ray_idx = sorted_ray_indices[flat];
+    } else {
+        // Original 2D pixel-grid mode
+        int x = blockIdx.x * blockDim.x + threadIdx.x;
+        int y = blockIdx.y * blockDim.y + threadIdx.y;
+        if (x >= width || y >= height) return;
+        ray_idx = y * width + x;
+    }
+    TraversalState& state = ray_states[ray_idx];
+
+    // Only process active rays
+    if (!state.active)
+        return;
+
+    if (!grid_ptr)
+        return;
+
+    const MacrocellGrid& grid = *grid_ptr;
+    const float dt = launchParams.dt;
+    const float timeStep = launchParams.timeStep;
+
+    // Compute coordinate conversion factors from grid
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+
+    // Compute grid direction and length for this ray
+    float3 grid_dir_unnormalized = state.ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+    float inv_grid_dir_length = 1.0f / grid_dir_length;
+    float3 grid_direction = grid_dir_unnormalized * inv_grid_dir_length;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+
+    // Check if we have a pending sample to process (collision test)
+    if (!isnan(state.sample)) {
+        float scalar = state.sample;
+
+        // Update macrocell min/max statistics
+        if (grid_ptr->d_minmax) {
+            int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
+            float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
+            grid_ptr->d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
+        }
+
+        // Apply transfer function for collision test
+        float4 sample_color = applyTransferFunction(scalar);
+
+        // Collision test using pre-generated random value
+        float majorant = grid_ptr->getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
+        const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+
+        if (state.collision_threshold < sample_color.w * inv_majorant) {
+            // Hit! sample holds the value for TF lookup in finalize
+            state.active = false;
+            return;
+        }
+        // No hit - clear sample and continue traversal
+        state.sample = nanf("");
+    }
+
+    // Capture variables for lambda
+    const float range_x = state.ray.range.x;
+    const float range_y = state.ray.range.y;
+    const float3 ray_origin = state.ray.origin;
+    const float3 ray_direction = state.ray.direction;
+    unsigned int& seed = state.seed;
+    int steps = 0;
+    constexpr int MAX_STEPS_PER_LAUNCH = 64;
+    bool need_sample = false;
+    float3 sample_world_pos;
+
+    // Lambda for delta tracking within each macrocell - explicit captures for compiler optimization
+    auto process_cell = [&seed, &state, &steps, &need_sample, &sample_world_pos, &grid,
+                         sample_coords, sample_ray_indices, sample_count,
+                         dt, grid_dir_length, inv_grid_dir_length,
+                         range_x, range_y, ray_origin, ray_direction,
+                         timeStep, ray_idx, batch_capacity]
+                        (int3 cellIdx, float& t_grid, float cell_t1) -> dda::TraverseAction {
+        constexpr int MAX_STEPS_PER_LAUNCH = 64;
+        // Get majorant for current cell
+        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
+
+        // Skip empty cells
+        if (majorant < 1e-6f) {
+            return dda::TraverseAction::CONTINUE;
+        }
+
+        const float inv_majorant = 1.0f / majorant;
+
+        // Delta tracking loop within this cell
+        while (t_grid < cell_t1) {
+            if (++steps > MAX_STEPS_PER_LAUNCH) {
+                return dda::TraverseAction::PAUSE;  // Yield to prevent timeout
+            }
+
+            // Sample exponential distance
+            float u = randf(seed);
+            float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
+            t_grid += step_grid;
+
+            // Check if we crossed cell boundary
+            if (t_grid >= cell_t1)
+                break;
+
+            // Compute world t and check overall volume range
+            float t_world = range_x + t_grid * inv_grid_dir_length;
+            if (t_world >= range_y) {
+                return dda::TraverseAction::STOP;  // Exited volume
+            }
+
+            // Compute world position for INR sample
+            sample_world_pos = ray_origin + t_world * ray_direction;
+
+            // Pre-generate the collision test random number
+            state.collision_threshold = randf(seed);
+
+            // Atomically allocate a slot in the sample buffer
+            int sample_idx = atomicAdd(sample_count, 1);
+
+            if (sample_idx < batch_capacity) {
+                // Store sample request
+                sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
+                sample_ray_indices[sample_idx] = ray_idx;
+                need_sample = true;
+                return dda::TraverseAction::PAUSE;  // Wait for INR evaluation
+            } else {
+                // Buffer overflow - revert and retry next iteration
+                t_grid -= step_grid;
+                atomicSub(sample_count, 1);
+                return dda::TraverseAction::PAUSE;
+            }
+        }
+
+        return dda::TraverseAction::CONTINUE;  // Move to next cell
+    };
+
+    // Run resumable DDA traversal
+    dda::TraverseAction result = dda::dda3(
+        state.dda, state.t_grid, grid_direction, gridSize, process_cell
+    );
+
+    // Handle traversal result
+    if (result == dda::TraverseAction::STOP && !need_sample) {
+        state.active = false;  // Ray exited grid without hit
+    }
+    // PAUSE means we're waiting for INR eval or yielded for timeout prevention
+}
+
+//=============================================================================
+// UNIFIED FINALIZE KERNEL
+//=============================================================================
+
+/**
+ * @brief Finalize mode for pixel output
+ *
+ * SINGLE_HIT: Use state.sample if set, else background (wavefront tracker)
+ * MIS_WEIGHTED: Use MIS-weighted accumulation, fallback to best_hit (multi-wavefront)
+ */
+enum class FinalizeMode {
+    SINGLE_HIT,     // Single sample hit detection
+    MIS_WEIGHTED    // MIS-weighted multi-sample accumulation
+};
+
+/**
+ * @brief Unified finalize kernel (compile-time mode dispatch)
+ *
+ * This kernel writes the final pixel color to the framebuffer.
+ * For SINGLE_HIT mode: uses state.sample (hit) or background (miss)
+ * For MIS_WEIGHTED mode: uses MIS-weighted average of all hits
+ */
+template<FinalizeMode Mode>
+__global__ void unified_finalize_kernel(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= width || y >= height)
+        return;
+
+    int ray_idx = y * width + x;
+    const TraversalState& state = ray_states[ray_idx];
+
+    // Composite volume color over background
+    float3 bgColor = launchParams.backgroundColor;
+    float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float4 finalColor;
+
+    if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
+        // Single-sample mode: check for hit in state.sample
+        if (!isnan(state.sample)) {
+            float4 hit_color = applyTransferFunction(state.sample);
+            hit_color.w = 1.0f;
+            finalColor = over(hit_color, bg);
+        } else {
+            finalColor = (launchParams.enablePointLight && state.light_hit)
+                ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+                : bg;
+        }
+    } else {
+        // MIS-weighted mode: use accumulated weighted colors in RGB space
+        if (state.mis_weight_sum > 1e-10f) {
+            // Compute normalized weighted average color: sum(w_i * c_i) / sum(w_i)
+            float inv_weight = 1.0f / state.mis_weight_sum;
+            float4 hit_color = make_float4(
+                state.mis_weighted_color.x * inv_weight,
+                state.mis_weighted_color.y * inv_weight,
+                state.mis_weighted_color.z * inv_weight,
+                1.0f
+            );
+            finalColor = over(hit_color, bg);
+        } else if (!isnan(state.best_hit_value)) {
+            // Fallback to closest hit if MIS weights degenerate
+            float4 hit_color = applyTransferFunction(state.best_hit_value);
+            hit_color.w = 1.0f;
+            finalColor = over(hit_color, bg);
+        } else {
+            finalColor = (launchParams.enablePointLight && state.light_hit)
+                ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+                : bg;
+        }
+    }
+
+    // Apply accumulation blending if enabled (shared logic)
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+        int accum_idx = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+
+        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+        int accum_idx = y * width + x;
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
+
+// Explicit instantiation for unified finalize kernel
+template __global__ void unified_finalize_kernel<FinalizeMode::SINGLE_HIT>(unsigned char*, TraversalState*, int, int);
+template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(unsigned char*, TraversalState*, int, int);
+
+//=============================================================================
+// WAVEFRONT KERNEL LAUNCHERS
+//=============================================================================
+
+extern "C" void launch_wavefront_init_rays(
+    TraversalState* ray_states,
+    int* active_ray_count,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    wf_init_rays_kernel<<<grid_size, block_size>>>(
+        ray_states, active_ray_count, width, height, grid
+    );
+}
+
+extern "C" void launch_wavefront_traverse(
+    TraversalState* ray_states,
+    float4* sample_coords,
+    int* sample_ray_indices,
+    int* sample_count,
+    int batch_capacity,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    // Compact active rays and sort by macrocell Morton code.
+    // This groups spatially nearby rays together so each TC batch
+    // of 16 samples comes from the same 3D neighbourhood.
+    const int* sorted_indices = nullptr;
+    int active_count = 0;
+    ray_coherence::compact_and_sort(ray_states, width * height, sorted_indices, active_count);
+
+    if (active_count == 0) return;
+
+    // Launch 1D over sorted active rays (no wasted threads on inactive pixels)
+    constexpr int BLOCK = 128;
+    dim3 block_1d(BLOCK);
+    dim3 grid_1d((active_count + BLOCK - 1) / BLOCK);
+
+    wf_traverse_kernel<<<grid_1d, block_1d>>>(
+        ray_states, sample_coords, sample_ray_indices, sample_count,
+        batch_capacity, width, height, grid,
+        sorted_indices, active_count
+    );
+}
+
+extern "C" void launch_wavefront_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    unified_finalize_kernel<FinalizeMode::SINGLE_HIT><<<grid_size, block_size>>>(
+        framebuffer, ray_states, width, height
+    );
+}
+
+//=============================================================================
+// MULTI-WAVEFRONT INIT / FINALIZE LAUNCHERS (shared kernels)
+//=============================================================================
+
+extern "C" void launch_multiwave_init_rays(
+    TraversalState* ray_states,
+    int* active_ray_count,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    wf_init_rays_kernel<<<grid_size, block_size>>>(
+        ray_states, active_ray_count, width, height, grid
+    );
+}
+
+extern "C" void launch_multiwave_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    // Use unified finalize kernel with MIS_WEIGHTED mode
+    unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
+        framebuffer, ray_states, width, height
+    );
+}
+
+//=============================================================================
+// WAVEFRONT SHADOW RAY KERNELS
+//=============================================================================
+
+/**
+ * @brief Shadow init mode - determines how primary color is computed
+ *
+ * SINGLE_HIT: Primary color from state.sample via transfer function (wavefront tracker)
+ * MIS_WEIGHTED: Primary color from MIS-weighted accumulation (multi-wavefront tracker)
+ */
+enum class ShadowInitMode {
+    SINGLE_HIT,
+    MIS_WEIGHTED
+};
+
+/**
+ * @brief Initialize shadow rays from primary hit points
+ *
+ * For each pixel that had a primary hit:
+ * 1. Computes and stores the primary color (mode-dependent)
+ * 2. Constructs a shadow ray from hit point toward the point light
+ * 3. Initializes DDA traversal for the shadow ray
+ * 4. Marks the ray as active for shadow traversal
+ *
+ * For pixels without hits, stores had_primary_hit=false and active=false.
+ * The existing wf_traverse_kernel + INR evaluate loop is reused for shadow rays.
+ */
+template<ShadowInitMode Mode>
+__global__ void wf_shadow_init_kernel(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid_ptr)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= width || y >= height)
+        return;
+
+    int ray_idx = y * width + x;
+    TraversalState& state = ray_states[ray_idx];
+
+    // Compute primary color based on mode
+    float4 primary_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool had_hit = false;
+    float hitT = 0.0f;
+
+    if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
+        // Single-sample wavefront: color from state.sample
+        if (!isnan(state.sample)) {
+            primary_color = applyTransferFunction(state.sample);
+            primary_color.w = 1.0f;
+            had_hit = true;
+            // Reconstruct hitT: for single wavefront, the traverse kernel
+            // stores the world-space t in the collision test path.
+            // We need hitT from the ray. The sample position can be reconstructed
+            // from the DDA state, but it's simpler to use the accumulated grid t.
+            // Actually, for wavefront tracker the hit distance isn't directly stored.
+            // We compute it from the DDA state: t_world = range.x + t_grid * world_per_grid
+            float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
+            float3 world_to_grid_scale = make_float3(
+                float(grid_ptr->dims.x) / world_bounds_size.x,
+                float(grid_ptr->dims.y) / world_bounds_size.y,
+                float(grid_ptr->dims.z) / world_bounds_size.z
+            );
+            float3 grid_dir = state.ray.direction * world_to_grid_scale;
+            float grid_dir_length = length_f3(grid_dir);
+            if (grid_dir_length > 1e-8f) {
+                hitT = state.ray.range.x + state.t_grid / grid_dir_length;
+            }
+        }
+    } else {
+        // MIS-weighted multi-wavefront: color from weighted accumulation
+        if (state.mis_weight_sum > 1e-10f) {
+            float inv_weight = 1.0f / state.mis_weight_sum;
+            primary_color = make_float4(
+                state.mis_weighted_color.x * inv_weight,
+                state.mis_weighted_color.y * inv_weight,
+                state.mis_weighted_color.z * inv_weight,
+                1.0f
+            );
+            had_hit = true;
+            hitT = state.best_hit_t;
+        } else if (!isnan(state.best_hit_value)) {
+            primary_color = applyTransferFunction(state.best_hit_value);
+            primary_color.w = 1.0f;
+            had_hit = true;
+            hitT = state.best_hit_t;
+        }
+    }
+
+    // Store primary results
+    state.had_primary_hit = had_hit;
+    state.primary_color = primary_color;
+    state.primary_hitT = hitT;
+
+    // Setup shadow ray if we had a primary hit and point light is enabled
+    if (!had_hit || !launchParams.enablePointLight || !grid_ptr) {
+        state.active = false;
+        return;
+    }
+
+    // Construct shadow ray: from hit point toward the light
+    float3 hit_point = state.ray.origin + hitT * state.ray.direction;
+    float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
+
+    Ray shadow_ray;
+    shadow_ray.origin = hit_point;
+    shadow_ray.direction = light_dir;
+
+    // Intersect shadow ray with volume bounds
+    float t_near, t_far;
+    bool box_hit = intersect_box(shadow_ray,
+        launchParams.inrBounds->min, launchParams.inrBounds->max,
+        t_near, t_far);
+
+    if (!box_hit) {
+        state.active = false;
+        return;
+    }
+
+    t_near = fmaxf(t_near, 0.0f);
+    shadow_ray.range = make_float2(t_near, t_far);
+
+    // Setup DDA for shadow ray
+    const MacrocellGrid& grid = *grid_ptr;
+    float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
+    float3 world_to_grid_scale = make_float3(
+        float(grid.dims.x) / world_bounds_size.x,
+        float(grid.dims.y) / world_bounds_size.y,
+        float(grid.dims.z) / world_bounds_size.z
+    );
+
+    float3 grid_dir_unnormalized = shadow_ray.direction * world_to_grid_scale;
+    float grid_dir_length = length_f3(grid_dir_unnormalized);
+
+    if (grid_dir_length <= 1e-8f) {
+        state.active = false;
+        return;
+    }
+
+    float3 grid_direction = grid_dir_unnormalized * (1.0f / grid_dir_length);
+    float3 world_start = shadow_ray.origin + t_near * shadow_ray.direction;
+    float3 grid_start = (world_start - grid.bounds.min) * world_to_grid_scale;
+    float t_max_grid = (t_far - t_near) * grid_dir_length;
+
+    dda::DDAState dda_state;
+    dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
+    if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
+        state.active = false;
+        return;
+    }
+
+    // Reinitialize traversal state for shadow ray
+    state.ray = shadow_ray;
+    state.dda = dda_state;
+    state.t_grid = 0.0f;
+    state.active = true;
+    state.sample = nanf("");
+    state.collision_threshold = 0.0f;
+}
+
+// Explicit template instantiation for shadow init kernel
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT>(TraversalState*, int, int, MacrocellGrid*);
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED>(TraversalState*, int, int, MacrocellGrid*);
+
+/**
+ * @brief Shadow finalize kernel - applies shadow shading and writes to framebuffer
+ *
+ * Uses the same shading calculation as the non-wavefront delta tracker:
+ * If shadow ray hit: darken primary color by light intensity factor
+ * If no shadow hit: keep primary color as-is
+ *
+ * Applies accumulation blending if enabled.
+ */
+__global__ void wf_shadow_finalize_kernel(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x >= width || y >= height)
+        return;
+
+    int ray_idx = y * width + x;
+    const TraversalState& state = ray_states[ray_idx];
+
+    float3 bgColor = launchParams.backgroundColor;
+    float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float4 finalColor;
+
+    if (state.had_primary_hit) {
+        float4 color = state.primary_color;
+
+        // Check if shadow ray found a hit (same as delta tracker shading)
+        // Shadow hit is indicated by a non-NaN sample value after shadow traversal
+        bool shadow_hit = !isnan(state.sample);
+
+        calculateAttenuation(color, shadow_hit);
+
+        finalColor = color;
+    } else {
+        finalColor = (launchParams.enablePointLight && state.light_hit)
+            ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
+            : bg;
+    }
+
+    // Apply accumulation blending if enabled
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+        int accum_idx = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+
+        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+        int accum_idx = y * width + x;
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
+
+//=============================================================================
+// SHADOW KERNEL LAUNCHERS
+//=============================================================================
+
+extern "C" void launch_wavefront_shadow_init_single(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT><<<grid_size, block_size>>>(
+        ray_states, width, height, grid
+    );
+}
+
+extern "C" void launch_wavefront_shadow_init_mis(
+    TraversalState* ray_states,
+    int width,
+    int height,
+    MacrocellGrid* grid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
+        ray_states, width, height, grid
+    );
+}
+
+extern "C" void launch_wavefront_shadow_finalize(
+    unsigned char* framebuffer,
+    TraversalState* ray_states,
+    int width,
+    int height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    wf_shadow_finalize_kernel<<<grid_size, block_size>>>(
+        framebuffer, ray_states, width, height
+    );
+}
+
+//=============================================================================
+// LAZY CACHE CLEAR KERNEL
+//=============================================================================
+
+__global__ void clear_lazy_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+
+    // Write NaN to indicate uninitialized/invalid cache entry
+    float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
+    surf3Dwrite(nan_val, cache, x * sizeof(float), y, z);
+}
+
+extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t cache, uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+
+    clear_lazy_cache_kernel<<<grid_size, block_size>>>(cache, dims);
+    // Note: No cudaDeviceSynchronize() - let it run async
+}
+
+//=============================================================================
+// TEMPORAL CACHE CLEAR KERNEL (float2: value, time)
+//=============================================================================
+
+__global__ void clear_temporal_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+
+    float nan_val = __int_as_float(0x7FC00000);  // Quiet NaN
+    float2 init_val = make_float2(nan_val, 0.0f);
+    surf3Dwrite(init_val, cache, x * sizeof(float2), y, z);
+}
+
+extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+
+    clear_temporal_cache_kernel<<<grid_size, block_size>>>(cache, dims);
+}
+
+//=============================================================================
+// ACCUMULATION CACHE CLEAR KERNEL (float + uint: sum, count)
+//=============================================================================
+
+__global__ void clear_accumulation_cache_kernel(
+    cudaSurfaceObject_t value_cache,
+    cudaSurfaceObject_t counter_cache,
+    uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+
+    // Reset value to 0.0f and counter to 0u
+    surf3Dwrite(0.0f, value_cache, x * sizeof(float), y, z);
+    surf3Dwrite(0u, counter_cache, x * sizeof(unsigned int), y, z);
+}
+
+extern "C" void launch_clear_accumulation_cache(
+    cudaSurfaceObject_t value_cache,
+    cudaSurfaceObject_t counter_cache,
+    uint3 dims)
+{
+    // Use 8x8x8 thread blocks for good occupancy on 3D grids
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+
+    clear_accumulation_cache_kernel<<<grid_size, block_size>>>(value_cache, counter_cache, dims);
+}

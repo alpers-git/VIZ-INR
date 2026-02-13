@@ -290,6 +290,40 @@ __device__ __forceinline__ void cache_update(
 }
 
 // ============================================================================
+// NON-INLINED EVALUATION WRAPPERS
+// ============================================================================
+
+/**
+ * @brief Non-inlined wrapper around the full WMMA evaluation pipeline.
+ *
+ * Marked __noinline__ so ptxas compiles the heavy WMMA code ONCE and all
+ * 4 cache-strategy kernel variants share the same compiled function.
+ * Without this, the full 5-layer WMMA pipeline is duplicated 4 times in PTX,
+ * multiplying ptxas optimization time by 4.
+ *
+ * Correctness: all 32 warp lanes always call this together (no divergence at
+ * the call site in sample_batch_warp), so __syncwarp / WMMA convergence is preserved.
+ */
+__device__ __noinline__ static void do_evaluate_batch(
+    const FCNNModelDeviceBatched* __restrict__ model,
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    TCSharedMemory& tc_smem,
+    int batch_size,
+    int lane)
+{
+    model->evaluate_batch(coords, values, tc_smem, batch_size, lane);
+}
+
+/// Non-inlined wrapper for the scalar fallback path (same reasoning: 4 duplicates → 1).
+__device__ __noinline__ static float do_evaluate_scalar(
+    const FCNNModelDevice* __restrict__ model,
+    float4 coord)
+{
+    return model->evaluate(coord);
+}
+
+// ============================================================================
 // BATCHED SAMPLE FUNCTION (Warp-Cooperative)
 // ============================================================================
 
@@ -379,7 +413,8 @@ __device__ void sample_batch_warp(
     // Step 5: Batch-evaluate misses using tensor cores
     // -------------------------------------------------------------------------
     // Only evaluate if we have misses (always true here since we checked above)
-    model->evaluate_batch(
+    do_evaluate_batch(
+        model,
         workspace.miss_coords,
         workspace.miss_values,
         workspace.tc_smem,
@@ -438,7 +473,7 @@ __device__ void sample_batch_scalar(
         if (cache_hit) {
             values[lane] = cached_value;
         } else {
-            float evaluated = model->evaluate(coord);
+            float evaluated = do_evaluate_scalar(model, coord);
             values[lane] = evaluated;
             cache_update(CacheTagType{}, coord, evaluated, cache_ptr);
         }
@@ -446,179 +481,106 @@ __device__ void sample_batch_scalar(
 }
 
 // ============================================================================
-// UNIFIED BATCH EVALUATION KERNEL
+// UNIFIED BATCH EVALUATION KERNEL (single instantiation, runtime cache dispatch)
 // ============================================================================
 
 /**
  * @brief Unified batched INR evaluation kernel
- * 
- * Processes all samples using warp-cooperative batching with cache integration.
- * Supports both tensor core (batched model) and scalar (per-thread) paths.
- * 
- * Reads model and cache pointers directly from launchParams constant memory.
- * NO host-device synchronization or memory copies required.
- * 
- * @tparam Cache Compile-time cache strategy
- * @tparam UseTensorCores Whether to use tensor core path
+ *
+ * Single kernel entry point — cache strategy is dispatched at runtime via
+ * a switch on the uniform cache_strategy argument.  This reduces cicc/ptxas
+ * work from 4 kernel instantiations to 1, cutting compile time ~3–4×.
+ *
+ * TC vs scalar is also resolved at runtime by checking
+ * launchParams.inrModelBatched (L1-cached constant memory, uniform read).
+ *
+ * The WMMA heavy-lifting is behind __noinline__ do_evaluate_batch (compiled
+ * once), so the 4 switch arms only duplicate the lightweight cache glue.
  */
-template<CacheStrategy Cache, bool UseTensorCores>
 __global__ void batched_inr_evaluate_kernel(
     const float4* __restrict__ sample_coords,
     float* __restrict__ sample_values,
-    int sample_count)
+    int sample_count,
+    int cache_strategy)
 {
-    using CacheTagType = CacheTag<Cache>;
-    
-    // Read pointers directly from constant memory - no host-device sync!
-    void* model_ptr = UseTensorCores 
-        ? launchParams.inrModelBatched 
-        : launchParams.inrModel;
-        
-    // Get cache pointer based on compile-time cache strategy
+    // Runtime TC check — constant memory, uniform across warp
+    const bool use_tc = (launchParams.inrModelBatched != nullptr);
+
+    // Runtime cache pointer selection (uniform across grid)
     void* cache_ptr = nullptr;
-    if constexpr (Cache == CacheStrategy::LAZY) {
-        cache_ptr = launchParams.surfaceCache;
-    } else if constexpr (Cache == CacheStrategy::TSS) {
-        cache_ptr = launchParams.temporalCache;
-    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
-        cache_ptr = launchParams.accumulationCache;
+    switch (cache_strategy) {
+        case 1: cache_ptr = launchParams.surfaceCache; break;
+        case 2: cache_ptr = launchParams.temporalCache; break;
+        case 3: cache_ptr = launchParams.accumulationCache; break;
     }
-    
+
     // Base seed from launch params
     unsigned int base_seed = launchParams.rngSeed ^ launchParams.frameID;
-    
+
     // Shared memory for warp workspaces
     extern __shared__ char shared_mem[];
-    
+
     int warp_id = threadIdx.x / WARP_SIZE;
     int lane = threadIdx.x % WARP_SIZE;
     int warps_per_block = blockDim.x / WARP_SIZE;
-    
+
     // Calculate which batch this warp processes
     int warp_global_id = blockIdx.x * warps_per_block + warp_id;
     int batch_start = warp_global_id * TC_BATCH_SIZE;
-    
+
     if (batch_start >= sample_count) return;
-    
+
     int batch_size = min(TC_BATCH_SIZE, sample_count - batch_start);
-    
+
     // Generate per-warp seed for stochastic strategies
     unsigned int warp_seed = base_seed ^ (warp_global_id * 0x85EBCA6Bu);
-    
-    if constexpr (UseTensorCores) {
+
+    const float4* batch_coords = sample_coords + batch_start;
+    float* batch_values = sample_values + batch_start;
+
+    if (use_tc) {
         // Tensor core path with batched evaluation
         BatchEvalWorkspace* workspace = reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
-        const FCNNModelDeviceBatched* model = reinterpret_cast<const FCNNModelDeviceBatched*>(model_ptr);
-        
-        sample_batch_warp<CacheTagType>(
-            sample_coords + batch_start,
-            sample_values + batch_start,
-            batch_size,
-            model,
-            cache_ptr,
-            *workspace,
-            lane,
-            warp_seed
-        );
+        const FCNNModelDeviceBatched* model =
+            reinterpret_cast<const FCNNModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        // Runtime cache dispatch — cache_strategy is a kernel arg (uniform),
+        // so the switch causes zero warp divergence.
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
     } else {
         // Scalar fallback path
-        const FCNNModelDevice* model = reinterpret_cast<const FCNNModelDevice*>(model_ptr);
-        
-        sample_batch_scalar<CacheTagType>(
-            sample_coords + batch_start,
-            sample_values + batch_start,
-            batch_size,
-            model,
-            cache_ptr,
-            lane,
-            warp_seed
-        );
+        const FCNNModelDevice* model =
+            reinterpret_cast<const FCNNModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
     }
 }
 
 // ============================================================================
-// KERNEL LAUNCHER FUNCTION POINTER TYPE
+// HOST LAUNCHER
 // ============================================================================
-
-using BatchedKernelLauncher = void(*)(
-    const float4*,  // sample_coords
-    float*,         // sample_values
-    int,            // sample_count
-    dim3,           // grid
-    dim3,           // block
-    size_t          // shared_mem_size
-);
-
-/**
- * @brief Template kernel launcher helper
- * 
- * Model/cache/seed read from launchParams constant memory inside kernel.
- */
-template<CacheStrategy Cache, bool UseTensorCores>
-__host__ void launch_batched_kernel_impl(
-    const float4* sample_coords,
-    float* sample_values,
-    int sample_count,
-    dim3 grid,
-    dim3 block,
-    size_t shared_mem_size)
-{
-    auto kernel = batched_inr_evaluate_kernel<Cache, UseTensorCores>;
-    
-    // Opt-in to extended shared memory if needed (>48KB requires cudaFuncSetAttribute)
-    if (shared_mem_size > 48u * 1024u) {
-        cudaFuncSetAttribute(kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(shared_mem_size));
-    }
-    
-    kernel<<<grid, block, shared_mem_size>>>(
-        sample_coords, sample_values, sample_count);
-}
-
-// ============================================================================
-// DISPATCH TABLE
-// ============================================================================
-
-namespace dispatch_table {
-
-/**
- * @brief Static dispatch table for batched kernels
- * 
- * Indexed by [cache_strategy][use_tc] for O(1) branchless lookup
- * Table layout: [4 cache strategies][2 model types (scalar, TC)]
- */
-constexpr BatchedKernelLauncher launchers[4][2] = {
-    // NONE
-    { launch_batched_kernel_impl<CacheStrategy::NONE, false>,
-      launch_batched_kernel_impl<CacheStrategy::NONE, true> },
-    // LAZY  
-    { launch_batched_kernel_impl<CacheStrategy::LAZY, false>,
-      launch_batched_kernel_impl<CacheStrategy::LAZY, true> },
-    // TSS
-    { launch_batched_kernel_impl<CacheStrategy::TSS, false>,
-      launch_batched_kernel_impl<CacheStrategy::TSS, true> },
-    // ACCUMULATION
-    { launch_batched_kernel_impl<CacheStrategy::ACCUMULATION, false>,
-      launch_batched_kernel_impl<CacheStrategy::ACCUMULATION, true> }
-};
-
-} // namespace dispatch_table
 
 /**
  * @brief Unified launcher for batched INR evaluation
- * 
- * Dispatches to correct kernel based on cache strategy and model type.
- * No runtime branching - uses table lookup.
- * 
- * Model, cache, and seed pointers are read from launchParams constant memory
- * INSIDE the kernel - no host-device synchronization required!
- * 
- * @param sample_coords Device pointer to coordinates
- * @param sample_values Device pointer to output values
- * @param sample_count Number of samples
- * @param cache_strategy Cache strategy index (0-3)
- * @param use_tensor_cores Whether to use tensor core evaluation
+ *
+ * Launches the single batched_inr_evaluate_kernel directly — no dispatch
+ * table or function-pointer indirection needed.
+ *
+ * @param sample_coords    Device pointer to coordinates
+ * @param sample_values    Device pointer to output values
+ * @param sample_count     Number of samples
+ * @param cache_strategy   Cache strategy index (0-3)
+ * @param use_tensor_cores Whether to allocate TC shared memory
  */
 __host__ inline void launch_batched_inr_evaluate(
     const float4* sample_coords,
@@ -628,29 +590,29 @@ __host__ inline void launch_batched_inr_evaluate(
     bool use_tensor_cores)
 {
     if (sample_count <= 0) return;
-    
-    // Calculate launch configuration
-    // 2 warps per block: 2 * ~35KB = ~70KB shared memory (union + double-buffered weight tiles)
-    // Down from ~86KB before optimizations — frees ~15KB for L1 cache on SM 8.9
-    // Requires cudaFuncSetAttribute opt-in for extended shared memory (>48KB)
+
     constexpr int WARPS_PER_BLOCK = 2;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
     constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * TC_BATCH_SIZE;
-    
+
     int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
-    dim3 grid(num_blocks);
-    dim3 block(THREADS_PER_BLOCK);
-    
-    // Shared memory: one BatchEvalWorkspace per warp
-    size_t shared_mem_size = WARPS_PER_BLOCK * sizeof(BatchEvalWorkspace);
-    
-    // Branchless table lookup
-    int cache_idx = cache_strategy & 0x3;
-    int tc_idx = use_tensor_cores ? 1 : 0;
-    
-    dispatch_table::launchers[cache_idx][tc_idx](
-        sample_coords, sample_values, sample_count,
-        grid, block, shared_mem_size);
+
+    // Shared memory: allocate per-warp workspace only when TC path is active.
+    // Scalar path uses 0 shared memory; avoids over-reservation that would
+    // reduce occupancy on non-TC launches.
+    size_t shared_mem_size = use_tensor_cores
+        ? WARPS_PER_BLOCK * sizeof(BatchEvalWorkspace)
+        : 0u;
+
+    // Opt-in to extended shared memory if needed (>48KB)
+    if (shared_mem_size > 48u * 1024u) {
+        cudaFuncSetAttribute(batched_inr_evaluate_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_mem_size));
+    }
+
+    batched_inr_evaluate_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
+        sample_coords, sample_values, sample_count, cache_strategy & 0x3);
 }
 
 } // namespace batched_sampler

@@ -1,4 +1,4 @@
-
+#pragma once
 #include "renderer.h"
 #include "camera.h"
 #include "ray.cuh"
@@ -39,7 +39,7 @@ inline __device__ void set_pixel(unsigned char *framebuffer, int x, int y, int w
     framebuffer[idx + 3] = static_cast<unsigned char>(__saturatef(color.w) * 255.0f); // A
 }
 
-__device__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 resolution, float2 jitter)
+__device__ __forceinline__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 resolution, float2 jitter)
 {
 
     // Compute normalized device coordinates (NDC)
@@ -77,7 +77,7 @@ __device__ Ray generate_camera_ray(const Camera& camera, uint2 pixelID, uint2 re
 
 // Ray-sphere intersection test
 // Returns true if ray hits sphere, with hit distance in t_hit
-__device__ bool intersect_sphere(const Ray &ray, float3 center, float radius, float &t_hit)
+__device__ __forceinline__ bool intersect_sphere(const Ray &ray, float3 center, float radius, float &t_hit)
 {
     float3 oc = make_float3(
         ray.origin.x - center.x,
@@ -112,7 +112,7 @@ __device__ bool intersect_sphere(const Ray &ray, float3 center, float radius, fl
 }
 
 // Ray-box intersection test using slab method (optimized)
-__device__ bool intersect_box(const Ray &ray, float3 box_min, float3 box_max, float &t_near, float &t_far)
+__device__ __forceinline__ bool intersect_box(const Ray &ray, float3 box_min, float3 box_max, float &t_near, float &t_far)
 {
     // Precompute inverse direction (avoid division in loop)
     float3 inv_dir = make_float3(

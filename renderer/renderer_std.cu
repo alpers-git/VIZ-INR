@@ -1,0 +1,505 @@
+/**
+ * @file renderer_std.cu
+ * @brief Standard (non-wavefront) renderer kernels.
+ *
+ * Contains render_kernel (ray marching / delta tracking / macrocell visualizer)
+ * and scale_framebuffer_kernel.  These kernels use FCNNModelDevice (scalar,
+ * one sample per thread) — they do NOT need the WMMA / tensor-core pipeline.
+ *
+ * Kept in a separate translation unit so it compiles WITHOUT including
+ * fcnn_model_tc.cuh / wmma_linear.cuh.  This file compiles in parallel
+ * with renderer.cu (which has the WMMA-heavy wavefront/batched kernels),
+ * cutting the wall-clock build time roughly in half for clean builds and
+ * dramatically improving incremental build times.
+ *
+ * Requires CUDA_SEPARABLE_COMPILATION ON (set in CMakeLists.txt).
+ */
+
+#include <cuda_runtime.h>
+#include "rt_utils.cuh"
+#include "mathHelpers.h"
+#include "transferFunction.h"
+#include "launchParameters.h"
+#include "INR/fcnn_model.cuh"   // scalar model only — NO wmma_linear.cuh pulled in
+#include "renderer.h"
+#include "macrocellGrid.cuh"
+#include "dda.h"
+#include "sampler.cuh"
+
+// launchParams is DEFINED in renderer.cu.  Declare it extern here so device
+// code in this TU can access the same constant-memory symbol.
+extern __constant__ LaunchParameters launchParams;
+
+// Include shared device helpers AFTER launchParams is declared.
+#include "renderer_device_helpers.cuh"
+
+// kLightMarkerRadius, kLightMarkerColor*, and DefaultINRModel are defined in
+// renderer_device_helpers.cuh (already included above).
+
+//=============================================================================
+// RENDERING STRATEGY IMPLEMENTATIONS
+//=============================================================================
+
+template<typename INRModel, typename Sampler>
+__device__ void ray_march_impl(const Ray &ray, float dt, float2 range,
+    Sampler sampler, RayPayload &payload)
+{
+    float t = range.x;
+    float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
+    constexpr int MAX_STEPS = 50;
+    const float timeStep = launchParams.timeStep;
+
+    int step_count = 0;
+    while (t < range.y && step_count < MAX_STEPS)
+    {
+        float3 sample_pos = ray.origin + t * ray.direction;
+        float value = sampler.sample(make_float4(sample_pos.x, sample_pos.y, sample_pos.z, timeStep));
+
+        float4 sample_color = applyTransferFunction(value);
+        sample_color.w = 1.0f - powf(1.0f - sample_color.w, dt);
+
+        accumulated_color = over(accumulated_color, sample_color);
+
+        if (accumulated_color.w >= EARLY_TERMINATION_ALPHA)
+        {
+            accumulated_color.w = 1.0f;
+            break;
+        }
+
+        t += dt;
+        step_count++;
+    }
+    payload.color = accumulated_color;
+    payload.hit   = (accumulated_color.w > 0.0f);
+    payload.hitT  = t;
+}
+
+template<CacheStrategy Cache, typename INRModel>
+__device__ void ray_march(const Ray &ray, float dt, float2 range,
+    unsigned int &seed, RayPayload &payload)
+{
+    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
+
+    if constexpr (Cache == CacheStrategy::TSS) {
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::LAZY) {
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
+        AccumulationCacheMem* d_cache = reinterpret_cast<AccumulationCacheMem*>(launchParams.accumulationCache);
+        auto sampler = makeAccumulationSampler(model, d_cache, seed);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    } else {
+        auto sampler = makeDirectSampler(model);
+        ray_march_impl<INRModel>(ray, dt, range, sampler, payload);
+    }
+}
+
+template<typename INRModel, typename Sampler>
+__device__ void delta_tracking_impl(
+    const Ray &ray, float dt, float2 range,
+    MacrocellGrid* grid_ptr, unsigned int &seed,
+    Sampler sampler, RayPayload &payload)
+{
+    payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    payload.hit   = false;
+    payload.hitT  = range.y;
+    if (!grid_ptr || !grid_ptr->d_majorants_texture)
+        return;
+
+    const MacrocellGrid& grid = *grid_ptr;
+    const float3 bounds_min = grid.bounds.min;
+    const float3 bounds_max = grid.bounds.max;
+    const uint3 dims = grid.dims;
+    const float timeStep = launchParams.timeStep;
+
+    const float3 world_bounds_size = bounds_max - bounds_min;
+    const float3 world_to_grid_scale = make_float3(
+        float(dims.x) / world_bounds_size.x,
+        float(dims.y) / world_bounds_size.y,
+        float(dims.z) / world_bounds_size.z
+    );
+
+    const float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    const float grid_dir_length = length_f3(grid_dir_unnormalized);
+
+    if (grid_dir_length <= 1e-8f) {
+        payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        payload.hit   = false;
+        return;
+    }
+
+    const float inv_grid_dir_length = 1.0f / grid_dir_length;
+    const float3 grid_direction  = grid_dir_unnormalized * inv_grid_dir_length;
+    const float  world_per_grid  = inv_grid_dir_length;
+
+    const float  range_min    = range.x;
+    const float  range_max    = range.y;
+    const float3 ray_origin    = ray.origin;
+    const float3 ray_direction = ray.direction;
+    const int dims_x = (int)dims.x;
+    const int dims_y = (int)dims.y;
+    const int dims_z = (int)dims.z;
+
+    auto process_cell = [&seed, &payload, &grid, &sampler,
+                         dims_x, dims_y, dims_z, dt, grid_dir_length,
+                         range_min, range_max, world_per_grid,
+                         ray_origin, ray_direction, timeStep]
+                        (int3 cellIdx, float cell_t0_grid, float cell_t1_grid) -> bool {
+        if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
+            cellIdx.y < 0 || cellIdx.y >= dims_y ||
+            cellIdx.z < 0 || cellIdx.z >= dims_z)
+            return true;
+
+        const float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
+        if (majorant < 1e-6f) return true;
+
+        const float inv_majorant    = 1.0f / majorant;
+        const int cell_linear_idx   = grid.getIndex(cellIdx.x, cellIdx.y, cellIdx.z);
+
+        float t_grid = cell_t0_grid;
+        while (t_grid < cell_t1_grid) {
+            const float u = randf(seed);
+            const float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
+            t_grid += step_grid;
+            if (t_grid >= cell_t1_grid) break;
+
+            const float t_world = range_min + t_grid * world_per_grid;
+            if (t_world >= range_max) return false;
+
+            const float3 world_pos = ray_origin + t_world * ray_direction;
+            const float scalar = sampler.sample(
+                make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep));
+
+            float2 current_minmax = grid.d_minmax[cell_linear_idx];
+            grid.d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
+
+            const float4 sample_color = applyTransferFunction(scalar);
+            const float collision_test = randf(seed);
+            if (collision_test < sample_color.w * inv_majorant) {
+                payload.color = sample_color;
+                payload.hit   = true;
+                payload.hitT  = t_world;
+                payload.color.w = 1.0f;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const float3 world_start = ray_origin + range_min * ray_direction;
+    const float3 grid_start  = (world_start - bounds_min) * world_to_grid_scale;
+    const float  t_max_grid  = (range_max - range_min) * grid_dir_length;
+    const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
+
+    dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
+}
+
+template<CacheStrategy Cache, typename INRModel>
+__device__ void delta_tracking(const Ray &ray, float dt, float2 range,
+    MacrocellGrid* grid_ptr, unsigned int &seed, RayPayload &payload)
+{
+    const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
+
+    if constexpr (Cache == CacheStrategy::TSS) {
+        TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);
+        auto sampler = makeTSSSampler(model, d_cache, seed);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::LAZY) {
+        CacheMem* d_cache = reinterpret_cast<CacheMem*>(launchParams.surfaceCache);
+        auto sampler = makeLazySampler(model, d_cache);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
+    } else if constexpr (Cache == CacheStrategy::ACCUMULATION) {
+        AccumulationCacheMem* d_cache = reinterpret_cast<AccumulationCacheMem*>(launchParams.accumulationCache);
+        auto sampler = makeAccumulationSampler(model, d_cache, seed);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
+    } else {
+        auto sampler = makeDirectSampler(model);
+        delta_tracking_impl<INRModel>(ray, dt, range, grid_ptr, seed, sampler, payload);
+    }
+}
+
+__device__ void visualize_macrocells(const Ray &ray, float dt, float2 range,
+    MacrocellGrid* grid_ptr, unsigned int &seed, RayPayload &payload)
+{
+    payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    payload.hit   = false;
+    payload.hitT  = range.y;
+    if (!grid_ptr || !grid_ptr->d_majorants_texture) return;
+
+    const MacrocellGrid& grid = *grid_ptr;
+    const float3 bounds_min = grid.bounds.min;
+    const float3 bounds_max = grid.bounds.max;
+    const uint3 dims = grid.dims;
+
+    const float3 world_bounds_size = bounds_max - bounds_min;
+    const float3 world_to_grid_scale = make_float3(
+        float(dims.x) / world_bounds_size.x,
+        float(dims.y) / world_bounds_size.y,
+        float(dims.z) / world_bounds_size.z
+    );
+
+    const float3 grid_dir_unnormalized = ray.direction * world_to_grid_scale;
+    const float  grid_dir_length = length_f3(grid_dir_unnormalized);
+    if (grid_dir_length <= 1e-8f) return;
+
+    const float  inv_grid_dir_length = 1.0f / grid_dir_length;
+    const float3 grid_direction      = grid_dir_unnormalized * inv_grid_dir_length;
+
+    const int dims_x = (int)dims.x;
+    const int dims_y = (int)dims.y;
+    const int dims_z = (int)dims.z;
+
+    auto process_cell = [&](int3 cellIdx, float, float) -> bool {
+        if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
+            cellIdx.y < 0 || cellIdx.y >= dims_y ||
+            cellIdx.z < 0 || cellIdx.z >= dims_z)
+            return true;
+        float4 c = make_float4(1.0f, 1.0f, 1.0f, grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z));
+        payload.color = over(payload.color, c);
+        payload.hit   = true;
+        return true;
+    };
+
+    const float  range_min    = range.x;
+    const float  range_max    = range.y;
+    const float3 world_start  = ray.origin + range_min * ray.direction;
+    const float3 grid_start   = (world_start - bounds_min) * world_to_grid_scale;
+    const float  t_max_grid   = (range_max - range_min) * grid_dir_length;
+    const dda::uint3_dda grid_dims_struct = {dims.x, dims.y, dims.z};
+
+    dda::dda3(grid_start, grid_direction, t_max_grid, grid_dims_struct, process_cell, false);
+}
+
+//=============================================================================
+// RENDER KERNEL
+//=============================================================================
+
+template<RenderStrategy Strategy, CacheStrategy Cache, typename INRModel>
+__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+
+    uint2 pixel_id   = make_uint2(x, y);
+    uint2 resolution = make_uint2(width, height);
+
+    unsigned int seed = launchParams.rngSeed;
+    seed ^= launchParams.frameID;
+    seed ^= (pixel_id.x * 73856093u) ^ (pixel_id.y * 19349663u);
+
+    float2 jitter = make_float2(randf(seed), randf(seed));
+
+    const Camera &camera = *launchParams.camera;
+    Ray ray = generate_camera_ray(camera, pixel_id, resolution, jitter);
+
+    float3 box_min  = launchParams.inrBounds->min;
+    float3 box_max  = launchParams.inrBounds->max;
+    float3 bgColor  = launchParams.backgroundColor;
+    float  dt       = launchParams.dt;
+
+    float t_light = 0.0f;
+    bool light_hit = launchParams.enablePointLight &&
+                     intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
+
+    float t_near, t_far;
+    bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
+
+    float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    RayPayload payload;
+    if (hit)
+    {
+        t_near = fmaxf(t_near, 0.0f);
+        if (light_hit) {
+            t_far = fminf(t_far, t_light);
+            if (t_far <= t_near) {
+                set_pixel(framebuffer, x, y, width,
+                    make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f));
+                return;
+            }
+        }
+
+        if constexpr (Strategy == RenderStrategy::RAY_MARCHER)
+            ray_march<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), seed, payload);
+        else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER)
+            delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far),
+                launchParams.macrocellGrid, seed, payload);
+        else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER)
+            visualize_macrocells(ray, dt, make_float2(t_near, t_far),
+                launchParams.macrocellGrid, seed, payload);
+
+        if (launchParams.enablePointLight && payload.color.w > 0.0f)
+        {
+            Ray shadow_ray;
+            shadow_ray.origin    = ray.origin + payload.hitT * ray.direction;
+            shadow_ray.direction = normalize(launchParams.pointLightPosition - shadow_ray.origin);
+            RayPayload shadow_payload;
+            intersect_box(shadow_ray, box_min, box_max, t_near, t_far);
+            t_near = fmaxf(t_near, 0.0f);
+
+            if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+                ray_march<Cache, INRModel>(shadow_ray, dt, make_float2(t_near, t_far), seed, shadow_payload);
+                if (!shadow_payload.hit) {
+                    payload.color.x = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.x + 0.1f;
+                    payload.color.y = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.y + 0.1f;
+                    payload.color.z = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.z + 0.1f;
+                } else {
+                    payload.color.x *= 0.1f;
+                    payload.color.y *= 0.1f;
+                    payload.color.z *= 0.1f;
+                }
+            } else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
+                delta_tracking<Cache, INRModel>(shadow_ray, dt,
+                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+                calculateAttenuation(payload.color, shadow_payload.hit);
+            } else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
+                visualize_macrocells(shadow_ray, dt,
+                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+            }
+        }
+        finalColor = over(payload.color, finalColor);
+    }
+    else if (light_hit)
+    {
+        finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
+    }
+
+    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0)
+    {
+        int accum_idx    = y * width + x;
+        float4 accum_color = launchParams.accumBuffer[accum_idx];
+        const float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+        const float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+        launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+    else if (launchParams.enableAccumulation && launchParams.accumBuffer)
+    {
+        launchParams.accumBuffer[y * width + x] = finalColor;
+    }
+
+    set_pixel(framebuffer, x, y, width, finalColor);
+}
+
+//=============================================================================
+// FRAMEBUFFER SCALING
+//=============================================================================
+
+__global__ void scale_framebuffer_kernel(unsigned char *src, unsigned char *dst,
+                                         int src_width, int src_height,
+                                         int dst_width, int dst_height)
+{
+    int dst_x = blockIdx.x * blockDim.x + threadIdx.x;
+    int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (dst_x >= dst_width || dst_y >= dst_height) return;
+
+    float scale_x = (float)src_width  / (float)dst_width;
+    float scale_y = (float)src_height / (float)dst_height;
+    int src_x = min((int)(dst_x * scale_x), src_width  - 1);
+    int src_y = min((int)(dst_y * scale_y), src_height - 1);
+
+    int src_idx = (src_y * src_width  + src_x) * 4;
+    int dst_idx = (dst_y * dst_width  + dst_x) * 4;
+    dst[dst_idx + 0] = src[src_idx + 0];
+    dst[dst_idx + 1] = src[src_idx + 1];
+    dst[dst_idx + 2] = src[src_idx + 2];
+    dst[dst_idx + 3] = src[src_idx + 3];
+}
+
+//=============================================================================
+// EXPLICIT INSTANTIATIONS
+//=============================================================================
+
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::NONE,        DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::LAZY,        DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::TSS,         DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::ACCUMULATION,DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::NONE,        DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::LAZY,        DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::TSS,         DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::ACCUMULATION,DefaultINRModel>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE,   DefaultINRModel>(unsigned char*, int, int);
+
+//=============================================================================
+// HOST LAUNCH FUNCTIONS
+//=============================================================================
+
+static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
+                               unsigned char* fb, int w, int h,
+                               dim3 grid, dim3 block, MacrocellGrid* /*mc*/)
+{
+    switch (strategy) {
+        case RenderStrategy::RAY_MARCHER:
+            switch (cache) {
+                case CacheStrategy::TSS:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                case CacheStrategy::LAZY:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                case CacheStrategy::ACCUMULATION:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                default:
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+            }
+            break;
+        case RenderStrategy::DELTA_TRACKER:
+            switch (cache) {
+                case CacheStrategy::TSS:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                case CacheStrategy::LAZY:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                case CacheStrategy::ACCUMULATION:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                default:
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+            }
+            break;
+        case RenderStrategy::MAJORANT_VISUALIZER:
+            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
+            break;
+    }
+}
+
+extern "C" void launch_render_2D(
+    unsigned char *framebuffer, int width, int height,
+    int strategy, int /*modelType*/, int cacheStrategy, MacrocellGrid* macrocellGrid)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((width  + block_size.x - 1) / block_size.x,
+                   (height + block_size.y - 1) / block_size.y);
+
+    if (strategy < 0 || strategy > 2) {
+        printf("Invalid strategy: %d\n", strategy);
+        return;
+    }
+
+    launch_render_impl(static_cast<RenderStrategy>(strategy),
+                       static_cast<CacheStrategy>(cacheStrategy),
+                       framebuffer, width, height, grid_size, block_size, macrocellGrid);
+
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess)
+        printf("CUDA Error: %s\n", cudaGetErrorString(err));
+}
+
+extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
+                                         int src_width, int src_height,
+                                         int dst_width, int dst_height)
+{
+    dim3 block_size(16, 16);
+    dim3 grid_size((dst_width  + block_size.x - 1) / block_size.x,
+                   (dst_height + block_size.y - 1) / block_size.y);
+
+    scale_framebuffer_kernel<<<grid_size, block_size>>>(src, dst,
+        src_width, src_height, dst_width, dst_height);
+}

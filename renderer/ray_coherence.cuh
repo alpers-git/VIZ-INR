@@ -3,7 +3,7 @@
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
 #include "wavefrontTracker.cuh"
-// spatial_sort.cuh must be included before this file (provides morton3D)
+#include "morton_utils.cuh"  // spatial_sort::morton3D (device-only utility)
 
 /**
  * @file ray_coherence.cuh
@@ -17,9 +17,8 @@
  * This improves INR tensor-core batch coherence and also eliminates the
  * wasted threads that the original 2D pixel-grid launch spends on inactive rays.
  *
- * MUST be #included AFTER:
- *   __constant__ LaunchParameters launchParams;
- *   #include "spatial_sort.cuh"    (provides spatial_sort::morton3D)
+ * NOTE: __global__ kernels are static to avoid multiple-definition errors
+ * when this header is included in more than one translation unit.
  */
 
 namespace ray_coherence {
@@ -29,7 +28,7 @@ namespace ray_coherence {
 //=============================================================================
 
 /// Compact active rays into a contiguous index buffer (output order is arbitrary)
-__global__ void compact_active_rays_kernel(
+static __global__ void compact_active_rays_kernel(
     const TraversalState* __restrict__ ray_states,
     int* __restrict__ out_indices,
     int* __restrict__ out_count,
@@ -44,7 +43,7 @@ __global__ void compact_active_rays_kernel(
 }
 
 /// Compute 30-bit Morton key from dda.cell for each entry in the ray index list
-__global__ void compute_ray_morton_keys_kernel(
+static __global__ void compute_ray_morton_keys_kernel(
     const TraversalState* __restrict__ ray_states,
     const int* __restrict__ ray_indices,
     uint32_t* __restrict__ keys,

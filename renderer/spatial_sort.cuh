@@ -2,47 +2,38 @@
 
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
+#include "morton_utils.cuh"  // expand_bits_10, morton3D (device-only utilities)
 
 /**
  * @file spatial_sort.cuh
- * @brief Morton-code spatial sorting for tensor-core batch coherence
+ * @brief Spatial sorting for tensor-core batch coherence (Morton or Hilbert)
  *
- * Sorts sample coordinates by 3D Morton code (Z-curve) so that
+ * Sorts sample coordinates by space-filling curve key so that
  * consecutive batches of 16 samples process spatially nearby points.
  * This improves L1/L2 cache utilization for weight tiles and spatial caches.
  *
+ * Define USE_HILBERT_SORT (cmake -DUSE_HILBERT_SORT=ON) to use 3D Hilbert
+ * curve keys instead of the default Z-order (Morton) keys.
+ *
+ * WARNING: Only include this header in ONE .cu file (renderer_sort.cu).
+ * It contains __global__ kernels and static workspace that must not be
+ * duplicated across translation units with separable compilation.
+ *
  * IMPORTANT: Must be #included AFTER the line
- *     __constant__ LaunchParameters launchParams;
+ *     extern __constant__ LaunchParameters launchParams;
  * because the Morton-key kernel reads volume bounds from constant memory.
  */
 
 namespace spatial_sort {
 
 //=============================================================================
-// 30-bit 3D Morton code (10 bits per axis)
-//=============================================================================
-
-/// Expand a 10-bit integer into 30 bits by inserting 2 zeros after each bit
-__device__ __forceinline__ uint32_t expand_bits_10(uint32_t v) {
-    v = (v | (v << 16)) & 0x030000FFu;
-    v = (v | (v <<  8)) & 0x0300F00Fu;
-    v = (v | (v <<  4)) & 0x030C30C3u;
-    v = (v | (v <<  2)) & 0x09249249u;
-    return v;
-}
-
-/// Interleave 10-bit x, y, z into a 30-bit Morton code
-__device__ __forceinline__ uint32_t morton3D(uint32_t x, uint32_t y, uint32_t z) {
-    return (expand_bits_10(z) << 2) | (expand_bits_10(y) << 1) | expand_bits_10(x);
-}
-
-//=============================================================================
 // Kernels
 //=============================================================================
 
-/// Compute Morton key for each coordinate and initialize identity permutation.
+/// Compute space-filling curve key for each coordinate and initialize identity permutation.
+/// Uses Hilbert keys when USE_HILBERT_SORT is defined, Morton (Z-order) otherwise.
 /// Reads volume bounds from launchParams.inrBounds (constant memory).
-__global__ void compute_morton_keys_kernel(
+__global__ void compute_sort_keys_kernel(
     const float4* __restrict__ coords,
     uint32_t* __restrict__ keys,
     int* __restrict__ indices,
@@ -63,7 +54,11 @@ __global__ void compute_morton_keys_kernel(
     uint32_t iy = min(1023u, (uint32_t)fmaxf((c.y - bounds.min.y) * inv_extent.y, 0.0f));
     uint32_t iz = min(1023u, (uint32_t)fmaxf((c.z - bounds.min.z) * inv_extent.z, 0.0f));
 
+#ifdef USE_HILBERT_SORT
+    keys[i] = hilbert3D(ix, iy, iz);
+#else
     keys[i] = morton3D(ix, iy, iz);
+#endif
     indices[i] = i;
 }
 
@@ -188,13 +183,14 @@ static Workspace g_workspace;
 //=============================================================================
 
 /**
- * @brief Sort samples by 3D Morton code for spatial coherence.
+ * @brief Sort samples by space-filling curve key for spatial coherence.
  *
  * Returns pointers to workspace-owned sorted buffers.
  * The original sample_coords / sample_ray_indices are NOT modified.
  * Sorted buffers remain valid until the next call to sort_samples().
  *
- * Pipeline: morton_keys → CUB radix sort → gather permuted data.
+ * Pipeline: SFC keys → CUB radix sort → gather permuted data.
+ * Uses Hilbert keys with USE_HILBERT_SORT, Morton (Z-order) otherwise.
  * All operations are async on the default CUDA stream.
  */
 inline void sort_samples(
@@ -209,8 +205,8 @@ inline void sort_samples(
     constexpr int BLOCK = 256;
     int grid = (sample_count + BLOCK - 1) / BLOCK;
 
-    // Step 1: Compute Morton keys + identity permutation
-    compute_morton_keys_kernel<<<grid, BLOCK>>>(
+    // Step 1: Compute SFC keys + identity permutation
+    compute_sort_keys_kernel<<<grid, BLOCK>>>(
         sample_coords,
         g_workspace.d_keys[0],
         g_workspace.d_indices[0],
@@ -239,9 +235,9 @@ inline void sort_samples(
 }
 
 /**
- * @brief Sort samples + multi-wavefront metadata by Morton code IN-PLACE.
+ * @brief Sort samples + multi-wavefront metadata by SFC key IN-PLACE.
  *
- * Sorts all arrays by the same Morton permutation so that downstream
+ * Sorts all arrays by the same spatial permutation so that downstream
  * evaluate and process_samples see consistent, spatially coherent data.
  * Original arrays are overwritten with sorted data.
  */
@@ -259,8 +255,8 @@ inline void sort_samples_multiwave(
     constexpr int BLOCK = 256;
     int grid = (sample_count + BLOCK - 1) / BLOCK;
 
-    // Step 1: Morton keys + identity permutation
-    compute_morton_keys_kernel<<<grid, BLOCK>>>(
+    // Step 1: SFC keys + identity permutation
+    compute_sort_keys_kernel<<<grid, BLOCK>>>(
         sample_coords,
         g_workspace.d_keys[0],
         g_workspace.d_indices[0],
