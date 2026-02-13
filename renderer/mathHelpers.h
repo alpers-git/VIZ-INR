@@ -2,6 +2,7 @@
 
 #include <vector_types.h>
 #include <vector_functions.h>
+#include <cmath>        // fminf, fmaxf, fabsf, sqrtf, etc. (scalar overloads)
 #include <limits>
 #include <algorithm>
 

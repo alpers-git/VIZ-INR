@@ -1,5 +1,6 @@
 #include "transferFunction.h"
 #include <cuda_runtime.h>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <vector>

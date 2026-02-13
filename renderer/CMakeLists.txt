@@ -1,5 +1,43 @@
 cmake_minimum_required(VERSION 3.25)
 
+# ---------------------------------------------------------------------------
+# CUDA compiler detection — must happen BEFORE project() so CMake's CUDA
+# language setup uses it.  On Linux the toolkit is often not on PATH; on
+# Windows the installer puts nvcc on PATH automatically.
+# Priority: user-supplied cache > PATH > common install locations.
+# ---------------------------------------------------------------------------
+# CMAKE_CUDA_ARCHITECTURES must also be set before project() or CMake may
+# validate an empty cached value and abort.  Set it here; the later set()
+# with FORCE keeps it correct across reconfigures.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR
+   CMAKE_CUDA_ARCHITECTURES STREQUAL "" OR
+   CMAKE_CUDA_ARCHITECTURES STREQUAL "CMAKE_CUDA_ARCHITECTURES-NOTFOUND")
+    set(CMAKE_CUDA_ARCHITECTURES "89-real" CACHE STRING "CUDA architectures to compile for" FORCE)
+endif()
+
+if(NOT DEFINED CMAKE_CUDA_COMPILER OR
+   CMAKE_CUDA_COMPILER STREQUAL "CMAKE_CUDA_COMPILER-NOTFOUND")
+    find_program(_found_nvcc
+        NAMES nvcc
+        HINTS
+            $ENV{CUDA_PATH}/bin          # Windows: set by CUDA installer
+            /usr/local/cuda/bin          # Linux: canonical symlink
+            /usr/local/cuda-13.0/bin
+            /usr/local/cuda-12.6/bin
+            /usr/local/cuda-12/bin
+    )
+    if(_found_nvcc)
+        set(CMAKE_CUDA_COMPILER "${_found_nvcc}" CACHE FILEPATH "CUDA compiler" FORCE)
+        # Derive toolkit root so find_package(CUDAToolkit) locates headers/libs
+        get_filename_component(_cuda_bin_dir "${_found_nvcc}" DIRECTORY)
+        get_filename_component(_cuda_root    "${_cuda_bin_dir}" DIRECTORY)
+        set(CUDAToolkit_ROOT "${_cuda_root}" CACHE PATH "CUDA Toolkit root" FORCE)
+    endif()
+    unset(_found_nvcc)
+    unset(_cuda_bin_dir)
+    unset(_cuda_root)
+endif()
+
 project(viewer LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -7,8 +45,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# CUDA configuration
-set(CUDA_TOOLKIT_ROOT_DIR "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6" CACHE PATH "CUDA installation path")
+# CUDAToolkit: provides CUDA::cudart (→ cudart.lib on Windows, libcudart.so on Linux)
+find_package(CUDAToolkit REQUIRED)
+# OpenGL: provides OpenGL::GL (→ opengl32.lib on Windows, libGL.so on Linux)
+find_package(OpenGL REQUIRED)
 
 #=============================================================================
 # BUILD ACCELERATION SETTINGS
@@ -56,12 +96,22 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 add_subdirectory(submodules/argparse)
 
 #--------------------GLFW---------------------#
-set(GLFW_BUILD_DOCS OFF CACHE STRING "" FORCE)
+set(GLFW_BUILD_DOCS     OFF CACHE STRING "" FORCE)
 set(GLFW_BUILD_EXAMPLES OFF CACHE STRING "" FORCE)
 set(GLFW_BUILD_TESTS    OFF CACHE STRING "" FORCE)
 set(GLFW_INSTALL        OFF CACHE STRING "" FORCE)
+# Disable Wayland on Linux: requires xkbcommon which may not be installed.
+# X11 support (also detected by GLFW) is sufficient for the viewer.
+if(UNIX AND NOT APPLE)
+    set(GLFW_BUILD_WAYLAND OFF CACHE STRING "" FORCE)
+endif()
 add_subdirectory(submodules/glfw)
 set_property(TARGET glfw PROPERTY FOLDER "submodules/glfw" )
+# On Linux, imgui_impl_glfw.cpp directly calls XFlush and other X11 symbols;
+# libX11 must be on the link line explicitly.
+if(UNIX AND NOT APPLE)
+    find_package(X11 REQUIRED)
+endif()
 #----------------------------------------------#
 
 #--------------------ImGui--------------------#
@@ -74,11 +124,14 @@ add_library(imgui STATIC
     ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
     ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
 )
-target_include_directories(imgui PUBLIC 
+target_include_directories(imgui PUBLIC
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
 )
-target_link_libraries(imgui PUBLIC glfw)
+target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(imgui PUBLIC X11::X11)
+endif()
 #----------------------------------------------#
 
 #--------------------ImTFN--------------------#
@@ -90,7 +143,7 @@ add_library(imtfn STATIC
 target_include_directories(imtfn PUBLIC 
     ${IMTFN_DIR}
 )
-target_link_libraries(imtfn PUBLIC imgui opengl32)
+target_link_libraries(imtfn PUBLIC imgui OpenGL::GL)
 target_compile_definitions(imtfn PUBLIC
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
 #----------------------------------------------#
@@ -111,16 +164,18 @@ add_executable(viewer
     wavefrontTracker.cu
     viewer.cpp)
 
-target_include_directories(viewer PRIVATE 
-    ${CUDA_TOOLKIT_ROOT_DIR}/include
+target_include_directories(viewer PRIVATE
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
-target_link_libraries(viewer PRIVATE 
-    ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
+# CUDA::cudart → cudart.lib on Windows, libcudart.so on Linux (cross-platform)
+# OpenGL::GL  → opengl32.lib on Windows, libGL.so on Linux (cross-platform)
+target_link_libraries(viewer PRIVATE
+    CUDA::cudart
     glfw
     imgui
     imtfn
     argparse
-    opengl32
+    OpenGL::GL
 )
 
 # Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
@@ -148,12 +203,12 @@ add_executable(test_batching
     INR/fcnn_model.cuh
     mathHelpers.h
     testBatching.cpp)
-target_include_directories(test_batching PRIVATE 
-    ${CUDA_TOOLKIT_ROOT_DIR}/include
+target_include_directories(test_batching PRIVATE
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
-target_link_libraries(test_batching PRIVATE 
+target_link_libraries(test_batching PRIVATE
     argparse
-    ${CUDA_TOOLKIT_ROOT_DIR}/lib/x64/cudart.lib
+    CUDA::cudart
 )
 
 set_target_properties(test_batching PROPERTIES

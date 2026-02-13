@@ -2,6 +2,7 @@
 
 #include <vector_types.h>
 #include <vector_functions.h>
+#include <cmath>    // fabsf, sinf, cosf, sqrtf, atan2f, acosf, fminf, fmaxf
 #include <iostream>
 #include <iomanip>
 

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <ctime>
 #include <cmath>
+#include <cstring>
 #include <memory>
 
 // Forward declarations

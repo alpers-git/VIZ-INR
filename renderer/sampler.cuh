@@ -1,6 +1,8 @@
 #pragma once
 #include <cuda_runtime.h>
-#include <surface_functions.h>
+// surface_functions.h was removed in CUDA 13.0; surface_indirect_functions.h
+// is the replacement (available since CUDA 9.2, so also fine on CUDA 12.6).
+#include <surface_indirect_functions.h>
 
 /**
  * @file sampler.cuh
