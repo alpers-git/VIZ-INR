@@ -1004,6 +1004,12 @@ void Viewer::DrawGUI()
         {
             renderer->setEnableAccumulation(enableAccum);
         }
+        ImGui::SameLine();
+        static bool rayBudgets = renderer->isRayBudgetingEnabled();
+        if(ImGui::Checkbox("Ray Budgeting", &rayBudgets))
+        {
+            renderer->setEnableRayBudgeting(rayBudgets);
+        }
         // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))
             renderer->resetAccumulation();

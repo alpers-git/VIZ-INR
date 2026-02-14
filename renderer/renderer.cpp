@@ -86,6 +86,9 @@ struct Renderer::Impl {
     
     // Accumulation buffer for Monte Carlo denoising
     float4* d_accumulation_buffer;          // Device accumulation buffer (float4)
+
+    // Ray budgeting buffer (per-pixel skip countdown)
+    unsigned char* d_ray_budget_buffer;     // Device buffer (1 byte per pixel)
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
@@ -149,10 +152,11 @@ struct Renderer::Impl {
     // Track time changes for grid reset
     float lastTimeStep = 0.0f;
     
-    Impl() : d_render_framebuffer(nullptr), 
+    Impl() : d_render_framebuffer(nullptr),
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
+             d_ray_budget_buffer(nullptr),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
              d_lazy_array(nullptr),
@@ -193,6 +197,8 @@ struct Renderer::Impl {
         launchParams.accumID = 0;
         launchParams.enableAccumulation = true;  // Accumulation enabled by default
         launchParams.accumBuffer = nullptr;
+        launchParams.rayBudgetBuffer = nullptr;
+        launchParams.enableRayBudgeting = false;
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
@@ -236,7 +242,12 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_accumulation_buffer));
             d_accumulation_buffer = nullptr;
         }
-        
+        if (d_ray_budget_buffer) {
+            CUDA_CHECK(cudaFree(d_ray_budget_buffer));
+            d_ray_budget_buffer = nullptr;
+        }
+        launchParams.rayBudgetBuffer = nullptr;
+
         // Free wavefront tracking buffers
         if (wavefrontBuffers) {
             delete wavefrontBuffers;
@@ -332,6 +343,12 @@ struct Renderer::Impl {
         // if (d_accumulation_buffer) {
         //     CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, sizeof(float4) * current_render_resolution.x * current_render_resolution.y));
         // }
+
+        // Reset ray budget buffer so all pixels render next frame
+        if (d_ray_budget_buffer && current_render_resolution.x > 0 && current_render_resolution.y > 0) {
+            size_t budget_size = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+            CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
+        }
     }
     
     // Allocate or reallocate framebuffers only if size changed
@@ -371,6 +388,16 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_accumulation_buffer, new_accum_size));
             CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, new_accum_size));
             launchParams.accumBuffer = d_accumulation_buffer;
+
+            // Allocate ray budget buffer (1 byte per pixel)
+            if (d_ray_budget_buffer) {
+                CUDA_CHECK(cudaFree(d_ray_budget_buffer));
+                d_ray_budget_buffer = nullptr;
+            }
+            size_t budget_size = static_cast<size_t>(renderRes.x) * renderRes.y;
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_buffer, budget_size));
+            CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
+            launchParams.rayBudgetBuffer = d_ray_budget_buffer;
             
             // Reallocate wavefront tracking buffers
             if (wavefrontBuffers) {
@@ -1343,6 +1370,21 @@ void Renderer::setAccumulationProbability(float probability) {
 
 float Renderer::getAccumulationProbability() const {
     return pimpl_->accumulation_probability;
+}
+
+void Renderer::setEnableRayBudgeting(bool enable) {
+    pimpl_->launchParams.enableRayBudgeting = enable;
+    if (!enable && pimpl_->d_ray_budget_buffer &&
+        pimpl_->current_render_resolution.x > 0 && pimpl_->current_render_resolution.y > 0) {
+        // Clear the buffer when disabling so re-enable starts fresh
+        size_t budget_size = static_cast<size_t>(pimpl_->current_render_resolution.x) *
+                             pimpl_->current_render_resolution.y;
+        CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_buffer, 0, budget_size));
+    }
+}
+
+bool Renderer::isRayBudgetingEnabled() const {
+    return pimpl_->launchParams.enableRayBudgeting;
 }
 
 void Renderer::setNumWaves(int numWaves) {

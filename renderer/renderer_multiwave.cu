@@ -136,15 +136,11 @@ __global__ void mwf_traverse_kernel(
         }
 
         const float inv_majorant = 1.0f / majorant;
-        float cell_start_t = t_grid;
 
         // Delta tracking loop within this cell
         while (t_grid < cell_t1) {
             if (++steps > MAX_STEPS_PER_LAUNCH) {
-                // Update accumulated tau for distance traveled before pause
-                float segment_length_grid = t_grid - cell_start_t;
-                float segment_length_world = segment_length_grid * inv_grid_dir_length;
-                state.accumulated_tau += majorant * segment_length_world * dt;
+                // Tau is already accumulated step-by-step below; just pause
                 return dda::TraverseAction::PAUSE;
             }
 
@@ -152,14 +148,19 @@ __global__ void mwf_traverse_kernel(
             float u = randf(seed);
             float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
 
-            // Track tau contribution from this step
-            float step_world = step_grid * inv_grid_dir_length;
-            state.accumulated_tau += majorant * step_world * dt;
-
+            float t_before = t_grid;
             t_grid += step_grid;
 
-            if (t_grid >= cell_t1)
+            if (t_grid >= cell_t1) {
+                // Only count tau up to cell boundary (not the overshoot)
+                float clamped_advance = cell_t1 - t_before;
+                state.accumulated_tau += majorant * (clamped_advance * inv_grid_dir_length) * dt;
                 break;
+            }
+
+            // Step stays within cell - count full tau contribution
+            float step_world = step_grid * inv_grid_dir_length;
+            state.accumulated_tau += majorant * step_world * dt;
 
             float t_world = range_x + t_grid * inv_grid_dir_length;
             if (t_world >= range_y) {
@@ -286,9 +287,7 @@ __global__ void mwf_process_samples_kernel(
     int cellY = min(max(0, (int)(normalized.y * grid.dims.y)), (int)grid.dims.y - 1);
     int cellZ = min(max(0, (int)(normalized.z * grid.dims.z)), (int)grid.dims.z - 1);
 
-    float cell_majorant = grid.getMajorant(cellX, cellY, cellZ);
-
-    // Update min/max statistics
+    // Update min/max statistics (cell derived from world position for statistics)
     if (grid.d_minmax) {
         int cell_linear_idx = grid.getIndex(cellX, cellY, cellZ);
         float2 current_minmax = grid.d_minmax[cell_linear_idx];
@@ -301,7 +300,11 @@ __global__ void mwf_process_samples_kernel(
     // Apply transfer function for collision test
     float4 sample_color = applyTransferFunction(scalar);
 
-    const float inv_majorant = (cell_majorant > 1e-6f) ? (1.0f / cell_majorant) : 0.0f;
+    // Use the stored traversal majorant for the collision test, NOT the re-derived
+    // cell_majorant. Near macrocell boundaries, floating-point cell re-derivation can
+    // place the sample in a different cell, causing an incorrect collision probability
+    // and visible gridding artifacts.
+    const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
 
     // Collision test
     if (collision_threshold < sample_color.w * inv_majorant) {

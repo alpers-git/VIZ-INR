@@ -289,12 +289,25 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
 
+    // Ray budgeting: skip pixels whose countdown > 0, reuse cached color
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer
+        && launchParams.accumBuffer && launchParams.accumID > 0)
+    {
+        int budget_idx = y * width + x;
+        unsigned char skip = launchParams.rayBudgetBuffer[budget_idx];
+        if (skip > 0) {
+            launchParams.rayBudgetBuffer[budget_idx] = skip - 1;
+            float4 cached = launchParams.accumBuffer[budget_idx];
+            set_pixel(framebuffer, x, y, width, cached);
+            return;
+        }
+    }
+
     uint2 pixel_id   = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
 
-    unsigned int seed = launchParams.rngSeed;
-    seed ^= launchParams.frameID;
-    seed ^= (pixel_id.x * 73856093u) ^ (pixel_id.y * 19349663u);
+    // TEA hash for proper frame-to-frame decorrelation (avoids macrocell grid artifacts)
+    unsigned int seed = seed_tea(pixel_id.y * resolution.x + pixel_id.x, launchParams.frameID);
 
     float2 jitter = make_float2(randf(seed), randf(seed));
 
@@ -387,6 +400,20 @@ __global__ void render_kernel(unsigned char *framebuffer, int width, int height)
     else if (launchParams.enableAccumulation && launchParams.accumBuffer)
     {
         launchParams.accumBuffer[y * width + x] = finalColor;
+    }
+
+    // Ray budgeting: set next skip countdown based on volume hit
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
+    {
+        int budget_idx = y * width + x;
+        bool pixelHadHit = hit && payload.color.w > 0.01f;
+        if (!pixelHadHit) {
+            // Ramp up skip interval gradually: 0 for first frames, up to 5
+            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
+            launchParams.rayBudgetBuffer[budget_idx] = (unsigned char)max_skip;
+        } else {
+            launchParams.rayBudgetBuffer[budget_idx] = 0;
+        }
     }
 
     set_pixel(framebuffer, x, y, width, finalColor);

@@ -25,6 +25,44 @@ constexpr float kLightMarkerColorB  = 0.85f;
 // Default scalar INR model alias (shared by both renderer TUs)
 using DefaultINRModel = neural::FCNNModelDevice;
 
+/**
+ * @brief Generate a high-quality per-pixel, per-frame RNG seed using TEA (Tiny Encryption Algorithm).
+ *
+ * XOR-ing a sequential frameID with pixel hashes produces only ~1 bit of
+ * change between adjacent frames, creating correlated noise that shows up as
+ * grid artifacts at macrocell boundaries. TEA (4 rounds) gives excellent
+ * decorrelation both spatially and temporally.
+ *
+ * @param pixel_index  Linearised pixel index (y * width + x)
+ * @param frame_id     Frame counter (incremented each frame)
+ * @return A well-distributed 32-bit seed
+ */
+__device__ __forceinline__ unsigned int seed_tea(unsigned int pixel_index, unsigned int frame_id)
+{
+    unsigned int v0 = pixel_index;
+    unsigned int v1 = frame_id;
+    unsigned int s0 = 0u;
+
+    // 4 rounds of TEA
+    s0 += 0x9e3779b9u;
+    v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + s0) ^ ((v1 >> 5) + 0xc8013ea4u);
+    v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + s0) ^ ((v0 >> 5) + 0x7e95761eu);
+
+    s0 += 0x9e3779b9u;
+    v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + s0) ^ ((v1 >> 5) + 0xc8013ea4u);
+    v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + s0) ^ ((v0 >> 5) + 0x7e95761eu);
+
+    s0 += 0x9e3779b9u;
+    v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + s0) ^ ((v1 >> 5) + 0xc8013ea4u);
+    v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + s0) ^ ((v0 >> 5) + 0x7e95761eu);
+
+    s0 += 0x9e3779b9u;
+    v0 += ((v1 << 4) + 0xa341316cu) ^ (v1 + s0) ^ ((v1 >> 5) + 0xc8013ea4u);
+    v1 += ((v0 << 4) + 0xad90777du) ^ (v0 + s0) ^ ((v0 >> 5) + 0x7e95761eu);
+
+    return v0;
+}
+
 __device__ __forceinline__ float4 applyTransferFunction(float val)
 {
     return launchParams.transferFunction->map(val);

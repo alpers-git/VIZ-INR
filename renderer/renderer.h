@@ -232,6 +232,10 @@ public:
     
     void setAccumulationProbability(float probability);  // For accumulation cache
     float getAccumulationProbability() const;
+
+    // Ray budgeting (adaptive per-pixel update rate)
+    void setEnableRayBudgeting(bool enable);
+    bool isRayBudgetingEnabled() const;
     
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)

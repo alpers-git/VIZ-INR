@@ -61,6 +61,10 @@ struct LaunchParameters {
     float temporalSensitivity;          // Controls stochastic refresh rate (higher = more aggressive)
     float accumulationProbability;      // Probability of refining cached samples (0-1, higher = more refinement)
     
+    // Ray budgeting (adaptive per-pixel update rate)
+    unsigned char* rayBudgetBuffer;     // Per-pixel skip countdown (0 = render this frame, >0 = skip)
+    bool enableRayBudgeting;            // Master toggle for ray budgeting
+
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)
     

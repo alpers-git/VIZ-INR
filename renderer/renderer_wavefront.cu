@@ -48,8 +48,22 @@ __global__ void wf_init_rays_kernel(
 
     int ray_idx = y * width + x;
 
-    // Initialize RNG seed
-    unsigned int seed = launchParams.rngSeed ^ launchParams.frameID ^ (x * 73856093u) ^ (y * 19349663u);
+    // Ray budgeting: skip pixels whose countdown > 0, reuse cached color
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer
+        && launchParams.accumBuffer && launchParams.accumID > 0)
+    {
+        unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
+        if (skip > 0) {
+            launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
+            TraversalState state;
+            state.budget_skipped = true;
+            ray_states[ray_idx] = state;
+            return;
+        }
+    }
+
+    // Initialize RNG seed via TEA hash for proper frame-to-frame decorrelation
+    unsigned int seed = seed_tea(y * width + x, launchParams.frameID);
 
     // Generate camera ray with jitter
     float2 jitter = make_float2(randf(seed), randf(seed));
@@ -201,9 +215,10 @@ __global__ void wf_traverse_kernel(
         // Apply transfer function for collision test
         float4 sample_color = applyTransferFunction(scalar);
 
-        // Collision test using pre-generated random value
-        float majorant = grid_ptr->getMajorant(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
-        const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
+        // Collision test using the stored traversal majorant
+        const float inv_majorant = (state.sample_majorant > 1e-6f)
+            ? (1.0f / state.sample_majorant)
+            : 0.0f;
 
         if (state.collision_threshold < sample_color.w * inv_majorant) {
             // Hit! sample holds the value for TF lookup in finalize
@@ -212,6 +227,7 @@ __global__ void wf_traverse_kernel(
         }
         // No hit - clear sample and continue traversal
         state.sample = nanf("");
+        state.sample_majorant = 0.0f;
     }
 
     // Capture variables for lambda
@@ -277,6 +293,7 @@ __global__ void wf_traverse_kernel(
                 // Store sample request
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
+                state.sample_majorant = majorant;
                 need_sample = true;
                 return dda::TraverseAction::PAUSE;  // Wait for INR evaluation
             } else {
@@ -340,6 +357,13 @@ __global__ void unified_finalize_kernel(
     int ray_idx = y * width + x;
     const TraversalState& state = ray_states[ray_idx];
 
+    // Ray budgeting: reuse cached color for skipped pixels
+    if (state.budget_skipped && launchParams.accumBuffer) {
+        float4 cached = launchParams.accumBuffer[ray_idx];
+        set_pixel(framebuffer, x, y, width, cached);
+        return;
+    }
+
     // Composite volume color over background
     float3 bgColor = launchParams.backgroundColor;
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
@@ -398,6 +422,23 @@ __global__ void unified_finalize_kernel(
     else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
         int accum_idx = y * width + x;
         launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+
+    // Ray budgeting: set next skip countdown based on volume hit
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
+    {
+        bool pixelHadHit;
+        if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
+            pixelHadHit = !isnan(state.sample);
+        } else {
+            pixelHadHit = state.mis_weight_sum > 1e-10f || !isnan(state.best_hit_value);
+        }
+        if (!pixelHadHit) {
+            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
+            launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)max_skip;
+        } else {
+            launchParams.rayBudgetBuffer[ray_idx] = 0;
+        }
     }
 
     set_pixel(framebuffer, x, y, width, finalColor);
@@ -669,6 +710,7 @@ __global__ void wf_shadow_init_kernel(
     state.t_grid = 0.0f;
     state.active = true;
     state.sample = nanf("");
+    state.sample_majorant = 0.0f;
     state.collision_threshold = 0.0f;
 }
 
@@ -699,6 +741,13 @@ __global__ void wf_shadow_finalize_kernel(
 
     int ray_idx = y * width + x;
     const TraversalState& state = ray_states[ray_idx];
+
+    // Ray budgeting: reuse cached color for skipped pixels
+    if (state.budget_skipped && launchParams.accumBuffer) {
+        float4 cached = launchParams.accumBuffer[ray_idx];
+        set_pixel(framebuffer, x, y, width, cached);
+        return;
+    }
 
     float3 bgColor = launchParams.backgroundColor;
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
@@ -738,6 +787,17 @@ __global__ void wf_shadow_finalize_kernel(
     else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
         int accum_idx = y * width + x;
         launchParams.accumBuffer[accum_idx] = finalColor;
+    }
+
+    // Ray budgeting: set next skip countdown based on primary hit
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
+    {
+        if (!state.had_primary_hit) {
+            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
+            launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)max_skip;
+        } else {
+            launchParams.rayBudgetBuffer[ray_idx] = 0;
+        }
     }
 
     set_pixel(framebuffer, x, y, width, finalColor);

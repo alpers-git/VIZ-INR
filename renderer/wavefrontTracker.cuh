@@ -61,6 +61,7 @@ struct TraversalState {
     // Single-sample mode fields (wavefront tracker)
     float sample;                // Sampled scalar (NaN = no pending sample)
     float collision_threshold;   // Random value for collision test
+    float sample_majorant;       // Majorant used for the pending sample
     
     // Multi-wave mode fields (multi-wavefront tracker)
     int num_pending_samples;     // Number of samples awaiting evaluation
@@ -83,6 +84,9 @@ struct TraversalState {
 
     // Light marker support (for compositing light behind volume)
     bool light_hit;              // Whether the ray hit the light marker sphere
+
+    // Ray budgeting support (skip unchanged pixels across frames)
+    bool budget_skipped;         // true = pixel was budget-skipped, reuse cached color
     
     // Default constructor - inactive state
     __device__ __host__ TraversalState() :
@@ -93,6 +97,7 @@ struct TraversalState {
         active(false),
         sample(nanf("")),
         collision_threshold(0.0f),
+        sample_majorant(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
         best_hit_value(nanf("")),
@@ -104,8 +109,9 @@ struct TraversalState {
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
-        light_hit(false) {}
-    
+        light_hit(false),
+        budget_skipped(false) {}
+
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
         ray(r),
@@ -115,6 +121,7 @@ struct TraversalState {
         active(false),
         sample(nanf("")),
         collision_threshold(0.0f),
+        sample_majorant(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
         best_hit_value(nanf("")),
@@ -126,8 +133,9 @@ struct TraversalState {
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
-        light_hit(false) {}
-    
+        light_hit(false),
+        budget_skipped(false) {}
+
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
         ray(r),
@@ -137,6 +145,7 @@ struct TraversalState {
         active(true),
         sample(nanf("")),
         collision_threshold(0.0f),
+        sample_majorant(0.0f),
         num_pending_samples(0),
         best_hit_t(1e20f),
         best_hit_value(nanf("")),
@@ -148,8 +157,9 @@ struct TraversalState {
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
-        light_hit(false) {}
-        
+        light_hit(false),
+        budget_skipped(false) {}
+
     // Reset multi-wave fields for new iteration
     __device__ __host__ void resetMultiWave() {
         num_pending_samples = 0;
