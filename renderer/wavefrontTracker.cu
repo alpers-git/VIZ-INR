@@ -16,10 +16,11 @@
 // BATCH BUFFERS IMPLEMENTATION
 //=============================================================================
 
-WavefrontBuffers::WavefrontBuffers() 
+WavefrontBuffers::WavefrontBuffers()
     : d_sample_coords(nullptr), d_sample_values(nullptr),
       d_sample_ray_indices(nullptr), d_sample_count(nullptr),
       d_ray_states(nullptr), d_active_ray_count(nullptr),
+      d_mw_extras(nullptr),
       d_sample_t_values(nullptr), d_sample_collision_thresholds(nullptr),
       d_sample_tau(nullptr), d_sample_majorants(nullptr),
       wavefront_capacity(0), num_pixels(0),
@@ -37,11 +38,13 @@ void WavefrontBuffers::allocate(int pixels, int capacity) {
     cudaMalloc(&d_sample_values, capacity * sizeof(float));
     cudaMalloc(&d_sample_ray_indices, capacity * sizeof(int));
     cudaMalloc(&d_sample_count, sizeof(int));
-    // Unified TraversalState works for both wavefront and multi-wavefront modes
     cudaMalloc(&d_ray_states, pixels * sizeof(TraversalState));
     cudaMalloc(&d_active_ray_count, sizeof(int));
-    
-    // Multi-wavefront sample metadata (also allocated for potential mode switching)
+
+    // Multi-wavefront per-ray accumulators
+    cudaMalloc(&d_mw_extras, pixels * sizeof(MultiWaveExtras));
+
+    // Multi-wavefront per-sample metadata
     cudaMalloc(&d_sample_t_values, capacity * sizeof(float));
     cudaMalloc(&d_sample_collision_thresholds, capacity * sizeof(float));
     
@@ -63,6 +66,7 @@ void WavefrontBuffers::free() {
     if (d_sample_count) { cudaFree(d_sample_count); d_sample_count = nullptr; }
     if (d_ray_states) { cudaFree(d_ray_states); d_ray_states = nullptr; }
     if (d_active_ray_count) { cudaFree(d_active_ray_count); d_active_ray_count = nullptr; }
+    if (d_mw_extras) { cudaFree(d_mw_extras); d_mw_extras = nullptr; }
     if (d_sample_t_values) { cudaFree(d_sample_t_values); d_sample_t_values = nullptr; }
     if (d_sample_collision_thresholds) { cudaFree(d_sample_collision_thresholds); d_sample_collision_thresholds = nullptr; }
     if (d_sample_tau) { cudaFree(d_sample_tau); d_sample_tau = nullptr; }
@@ -133,6 +137,7 @@ extern "C" void launch_wavefront_shadow_init_single(
 
 extern "C" void launch_wavefront_shadow_init_mis(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height,
     MacrocellGrid* grid
@@ -288,9 +293,9 @@ extern "C" void launch_wavefront_tracking(
 // MULTI-WAVEFRONT TRACKING
 //=============================================================================
 
-// Forward declarations for multi-wavefront kernels (defined in renderer.cu)
-// Forward declarations for multi-wavefront kernels (defined in renderer.cu)
-// Note: MultiWaveTraversalState is an alias for TraversalState (unified struct)
+extern "C" void launch_init_mw_extras(MultiWaveExtras* mw_extras, int count);
+
+// Forward declarations for multi-wavefront kernels (defined in renderer_multiwave.cu / renderer_wavefront.cu)
 extern "C" void launch_multiwave_init_rays(
     TraversalState* ray_states,
     int* active_ray_count,
@@ -301,6 +306,7 @@ extern "C" void launch_multiwave_init_rays(
 
 extern "C" void launch_multiwave_traverse(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
@@ -317,6 +323,7 @@ extern "C" void launch_multiwave_traverse(
 
 extern "C" void launch_multiwave_process_samples(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
@@ -331,6 +338,7 @@ extern "C" void launch_multiwave_process_samples(
 extern "C" void launch_multiwave_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height
 );
@@ -355,6 +363,7 @@ extern "C" void launch_multiwave_inr_evaluate(
 
 extern "C" void launch_multiwave_update_resolved_front(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height
 );
@@ -372,9 +381,15 @@ extern "C" void launch_multi_wavefront_tracking(
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
 
-    // Cast void* to typed pointers - using unified TraversalState for both modes
+    // Cast void* to typed pointers
     TraversalState* ray_states = reinterpret_cast<TraversalState*>(wavefront_buffers->d_ray_states);
+    MultiWaveExtras* mw_extras = reinterpret_cast<MultiWaveExtras*>(wavefront_buffers->d_mw_extras);
     int* active_ray_count = reinterpret_cast<int*>(wavefront_buffers->d_active_ray_count);
+
+    // Initialize mw_extras via kernel each frame. Ensures best_hit_value=NaN,
+    // best_hit_t=1e20f, and accumulators=0 for ALL rays including miss rays
+    // that never enter the traverse kernel (and thus never call extras.reset()).
+    launch_init_mw_extras(mw_extras, wavefront_buffers->num_pixels);
     float4* sample_coords = reinterpret_cast<float4*>(wavefront_buffers->d_sample_coords);
     int* sample_ray_indices = reinterpret_cast<int*>(wavefront_buffers->d_sample_ray_indices);
     float* sample_t_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_t_values);
@@ -404,7 +419,7 @@ extern "C" void launch_multi_wavefront_tracking(
         // Stage 1: Traverse and collect multiple samples per ray across waves
         // Tracks accumulated optical depth (τ) for MIS weighting
         launch_multiwave_traverse(
-            ray_states,
+            ray_states, mw_extras,
             sample_coords,
             sample_ray_indices,
             sample_t_values,
@@ -446,7 +461,7 @@ extern "C" void launch_multi_wavefront_tracking(
         
         // Stage 3: Process evaluated samples with MIS weighting
         launch_multiwave_process_samples(
-            ray_states,
+            ray_states, mw_extras,
             sample_coords,
             sample_ray_indices,
             sample_t_values,
@@ -463,7 +478,7 @@ extern "C" void launch_multi_wavefront_tracking(
         // resolved_tau = max(resolved_tau, accumulated_tau)
         // This prevents future samples from claiming survival probability from unresolved regions
         launch_multiwave_update_resolved_front(
-            ray_states,
+            ray_states, mw_extras,
             width, height
         );
         cudaDeviceSynchronize();
@@ -473,7 +488,7 @@ extern "C" void launch_multi_wavefront_tracking(
     if (enablePointLight) {
         // Initialize shadow rays from MIS-weighted primary hits
         launch_wavefront_shadow_init_mis(
-            ray_states, width, height, grid
+            ray_states, mw_extras, width, height, grid
         );
         cudaDeviceSynchronize();
 
@@ -525,7 +540,7 @@ extern "C" void launch_multi_wavefront_tracking(
     } else {
         // No shadows: Write results to framebuffer using MIS-weighted value
         launch_multiwave_finalize(
-            framebuffer, ray_states, width, height
+            framebuffer, ray_states, mw_extras, width, height
         );
     }
     cudaDeviceSynchronize();

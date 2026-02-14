@@ -31,7 +31,8 @@ struct WavefrontBuffers {
     void* d_ray_states;         // TraversalState* - unified per-ray state (works for both modes)
     void* d_active_ray_count;   // int* - active ray counter
     
-    // Multi-wavefront additional sample metadata (stored separately for coalesced access)
+    // Multi-wavefront per-ray accumulators and per-sample metadata
+    void* d_mw_extras;                    // MultiWaveExtras* - per-ray MIS/tau accumulators
     void* d_sample_t_values;              // float* - t_world for each sample
     void* d_sample_collision_thresholds;  // float* - collision thresholds for each sample
     void* d_sample_tau;                   // float* - accumulated optical depth τ at sample point

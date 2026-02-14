@@ -345,6 +345,7 @@ template<FinalizeMode Mode>
 __global__ void unified_finalize_kernel(
     unsigned char* framebuffer,
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height)
 {
@@ -381,20 +382,20 @@ __global__ void unified_finalize_kernel(
                 : bg;
         }
     } else {
-        // MIS-weighted mode: use accumulated weighted colors in RGB space
-        if (state.mis_weight_sum > 1e-10f) {
-            // Compute normalized weighted average color: sum(w_i * c_i) / sum(w_i)
-            float inv_weight = 1.0f / state.mis_weight_sum;
+        // MIS-weighted mode: use accumulated weighted colors from mw_extras
+        const MultiWaveExtras& extras = mw_extras[ray_idx];
+        if (extras.mis_weight_sum > 1e-10f) {
+            float inv_weight = 1.0f / extras.mis_weight_sum;
             float4 hit_color = make_float4(
-                state.mis_weighted_color.x * inv_weight,
-                state.mis_weighted_color.y * inv_weight,
-                state.mis_weighted_color.z * inv_weight,
+                extras.mis_weighted_color.x * inv_weight,
+                extras.mis_weighted_color.y * inv_weight,
+                extras.mis_weighted_color.z * inv_weight,
                 1.0f
             );
             finalColor = over(hit_color, bg);
-        } else if (!isnan(state.best_hit_value)) {
+        } else if (!isnan(extras.best_hit_value)) {
             // Fallback to closest hit if MIS weights degenerate
-            float4 hit_color = applyTransferFunction(state.best_hit_value);
+            float4 hit_color = applyTransferFunction(extras.best_hit_value);
             hit_color.w = 1.0f;
             finalColor = over(hit_color, bg);
         } else {
@@ -431,7 +432,8 @@ __global__ void unified_finalize_kernel(
         if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
             pixelHadHit = !isnan(state.sample);
         } else {
-            pixelHadHit = state.mis_weight_sum > 1e-10f || !isnan(state.best_hit_value);
+            const MultiWaveExtras& extras = mw_extras[ray_idx];
+            pixelHadHit = extras.mis_weight_sum > 1e-10f || !isnan(extras.best_hit_value);
         }
         if (!pixelHadHit) {
             unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
@@ -445,8 +447,8 @@ __global__ void unified_finalize_kernel(
 }
 
 // Explicit instantiation for unified finalize kernel
-template __global__ void unified_finalize_kernel<FinalizeMode::SINGLE_HIT>(unsigned char*, TraversalState*, int, int);
-template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(unsigned char*, TraversalState*, int, int);
+template __global__ void unified_finalize_kernel<FinalizeMode::SINGLE_HIT>(unsigned char*, TraversalState*, MultiWaveExtras*, int, int);
+template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(unsigned char*, TraversalState*, MultiWaveExtras*, int, int);
 
 //=============================================================================
 // WAVEFRONT KERNEL LAUNCHERS
@@ -510,7 +512,7 @@ extern "C" void launch_wavefront_finalize(
                    (height + block_size.y - 1) / block_size.y);
 
     unified_finalize_kernel<FinalizeMode::SINGLE_HIT><<<grid_size, block_size>>>(
-        framebuffer, ray_states, width, height
+        framebuffer, ray_states, nullptr, width, height
     );
 }
 
@@ -537,6 +539,7 @@ extern "C" void launch_multiwave_init_rays(
 extern "C" void launch_multiwave_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height)
 {
@@ -544,9 +547,8 @@ extern "C" void launch_multiwave_finalize(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
-    // Use unified finalize kernel with MIS_WEIGHTED mode
     unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
-        framebuffer, ray_states, width, height
+        framebuffer, ray_states, mw_extras, width, height
     );
 }
 
@@ -580,6 +582,7 @@ enum class ShadowInitMode {
 template<ShadowInitMode Mode>
 __global__ void wf_shadow_init_kernel(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height,
     MacrocellGrid* grid_ptr)
@@ -604,12 +607,7 @@ __global__ void wf_shadow_init_kernel(
             primary_color = applyTransferFunction(state.sample);
             primary_color.w = 1.0f;
             had_hit = true;
-            // Reconstruct hitT: for single wavefront, the traverse kernel
-            // stores the world-space t in the collision test path.
-            // We need hitT from the ray. The sample position can be reconstructed
-            // from the DDA state, but it's simpler to use the accumulated grid t.
-            // Actually, for wavefront tracker the hit distance isn't directly stored.
-            // We compute it from the DDA state: t_world = range.x + t_grid * world_per_grid
+            // Reconstruct hitT from accumulated grid t
             float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
             float3 world_to_grid_scale = make_float3(
                 float(grid_ptr->dims.x) / world_bounds_size.x,
@@ -623,22 +621,23 @@ __global__ void wf_shadow_init_kernel(
             }
         }
     } else {
-        // MIS-weighted multi-wavefront: color from weighted accumulation
-        if (state.mis_weight_sum > 1e-10f) {
-            float inv_weight = 1.0f / state.mis_weight_sum;
+        // MIS-weighted multi-wavefront: color from mw_extras accumulators
+        const MultiWaveExtras& extras = mw_extras[ray_idx];
+        if (extras.mis_weight_sum > 1e-10f) {
+            float inv_weight = 1.0f / extras.mis_weight_sum;
             primary_color = make_float4(
-                state.mis_weighted_color.x * inv_weight,
-                state.mis_weighted_color.y * inv_weight,
-                state.mis_weighted_color.z * inv_weight,
+                extras.mis_weighted_color.x * inv_weight,
+                extras.mis_weighted_color.y * inv_weight,
+                extras.mis_weighted_color.z * inv_weight,
                 1.0f
             );
             had_hit = true;
-            hitT = state.best_hit_t;
-        } else if (!isnan(state.best_hit_value)) {
-            primary_color = applyTransferFunction(state.best_hit_value);
+            hitT = extras.best_hit_t;
+        } else if (!isnan(extras.best_hit_value)) {
+            primary_color = applyTransferFunction(extras.best_hit_value);
             primary_color.w = 1.0f;
             had_hit = true;
-            hitT = state.best_hit_t;
+            hitT = extras.best_hit_t;
         }
     }
 
@@ -715,8 +714,8 @@ __global__ void wf_shadow_init_kernel(
 }
 
 // Explicit template instantiation for shadow init kernel
-template __global__ void wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT>(TraversalState*, int, int, MacrocellGrid*);
-template __global__ void wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED>(TraversalState*, int, int, MacrocellGrid*);
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT>(TraversalState*, MultiWaveExtras*, int, int, MacrocellGrid*);
+template __global__ void wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED>(TraversalState*, MultiWaveExtras*, int, int, MacrocellGrid*);
 
 /**
  * @brief Shadow finalize kernel - applies shadow shading and writes to framebuffer
@@ -818,12 +817,13 @@ extern "C" void launch_wavefront_shadow_init_single(
                    (height + block_size.y - 1) / block_size.y);
 
     wf_shadow_init_kernel<ShadowInitMode::SINGLE_HIT><<<grid_size, block_size>>>(
-        ray_states, width, height, grid
+        ray_states, nullptr, width, height, grid
     );
 }
 
 extern "C" void launch_wavefront_shadow_init_mis(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height,
     MacrocellGrid* grid)
@@ -833,7 +833,7 @@ extern "C" void launch_wavefront_shadow_init_mis(
                    (height + block_size.y - 1) / block_size.y);
 
     wf_shadow_init_kernel<ShadowInitMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
-        ray_states, width, height, grid
+        ray_states, mw_extras, width, height, grid
     );
 }
 

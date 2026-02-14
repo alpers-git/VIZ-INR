@@ -1,5 +1,5 @@
- #ifndef WAVEFRONT_TRACKER_CUH
- #define WAVEFRONT_TRACKER_CUH
+#ifndef WAVEFRONT_TRACKER_CUH
+#define WAVEFRONT_TRACKER_CUH
 
 #include <cuda_runtime.h>
 #include "mathHelpers.h"
@@ -12,13 +12,12 @@ struct MacrocellGrid;
 /**
  * @file wavefrontTracker.cuh
  * @brief CUDA-specific definitions for wavefront tracking
- * 
+ *
  * This header provides:
- * - TraversalState struct for per-ray persistent state (unified for both modes)
- * - Ray status constants
+ * - TraversalState: lean per-ray state for both modes (core + wavefront + shadow fields)
+ * - MultiWaveExtras: additional per-ray accumulators for multi-wavefront mode only,
+ *   stored in a separate GPU buffer (d_mw_extras) so wavefront rays pay no cost.
  * - Maximum iteration constant
- * 
- * The WavefrontBuffers struct is defined in wavefrontTracker.h
  */
 
 //=============================================================================
@@ -32,63 +31,53 @@ constexpr int WAVEFRONT_MAX_ITERATIONS = 256;
 constexpr int MAX_WAVES = 32;
 
 //=============================================================================
-// UNIFIED TRAVERSAL STATE
+// LEAN TRAVERSAL STATE (both modes)
 //=============================================================================
 
 /**
- * @brief Unified per-ray persistent state for wavefront and multi-wavefront tracking
- * 
- * This struct is designed to work for both single-sample wavefront tracking
- * and multi-wave look-ahead tracking. The additional fields for multi-wave
- * mode have minimal memory overhead.
+ * @brief Per-ray persistent state shared by wavefront and multi-wavefront tracking.
+ *
+ * Contains only fields used by ALL code paths:
+ *   - Core traversal: ray, t_grid, dda, seed, active, light_hit, budget_skipped
+ *   - Single-sample wavefront: sample, collision_threshold, sample_majorant
+ *     (these are also reset/reused by shadow rays in multi-wave mode)
+ *   - Shadow phase: had_primary_hit, primary_color, primary_hitT
+ *
+ * Multi-wavefront accumulator fields live in MultiWaveExtras (separate buffer).
  */
 struct TraversalState {
     // Ray geometry and intersection range
     Ray ray;
-    
-    // Current t position within cell (in grid-space units, relative to volume entry)
+
+    // Current t position within cell (grid-space units, relative to volume entry)
     float t_grid;
-    
-    // DDA state for macrocell traversal (cell, t_next, cell bounds, etc.)
+
+    // DDA state for macrocell traversal
     dda::DDAState dda;
-    
+
     // RNG state
     unsigned int seed;
-    
-    // Status flag
-    bool active;         // true = traversing, false = finished (hit or miss)
-    
-    // Single-sample mode fields (wavefront tracker)
+
+    // Status flag: true = traversing, false = finished (hit or miss)
+    bool active;
+
+    // Single-sample wavefront fields (also reused by shadow rays in multi-wave mode)
     float sample;                // Sampled scalar (NaN = no pending sample)
-    float collision_threshold;   // Random value for collision test
+    float collision_threshold;   // Pre-generated random for collision test
     float sample_majorant;       // Majorant used for the pending sample
-    
-    // Multi-wave mode fields (multi-wavefront tracker)
-    int num_pending_samples;     // Number of samples awaiting evaluation
-    float best_hit_t;            // Best hit distance (smallest t_world with collision)
-    float best_hit_value;        // Scalar value at best hit
-    float best_hit_weight;       // MIS weight for the best hit
-    
-    // Accumulated optical depth tracking for MIS
-    float accumulated_tau;       // τ = ∫σ̂(s)ds accumulated along ray
-    float resolved_tau;          // Maximum τ that has been fully resolved (for front clamping)
-    
-    // MIS accumulator for weighted color contribution (in RGB space, not scalar space)
-    float mis_weight_sum;        // Σ w_i for normalization
-    float3 mis_weighted_color;   // Σ w_i * c_i (weighted RGB colors after transfer function)
-    
-    // Shadow ray support - preserved across primary→shadow phase transition
-    bool had_primary_hit;        // Whether primary ray found a hit
-    float4 primary_color;        // Color from primary ray (before shadow)
-    float primary_hitT;          // Hit distance from primary ray (shadow ray origin)
+
+    // Shadow phase - written by shadow_init, read by shadow_finalize (both modes)
+    bool had_primary_hit;
+    float4 primary_color;
+    float primary_hitT;
 
     // Light marker support (for compositing light behind volume)
-    bool light_hit;              // Whether the ray hit the light marker sphere
+    bool light_hit;
 
     // Ray budgeting support (skip unchanged pixels across frames)
-    bool budget_skipped;         // true = pixel was budget-skipped, reuse cached color
-    
-    // Default constructor - inactive state
+    bool budget_skipped;
+
+    // Default constructor
     __device__ __host__ TraversalState() :
         ray(),
         t_grid(0.0f),
@@ -98,14 +87,6 @@ struct TraversalState {
         sample(nanf("")),
         collision_threshold(0.0f),
         sample_majorant(0.0f),
-        num_pending_samples(0),
-        best_hit_t(1e20f),
-        best_hit_value(nanf("")),
-        best_hit_weight(0.0f),
-        accumulated_tau(0.0f),
-        resolved_tau(0.0f),
-        mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
@@ -122,14 +103,6 @@ struct TraversalState {
         sample(nanf("")),
         collision_threshold(0.0f),
         sample_majorant(0.0f),
-        num_pending_samples(0),
-        best_hit_t(1e20f),
-        best_hit_value(nanf("")),
-        best_hit_weight(0.0f),
-        accumulated_tau(0.0f),
-        resolved_tau(0.0f),
-        mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
@@ -146,32 +119,55 @@ struct TraversalState {
         sample(nanf("")),
         collision_threshold(0.0f),
         sample_majorant(0.0f),
-        num_pending_samples(0),
-        best_hit_t(1e20f),
-        best_hit_value(nanf("")),
-        best_hit_weight(0.0f),
-        accumulated_tau(0.0f),
-        resolved_tau(0.0f),
-        mis_weight_sum(0.0f),
-        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)),
         had_primary_hit(false),
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
         light_hit(false),
         budget_skipped(false) {}
-
-    // Reset multi-wave fields for new iteration
-    __device__ __host__ void resetMultiWave() {
-        num_pending_samples = 0;
-        best_hit_t = 1e20f;
-        best_hit_value = nanf("");
-        best_hit_weight = 0.0f;
-        // Note: accumulated_tau is NOT reset - it persists across iterations
-        // MIS accumulators are also NOT reset - they accumulate across iterations
-    }
 };
 
-// Alias for backward compatibility (MultiWaveTraversalState is now just TraversalState)
-using MultiWaveTraversalState = TraversalState;
+//=============================================================================
+// MULTI-WAVE EXTRAS (multi-wavefront mode only, separate buffer)
+//=============================================================================
+
+/**
+ * @brief Additional per-ray accumulators for multi-wavefront tracking.
+ *
+ * Stored in a separate GPU buffer (d_mw_extras in WavefrontBuffers), indexed
+ * identically to TraversalState (ray_idx = y * width + x).
+ *
+ * Persistent across iterations (never reset mid-ray):
+ *   accumulated_tau, resolved_tau, mis_weight_sum, mis_weighted_color
+ *
+ * Per-iteration bookkeeping (reset via reset() at start of each traverse):
+ *   num_pending_samples, best_hit_t, best_hit_value
+ */
+struct MultiWaveExtras {
+    int   num_pending_samples;   // Samples awaiting INR evaluation this iteration
+    float best_hit_t;            // Closest collision t (fallback when MIS degenerates)
+    float best_hit_value;        // Scalar at closest collision
+
+    float accumulated_tau;       // τ = ∫σ̂(s)ds along ray (persists across iterations)
+    float resolved_tau;          // Max τ fully resolved; clamps MIS weights (persists)
+
+    float mis_weight_sum;        // Σ w_i for normalization (persists)
+    float3 mis_weighted_color;   // Σ w_i * c_i in RGB space (persists)
+
+    __device__ __host__ MultiWaveExtras() :
+        num_pending_samples(0),
+        best_hit_t(1e20f),
+        best_hit_value(nanf("")),
+        accumulated_tau(0.0f),
+        resolved_tau(0.0f),
+        mis_weight_sum(0.0f),
+        mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
+
+    // Reset per-iteration bookkeeping. Persistent accumulators are intentionally kept.
+    __device__ __host__ void reset() {
+        num_pending_samples = 0;
+        best_hit_t          = 1e20f;
+        best_hit_value      = nanf("");
+    }
+};
 
 #endif // WAVEFRONT_TRACKER_CUH

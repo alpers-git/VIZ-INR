@@ -27,9 +27,38 @@ extern __constant__ LaunchParameters launchParams;
 #include "ray_coherence.cuh"  // uses morton_utils.cuh (lightweight, no CUB kernels)
 
 //=============================================================================
+// MULTI-WAVE EXTRAS INITIALIZATION
+//=============================================================================
+
+/**
+ * @brief Initialize all MultiWaveExtras to their default-constructed values.
+ *
+ * Called once per frame before traversal. cudaMalloc leaves GPU memory
+ * uninitialized, so we must explicitly set best_hit_value = NaN,
+ * best_hit_t = 1e20f, and zero the persistent accumulators.
+ * Miss rays (never active) never call extras.reset(), so without this
+ * initialization they would have best_hit_value = 0.0f, incorrectly
+ * triggering the TF fallback path in the finalize kernel.
+ */
+__global__ void mwf_init_extras_kernel(MultiWaveExtras* mw_extras, int count)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    mw_extras[idx] = MultiWaveExtras();  // default ctor: NaN/1e20f/0 for all fields
+}
+
+extern "C" void launch_init_mw_extras(MultiWaveExtras* mw_extras, int count)
+{
+    if (count <= 0) return;
+    dim3 block(256);
+    dim3 grid((count + 255) / 256);
+    mwf_init_extras_kernel<<<grid, block>>>(mw_extras, count);
+}
+
+//=============================================================================
 // MULTI-WAVEFRONT DELTA TRACKING KERNELS
-// Note: Uses wf_init_rays_kernel (in renderer_wavefront.cu) for initialization
-// since TraversalState and MultiWaveTraversalState are now unified.
+// Note: Uses wf_init_rays_kernel (in renderer_wavefront.cu) for initialization.
+// Multi-wave accumulators live in MultiWaveExtras (separate buffer, mw_extras).
 //=============================================================================
 
 /**
@@ -40,12 +69,13 @@ extern __constant__ LaunchParameters launchParams;
  *
  * Key design for multi-sample acceptance:
  * - Ray continues traversing even after finding hits (does NOT terminate on first hit)
- * - MIS accumulators (mis_weight_sum, mis_weighted_value) persist across iterations
+ * - MIS accumulators (mis_weight_sum, mis_weighted_color) persist across iterations
  * - Each hit contributes to the final weighted average via transmittance weighting
  * - Ray only terminates when it exits the volume or exceeds iteration limit
  */
 __global__ void mwf_traverse_kernel(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
@@ -77,9 +107,6 @@ __global__ void mwf_traverse_kernel(
     if (!state.active)
         return;
 
-    // Note: We do NOT terminate after finding a hit - we continue traversing
-    // to collect multiple samples along the ray for MIS-weighted accumulation
-
     if (!grid_ptr)
         return;
 
@@ -87,6 +114,8 @@ __global__ void mwf_traverse_kernel(
     const float dt = launchParams.dt;
     const float timeStep = launchParams.timeStep;
     const int numWaves = launchParams.numWaves;
+
+    MultiWaveExtras& extras = mw_extras[ray_idx];
 
     // Compute coordinate conversion factors
     float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
@@ -113,13 +142,11 @@ __global__ void mwf_traverse_kernel(
     int steps = 0;
     constexpr int MAX_STEPS_PER_LAUNCH = 128;
 
-    // Reset pending samples count for this iteration
-    // Note: MIS accumulators (mis_weight_sum, mis_weighted_value) are NOT reset
-    // They accumulate contributions from ALL hits along the entire ray path
-    state.num_pending_samples = 0;
+    // Reset per-iteration bookkeeping; persistent accumulators are NOT reset
+    extras.reset();
 
-    // Lambda for multi-wave delta tracking - explicit captures for compiler optimization
-    auto process_cell = [&seed, &state, &steps, &samples_collected, &grid,
+    // Lambda for multi-wave delta tracking
+    auto process_cell = [&seed, &state, &extras, &steps, &samples_collected, &grid,
                          sample_coords, sample_ray_indices, sample_t_values,
                          sample_collision_thresholds, sample_tau, sample_majorants, sample_count,
                          dt, grid_dir_length, inv_grid_dir_length,
@@ -129,8 +156,6 @@ __global__ void mwf_traverse_kernel(
         constexpr int MAX_STEPS_PER_LAUNCH = 128;
         float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
 
-        // Track optical depth through empty cells too
-        // Empty cells contribute 0 to tau, so skip is correct
         if (majorant < 1e-6f) {
             return dda::TraverseAction::CONTINUE;
         }
@@ -140,11 +165,9 @@ __global__ void mwf_traverse_kernel(
         // Delta tracking loop within this cell
         while (t_grid < cell_t1) {
             if (++steps > MAX_STEPS_PER_LAUNCH) {
-                // Tau is already accumulated step-by-step below; just pause
                 return dda::TraverseAction::PAUSE;
             }
 
-            // Sample exponential distance
             float u = randf(seed);
             float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
 
@@ -152,51 +175,41 @@ __global__ void mwf_traverse_kernel(
             t_grid += step_grid;
 
             if (t_grid >= cell_t1) {
-                // Only count tau up to cell boundary (not the overshoot)
                 float clamped_advance = cell_t1 - t_before;
-                state.accumulated_tau += majorant * (clamped_advance * inv_grid_dir_length) * dt;
+                extras.accumulated_tau += majorant * (clamped_advance * inv_grid_dir_length) * dt;
                 break;
             }
 
-            // Step stays within cell - count full tau contribution
             float step_world = step_grid * inv_grid_dir_length;
-            state.accumulated_tau += majorant * step_world * dt;
+            extras.accumulated_tau += majorant * step_world * dt;
 
             float t_world = range_x + t_grid * inv_grid_dir_length;
             if (t_world >= range_y) {
                 return dda::TraverseAction::STOP;
             }
 
-            // Compute world position for INR sample
             float3 sample_world_pos = ray_origin + t_world * ray_direction;
-
-            // Pre-generate collision test random number
             float collision_threshold = randf(seed);
 
-            // Atomically allocate a slot in the sample buffer
             int sample_idx = atomicAdd(sample_count, 1);
 
             if (sample_idx < batch_capacity) {
-                // Store sample request with additional info for later collision test
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
                 sample_t_values[sample_idx] = t_world;
                 sample_collision_thresholds[sample_idx] = collision_threshold;
-
-                // Store MIS-related data: optical depth to this point and local majorant
-                sample_tau[sample_idx] = state.accumulated_tau;
+                sample_tau[sample_idx] = extras.accumulated_tau;
                 sample_majorants[sample_idx] = majorant;
 
                 samples_collected++;
-                state.num_pending_samples++;
+                extras.num_pending_samples++;
 
-                // Stop collecting once we have numWaves samples for this ray
                 if (samples_collected >= numWaves) {
                     return dda::TraverseAction::PAUSE;
                 }
             } else {
                 // Buffer overflow - revert tau contribution
-                state.accumulated_tau -= majorant * step_world * dt;
+                extras.accumulated_tau -= majorant * step_world * dt;
                 t_grid -= step_grid;
                 atomicSub(sample_count, 1);
                 return dda::TraverseAction::PAUSE;
@@ -211,7 +224,6 @@ __global__ void mwf_traverse_kernel(
         state.dda, state.t_grid, grid_direction, gridSize, process_cell
     );
 
-    // Handle traversal result
     if (result == dda::TraverseAction::STOP && samples_collected == 0) {
         state.active = false;  // Ray exited grid without any samples
     }
@@ -233,25 +245,19 @@ __global__ void mwf_traverse_kernel(
  *
  * Unlike single-scattering delta tracking, this kernel does NOT terminate the ray
  * after finding a hit. Instead, it accumulates weighted color contributions from ALL
- * scatter events along the ray path. The weighting is done in COLOR SPACE (RGB),
- * not scalar space, because the transfer function is non-linear.
- *
- * The final color is computed in finalize:
+ * scatter events along the ray path. The final color is computed in finalize:
  *
  *   color = sum(w_i * c_i) / sum(w_i)
- *
- * where c_i = TransferFunction(scalar_i) is the RGB color at sample i.
- * This gives a transmittance-weighted average of all hit colors, with closer
- * samples (higher transmittance) contributing more to the final result.
  */
 __global__ void mwf_process_samples_kernel(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
     float* sample_collision_thresholds,
-    float* sample_tau,       // Optical depth to each sample
-    float* sample_majorants, // Majorant at each sample
+    float* sample_tau,
+    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid_ptr)
@@ -261,7 +267,7 @@ __global__ void mwf_process_samples_kernel(
         return;
 
     int ray_idx = sample_ray_indices[idx];
-    TraversalState& state = ray_states[ray_idx];
+    MultiWaveExtras& extras = mw_extras[ray_idx];
 
     float scalar = sample_values[idx];
     float t_world = sample_t_values[idx];
@@ -269,13 +275,12 @@ __global__ void mwf_process_samples_kernel(
     float tau = sample_tau[idx];
     float majorant = sample_majorants[idx];
 
-    // Get majorant for collision test (may differ from stored due to grid lookup precision)
     if (!grid_ptr) return;
 
     const MacrocellGrid& grid = *grid_ptr;
     float4 coord = sample_coords[idx];
 
-    // Convert world position to grid cell for majorant lookup
+    // Convert world position to grid cell for min/max statistics update
     float3 world_bounds_size = grid.bounds.max - grid.bounds.min;
     float3 world_pos = make_float3(coord.x, coord.y, coord.z);
     float3 normalized = (world_pos - grid.bounds.min);
@@ -287,7 +292,6 @@ __global__ void mwf_process_samples_kernel(
     int cellY = min(max(0, (int)(normalized.y * grid.dims.y)), (int)grid.dims.y - 1);
     int cellZ = min(max(0, (int)(normalized.z * grid.dims.z)), (int)grid.dims.z - 1);
 
-    // Update min/max statistics (cell derived from world position for statistics)
     if (grid.d_minmax) {
         int cell_linear_idx = grid.getIndex(cellX, cellY, cellZ);
         float2 current_minmax = grid.d_minmax[cell_linear_idx];
@@ -297,50 +301,29 @@ __global__ void mwf_process_samples_kernel(
         );
     }
 
-    // Apply transfer function for collision test
     float4 sample_color = applyTransferFunction(scalar);
 
-    // Use the stored traversal majorant for the collision test, NOT the re-derived
-    // cell_majorant. Near macrocell boundaries, floating-point cell re-derivation can
-    // place the sample in a different cell, causing an incorrect collision probability
-    // and visible gridding artifacts.
     const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
 
     // Collision test
     if (collision_threshold < sample_color.w * inv_majorant) {
         // Hit! Compute MIS weight using resolved-front clamping
-        //
-        // Resolved-front clamping: A sample never claims survival probability
-        // from an unresolved region. We clamp tau to the resolved front.
-        float effective_tau = fmaxf(tau, state.resolved_tau);
-        float transmittance = expf(-effective_tau);
-        float mis_weight = transmittance;
+        float effective_tau = fmaxf(tau, extras.resolved_tau);
+        float mis_weight = expf(-effective_tau);
 
-        // Atomically accumulate MIS weight and weighted COLOR (in RGB space)
-        // The transfer function is non-linear, so we must weight colors, not scalars
-        // Using atomicAdd for thread-safe accumulation across samples from same ray
-        atomicAdd(&state.mis_weight_sum, mis_weight);
+        atomicAdd(&extras.mis_weight_sum, mis_weight);
+        atomicAdd(&extras.mis_weighted_color.x, mis_weight * sample_color.x);
+        atomicAdd(&extras.mis_weighted_color.y, mis_weight * sample_color.y);
+        atomicAdd(&extras.mis_weighted_color.z, mis_weight * sample_color.z);
 
-        // Accumulate weighted RGB color (sample_color already has TF applied)
-        atomicAdd(&state.mis_weighted_color.x, mis_weight * sample_color.x);
-        atomicAdd(&state.mis_weighted_color.y, mis_weight * sample_color.y);
-        atomicAdd(&state.mis_weighted_color.z, mis_weight * sample_color.z);
-
-        // Track the best (closest) hit for fallback/visualization
-        // This is still useful for debugging and as the reference point
-        float old_best = state.best_hit_t;
-        if (t_world < old_best) {
-            state.best_hit_t = t_world;
-            state.best_hit_value = scalar;
-            state.best_hit_weight = mis_weight;
+        // Track closest hit for fallback when MIS degenerates
+        if (t_world < extras.best_hit_t) {
+            extras.best_hit_t     = t_world;
+            extras.best_hit_value = scalar;
         }
     }
 
-    // Decrement pending samples
-    atomicSub(&state.num_pending_samples, 1);
-
-    // Note: We do NOT mark inactive here - the ray continues collecting samples
-    // until it exits the volume. The traverse kernel handles termination.
+    atomicSub(&extras.num_pending_samples, 1);
 }
 
 //=============================================================================
@@ -350,14 +333,14 @@ __global__ void mwf_process_samples_kernel(
 /**
  * @brief Update resolved tau front for multi-wavefront tracking
  *
- * After each wavefront iteration, we advance the resolved front:
+ * After each wavefront iteration:
  *   resolved_tau = max(resolved_tau, accumulated_tau)
  *
- * This ensures that future samples cannot claim survival probability from
- * regions that haven't been fully resolved yet, improving stability for numWaves > 1.
+ * Ensures future samples cannot claim survival probability from unresolved regions.
  */
 __global__ void mwf_update_resolved_front_kernel(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height)
 {
@@ -368,15 +351,11 @@ __global__ void mwf_update_resolved_front_kernel(
         return;
 
     int ray_idx = y * width + x;
-    TraversalState& state = ray_states[ray_idx];
-
-    // Only update active rays
-    if (!state.active)
+    if (!ray_states[ray_idx].active)
         return;
 
-    // Advance the resolved front: resolved_tau = max(resolved_tau, accumulated_tau)
-    // This guarantees that samples never claim survival from unresolved regions
-    state.resolved_tau = fmaxf(state.resolved_tau, state.accumulated_tau);
+    MultiWaveExtras& extras = mw_extras[ray_idx];
+    extras.resolved_tau = fmaxf(extras.resolved_tau, extras.accumulated_tau);
 }
 
 //=============================================================================
@@ -385,6 +364,7 @@ __global__ void mwf_update_resolved_front_kernel(
 
 extern "C" void launch_multiwave_traverse(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
@@ -410,7 +390,8 @@ extern "C" void launch_multiwave_traverse(
     dim3 grid_1d((active_count + BLOCK - 1) / BLOCK);
 
     mwf_traverse_kernel<<<grid_1d, block_1d>>>(
-        ray_states, sample_coords, sample_ray_indices,
+        ray_states, mw_extras,
+        sample_coords, sample_ray_indices,
         sample_t_values, sample_collision_thresholds,
         sample_tau, sample_majorants, sample_count,
         batch_capacity, width, height, grid,
@@ -420,6 +401,7 @@ extern "C" void launch_multiwave_traverse(
 
 extern "C" void launch_multiwave_process_samples(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
@@ -436,7 +418,8 @@ extern "C" void launch_multiwave_process_samples(
     dim3 grid_size((sample_count + block_size.x - 1) / block_size.x);
 
     mwf_process_samples_kernel<<<grid_size, block_size>>>(
-        ray_states, sample_coords, sample_ray_indices,
+        ray_states, mw_extras,
+        sample_coords, sample_ray_indices,
         sample_t_values, sample_collision_thresholds,
         sample_tau, sample_majorants, sample_values,
         sample_count, grid
@@ -445,6 +428,7 @@ extern "C" void launch_multiwave_process_samples(
 
 extern "C" void launch_multiwave_update_resolved_front(
     TraversalState* ray_states,
+    MultiWaveExtras* mw_extras,
     int width,
     int height)
 {
@@ -453,6 +437,6 @@ extern "C" void launch_multiwave_update_resolved_front(
                    (height + block_size.y - 1) / block_size.y);
 
     mwf_update_resolved_front_kernel<<<grid_size, block_size>>>(
-        ray_states, width, height
+        ray_states, mw_extras, width, height
     );
 }
