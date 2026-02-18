@@ -591,7 +591,10 @@ __host__ inline void launch_batched_inr_evaluate(
 {
     if (sample_count <= 0) return;
 
-    constexpr int WARPS_PER_BLOCK = 2;
+    // 1 warp per block: each block handles exactly TC_BATCH_SIZE (16) samples.
+    // With TCSharedMemory reduced to ~17.6 KB (half accum, no buffer_b),
+    // BatchEvalWorkspace fits in ~18 KB → 5 blocks/SM on Ada vs 1 block/SM before.
+    constexpr int WARPS_PER_BLOCK = 1;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
     constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * TC_BATCH_SIZE;
 
@@ -600,16 +603,10 @@ __host__ inline void launch_batched_inr_evaluate(
     // Shared memory: allocate per-warp workspace only when TC path is active.
     // Scalar path uses 0 shared memory; avoids over-reservation that would
     // reduce occupancy on non-TC launches.
+    // ~18 KB is well within the default 48 KB limit — no cudaFuncSetAttribute needed.
     size_t shared_mem_size = use_tensor_cores
         ? WARPS_PER_BLOCK * sizeof(BatchEvalWorkspace)
         : 0u;
-
-    // Opt-in to extended shared memory if needed (>48KB)
-    if (shared_mem_size > 48u * 1024u) {
-        cudaFuncSetAttribute(batched_inr_evaluate_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(shared_mem_size));
-    }
 
     batched_inr_evaluate_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
         sample_coords, sample_values, sample_count, cache_strategy & 0x3);

@@ -202,14 +202,16 @@ __global__ void wf_traverse_kernel(
     if (!isnan(state.sample)) {
         float scalar = state.sample;
 
-        // Update macrocell min/max statistics
-        if (grid_ptr->d_minmax) {
-            int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
-            float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
-            grid_ptr->d_minmax[cell_linear_idx] = make_float2(
-                fminf(current_minmax.x, scalar),
-                fmaxf(current_minmax.y, scalar)
-            );
+        // Update macrocell min/max statistics — PRIMARY RAYS ONLY.
+        // had_primary_hit is false during primary traversal, true after shadow_init.
+        // Shadow samples must not feed back into the extinction grid:
+        //   (a) shadow rays travel toward the light, not the camera — their samples
+        //       are geometrically unrepresentative of the primary view direction, and
+        //   (b) the previous non-atomic float2 read-modify-write caused race conditions
+        //       when multiple shadow rays hit the same cell concurrently.
+        // Use updateIfBetter (atomicCAS) so concurrent primary rays are also safe.
+        if (!state.had_primary_hit && grid_ptr->d_minmax) {
+            grid_ptr->updateIfBetter(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z, scalar);
         }
 
         // Apply transfer function for collision test
@@ -656,6 +658,18 @@ __global__ void wf_shadow_init_kernel(
     float3 hit_point = state.ray.origin + hitT * state.ray.direction;
     float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
 
+    // Apply small probabilistic jitter to shadow ray origin to break grid-alignment
+    // artifacts at macrocell boundaries. The jitter is applied in world space using
+    // the continued RNG state, scaling by cell size to match volume granularity.
+    // This is essential because the hit point lies exactly on the boundary or at a
+    // deterministic position that correlates with the macrocell grid.
+    float3 jitter_offset = make_float3(
+        (randf(state.seed) - 0.5f) * grid.cellSize.x * 0.1f,
+        (randf(state.seed) - 0.5f) * grid.cellSize.y * 0.1f,
+        (randf(state.seed) - 0.5f) * grid.cellSize.z * 0.1f
+    );
+    hit_point += jitter_offset;
+
     Ray shadow_ray;
     shadow_ray.origin = hit_point;
     shadow_ray.direction = light_dir;
@@ -703,7 +717,12 @@ __global__ void wf_shadow_init_kernel(
         return;
     }
 
-    // Reinitialize traversal state for shadow ray
+    // Reinitialize traversal state for shadow ray.
+    // Relay state.seed directly from the primary hit — do NOT reset.
+    // The seed at the primary hit point is path-dependent (encodes the RNG
+    // state after all delta-tracking steps to reach the hit), which is exactly
+    // what gives the shadow ray its per-pixel randomness without needing a
+    // separate re-seeding step.
     state.ray = shadow_ray;
     state.dda = dda_state;
     state.t_grid = 0.0f;
@@ -711,6 +730,7 @@ __global__ void wf_shadow_init_kernel(
     state.sample = nanf("");
     state.sample_majorant = 0.0f;
     state.collision_threshold = 0.0f;
+    // state.seed intentionally kept from primary traversal
 }
 
 // Explicit template instantiation for shadow init kernel

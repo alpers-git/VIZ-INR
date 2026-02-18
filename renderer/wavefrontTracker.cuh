@@ -25,7 +25,7 @@ struct MacrocellGrid;
 //=============================================================================
 
 // Maximum iterations per frame to prevent infinite loops
-constexpr int WAVEFRONT_MAX_ITERATIONS = 256;
+constexpr int WAVEFRONT_MAX_ITERATIONS = 512;
 
 // Maximum number of look-ahead waves for multi-wavefront tracking
 constexpr int MAX_WAVES = 32;

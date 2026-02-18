@@ -224,13 +224,13 @@ __device__ __forceinline__ void load_input_tile_transposed(
 template<typename AccFragmentType>
 __device__ __forceinline__ void store_output_tile(
     const AccFragmentType& frag_c,
-    float* __restrict__ smem_out,
+    half* __restrict__ smem_out,
     int tile_row,
     int out_features,
     int batch_size)
 {
     const int start_row = tile_row * WMMA_M;
-    
+
     // Store accumulator to shared memory (row-major)
     // Note: WMMA stores in a specific layout, use store_matrix_sync
     store_matrix_sync(smem_out + start_row * WMMA_N, frag_c, WMMA_N, mem_row_major);
@@ -271,31 +271,31 @@ struct WMMALinear {
      * @param smem_input Input batch in tiled col-major format [NUM_K_TILES][WMMA_N][WMMA_K] (FP16).
      *                   Each k_tile is a contiguous 16x16 col-major block that load_matrix_sync
      *                   can consume directly, eliminating per-tile transposition overhead.
-     * @param smem_output Output batch [WMMA_N, OutFeatures] in shared memory (FP32, row-major)
+     * @param smem_output Output batch [WMMA_N, OutFeatures] in shared memory (FP16, col-major via store_matrix_sync)
      * @param smem_weight_tile_tb Triple-buffered weight tiles [3 * WMMA_M * WMMA_K] (FP16)
      * @param batch_size Actual number of samples in batch (for boundary handling)
      * @param lane Lane ID within warp [0-31]
      */
     __device__ void forward_batch(
         const half* __restrict__ smem_input,
-        float* __restrict__ smem_output,
+        half* __restrict__ smem_output,
         half* __restrict__ smem_weight_tile_tb,
         int batch_size,
         int lane) const
     {
         constexpr int WT_SIZE = WMMA_M * WMMA_K;  // 256 halfs per weight tile buffer
         constexpr int STAGES = 3;                  // Pipeline depth (triple-buffered)
-        
+
         // Process each output tile row (M dimension = output features)
         #pragma unroll 1
         for (int m_tile = 0; m_tile < NUM_M_TILES; ++m_tile) {
-            // Declare WMMA fragments
+            // Declare WMMA fragments — half accumulator saves 8 KB/warp vs float
             fragment<matrix_a, WMMA_M, WMMA_N, WMMA_K, half, row_major> frag_a;
             fragment<matrix_b, WMMA_M, WMMA_N, WMMA_K, half, col_major> frag_b;
-            fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> frag_c;
-            
+            fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, half> frag_c;
+
             // Initialize accumulator to zero
-            fill_fragment(frag_c, 0.0f);
+            fill_fragment(frag_c, (half)0.0f);
             
             // Prologue: fill the pipeline with up to STAGES weight tiles
             constexpr int PREFETCH_COUNT = STAGES < NUM_K_TILES ? STAGES : NUM_K_TILES;
@@ -420,37 +420,35 @@ struct WMMALinearSwish {
     
     /**
      * @brief Forward pass with Swish activation
-     * 
-     * Output is converted back to FP16 for chaining to next layer.
-     * 
-     * @param smem_input FP16 input in tiled col-major [NUM_K_TILES][WMMA_N][WMMA_K]
-     * @param smem_output_fp32 FP32 output scratch [WMMA_N, OutFeatures]
-     * @param smem_output_fp16 FP16 output for next layer [WMMA_N, OutFeatures]
+     *
+     * Uses half accumulator (saves 8 KB/warp vs FP32). Swish is computed in FP32
+     * registers via __half2float for precision, then stored back as FP16.
+     *
+     * @param smem_input   FP16 input in tiled col-major [NUM_K_TILES][WMMA_N][WMMA_K]
+     * @param smem_output  FP16 output scratch [WMMA_N, OutFeatures] (half accum + result)
      * @param smem_weight_tile Triple-buffered weight tile scratch [3 * WMMA_M x WMMA_K]
-     * @param batch_size Actual batch size
-     * @param lane Warp lane ID
+     * @param batch_size   Actual batch size
+     * @param lane         Warp lane ID
      */
     __device__ void forward_batch(
         const half* __restrict__ smem_input,
-        float* __restrict__ smem_output_fp32,
-        half* __restrict__ smem_output_fp16,
+        half* __restrict__ smem_output,
         half* __restrict__ smem_weight_tile,
         int batch_size,
         int lane) const
     {
-        // Linear transformation via tensor cores
-        linear.forward_batch(smem_input, smem_output_fp32, smem_weight_tile, batch_size, lane);
-        
+        // Linear transformation via tensor cores → half output in smem_output
+        linear.forward_batch(smem_input, smem_output, smem_weight_tile, batch_size, lane);
+
         __syncwarp();
-        
-        // Apply Swish activation
-        apply_swish_warp(smem_output_fp32, batch_size * OutFeatures, lane);
-        
-        __syncwarp();
-        
-        // Convert to FP16 for next layer
-        convert_output_to_input(smem_output_fp32, smem_output_fp16, batch_size, OutFeatures, lane);
-        
+
+        // Apply Swish in FP32 registers, write back as FP16 in-place
+        int total = batch_size * OutFeatures;
+        for (int i = lane; i < total; i += 32) {
+            float x = __half2float(smem_output[i]);
+            smem_output[i] = __float2half(x * __frcp_rn(1.0f + __expf(-x)));
+        }
+
         __syncwarp();
     }
 };

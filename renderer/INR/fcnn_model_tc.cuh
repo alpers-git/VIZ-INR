@@ -48,32 +48,30 @@ constexpr int TC_BATCH_SIZE = 16;
  * Uses double-buffering to overlap computation with data conversion.
  */
 struct TCSharedMemory {
-    // Layer input/output buffers (double-buffered as FP16)
+    // Single FP16 activation buffer — used in-place (no ping-pong needed).
+    // Gaussian encoding writes here; each linear layer reads then overwrites it.
     half buffer_a[TC_BATCH_SIZE * HIDDEN_DIM];    // 8KB
-    half buffer_b[TC_BATCH_SIZE * HIDDEN_DIM];    // 8KB
-    
+
     // UNION: projections is only used during Gaussian encoding;
     // accum is only used during linear layers. They never overlap in time.
-    // Saves 8KB/warp by aliasing the 16KB accum with the 8KB projections buffer.
+    // Using half accum reduces this from 16KB → 8KB, matching projections exactly.
     union {
-        float accum[TC_BATCH_SIZE * HIDDEN_DIM];       // 16KB — linear layer FP32 output
-        float projections[TC_BATCH_SIZE * 128];         // 8KB  — Gaussian encoding scratch
+        half  accum[TC_BATCH_SIZE * HIDDEN_DIM];  // 8KB — WMMA half-accumulator output
+        float projections[TC_BATCH_SIZE * 128];   // 8KB — Gaussian encoding FP32 scratch
     };
-    
+
     // Triple-buffered weight tiles for 3-stage cp.async prefetching.
     // While mma_sync executes on buffer[k%3], up to 2 future tiles
     // are asynchronously in-flight via the hardware copy engine,
     // hiding the ~400–800 cycle global memory latency.
-    half weight_tile[3 * WMMA_M * WMMA_K];             // 1.5KB (3 × 512 bytes)
+    half weight_tile[3 * WMMA_M * WMMA_K];        // 1.5KB (3 × 512 bytes)
 
     // Final outputs (one float per sample)
-    float outputs[TC_BATCH_SIZE];                        // 64 bytes
+    float outputs[TC_BATCH_SIZE];                  // 64 bytes
 
-    // Total per warp: 8 + 8 + 16 + 1.5 + 0.0625 ≈ 33.6KB
-    // Inter-layer activations stored in tiled col-major format:
-    //   [NUM_K_TILES][WMMA_N][WMMA_K] — load_matrix_sync reads B fragments
-    //   directly, eliminating the per-(m_tile, k_tile) transpose that
-    //   previously caused 240 redundant shared-memory copy operations per layer.
+    // Total per warp: 8 + 8 + 1.5 + 0.0625 ≈ 17.6KB  (was 33.6KB)
+    // Removing buffer_b (-8KB) + half accum (-8KB) = -16KB per warp.
+    // At WARPS_PER_BLOCK=1: ~18KB/block → 5 blocks/SM on Ada (vs 1 block/SM before).
 };
 
 /**
@@ -252,20 +250,19 @@ struct FCNNModelTC {
             smem.buffer_a, smem.projections,
             batch_size, lane);
         
-        // Current input is in buffer_a, current output goes to buffer_b
-        half* current_input = smem.buffer_a;
-        half* next_input = smem.buffer_b;
-        
         // Step 2: Hidden layers 0-4 (256 -> 256 with Swish)
-        // Weights are pre-converted FP16 — halves global memory bandwidth
+        // buffer_a is the sole activation buffer — used in-place each layer.
+        // Safety: WMMALinear fully consumes buffer_a into accum before the
+        // bias+Swish pass starts writing back to buffer_a. No swap needed.
         #pragma unroll 1
         for (int layer = 0; layer < 5; ++layer) {
             WMMALinear<HIDDEN_DIM, HIDDEN_DIM> linear(layer_weights_fp16[layer], layer_biases[layer]);
 
-            // Compute linear transformation via tensor cores
-            // Input is tiled col-major — load_matrix_sync reads B fragments directly.
+            // Compute linear transformation via tensor cores.
+            // Input (buffer_a) is tiled col-major — load_matrix_sync reads B
+            // fragments directly. Output goes to accum as FP16 half values.
             linear.forward_batch(
-                current_input,
+                smem.buffer_a,
                 smem.accum,
                 smem.weight_tile,
                 batch_size,
@@ -273,7 +270,8 @@ struct FCNNModelTC {
 
             __syncwarp();
 
-            // Fused bias + Swish activation + FP16 conversion + tiled col-major write.
+            // Fused bias + Swish + FP16 conversion + tiled col-major write back
+            // to buffer_a (safe: buffer_a fully consumed by WMMA above).
             // Bias is register-cached: each thread owns 8 of the 256 bias values
             // (same 8 features it processes every sample), eliminating the separate
             // per-m_tile bias pass that WMMALinear previously performed.
@@ -291,23 +289,18 @@ struct FCNNModelTC {
                 int k_tile  = feat >> 4;    // feat / WMMA_K  (power-of-2)
                 int local_k = feat & 0xF;   // feat % WMMA_K
 
-                float x = smem.accum[i] + bias_reg[(i >> 5) & 7];
+                // accum holds half values — convert to FP32 for Swish precision
+                float x = __half2float(smem.accum[i]) + bias_reg[(i >> 5) & 7];
                 float swish = x * __frcp_rn(1.0f + __expf(-x));
-                next_input[k_tile * (WMMA_K * WMMA_N) + sample * WMMA_K + local_k] = __float2half(swish);
+                smem.buffer_a[k_tile * (WMMA_K * WMMA_N) + sample * WMMA_K + local_k] = __float2half(swish);
             }
-            
+
             __syncwarp();
-            
-            // Swap buffers
-            half* temp = current_input;
-            current_input = next_input;
-            next_input = temp;
         }
-        
+
         // Step 3: Output layer (256 -> 1, no activation)
-        // For 256->1, we can't use standard WMMA tiles efficiently
-        // Fall back to warp-parallel dot product
-        compute_output_layer(current_input, outputs, smem, batch_size, lane);
+        // buffer_a holds the final hidden layer's FP16 activations.
+        compute_output_layer(smem.buffer_a, outputs, smem, batch_size, lane);
     }
     
 private:
