@@ -40,6 +40,18 @@ constexpr int HIDDEN_DIM = 256;           // Hidden layer width
 constexpr int ENCODED_DIM = 256;          // Input after encoding (128 * 2)
 constexpr int NUM_HIDDEN_TILES = HIDDEN_DIM / WMMA_M;  // = 16 tiles
 
+// Bank-conflict-free padding for shared memory buffers.
+// Shared memory has 32 banks × 4 bytes = 128-byte cycle.  A stride that is
+// an exact multiple of 64 halfs (128 bytes) causes all 16 WMMA lanes to
+// map to the same bank → 16-way conflict.
+// WMMA constraint: ldm must be a multiple of 8 for half types, so pad by 8.
+// B_TILE_STRIDE 24: gcd(12 words, 32 banks) = 4 → reduces 8-way → 4-way load conflict
+// ACCUM_STRIDE 264: gcd(132 words, 32 banks) = 4 → reduces 16-way → 4-way store conflict
+constexpr int B_TILE_PAD    = 8;                                  // B-tile row padding  (must be mult of 8 for WMMA)
+constexpr int B_TILE_STRIDE = WMMA_K + B_TILE_PAD;               // 24: padded stride for tiled col-major input buffers
+constexpr int ACCUM_PAD     = 8;                                  // Accum col padding   (must be mult of 8 for WMMA)
+constexpr int ACCUM_STRIDE  = HIDDEN_DIM + ACCUM_PAD;            // 264: padded col-major stride for accumulator output
+
 /**
  * @brief Convert FP32 array to FP16 in shared memory
  * 
@@ -326,8 +338,9 @@ struct WMMALinear {
                 
                 // Load WMMA fragments directly from pre-tiled shared memory
                 load_matrix_sync(frag_a, cur_wt, WMMA_K);
-                // Input is tiled col-major: tile k at smem_input + k*(K*N), ldB = WMMA_K
-                load_matrix_sync(frag_b, smem_input + k_tile * (WMMA_K * WMMA_N), WMMA_K);
+                // Input is tiled col-major with padding: tile k at smem_input + k*(B_TILE_STRIDE*N)
+                // B_TILE_STRIDE=18 breaks the 4-way bank conflict of stride-16 loads.
+                load_matrix_sync(frag_b, smem_input + k_tile * (B_TILE_STRIDE * WMMA_N), B_TILE_STRIDE);
                 
                 // Issue async prefetch for tile k_tile + STAGES into freed buffer.
                 // (k_tile + STAGES) % STAGES == k_tile % STAGES, so we reuse the
@@ -348,11 +361,13 @@ struct WMMALinear {
             __syncwarp();
             
             // Store directly to output in [batch, features] layout.
-            // Col-major store with stride=OutFeatures places C[m,n] at
-            // smem_output[start_out_row + n*OutFeatures + m], which is
-            // exactly accum[sample_n, feature_start + m].
+            // Col-major store with stride=ACCUM_STRIDE (258) places C[m,n] at
+            // smem_output[start_out_row + n*ACCUM_STRIDE + m], i.e.
+            // accum[sample_n * ACCUM_STRIDE + feature_start + m].
+            // Padding of +2 breaks the 16-way bank conflict that occurred with
+            // stride=256 (exact multiple of 64 halfs per bank cycle).
             int start_out_row = m_tile * WMMA_M;
-            store_matrix_sync(smem_output + start_out_row, frag_c, OutFeatures, mem_col_major);
+            store_matrix_sync(smem_output + start_out_row, frag_c, ACCUM_STRIDE, mem_col_major);
         }
 
         __syncwarp();
@@ -442,11 +457,16 @@ struct WMMALinearSwish {
 
         __syncwarp();
 
-        // Apply Swish in FP32 registers, write back as FP16 in-place
+        // Apply Swish in FP32 registers, write back as FP16 in-place.
+        // Accum uses padded col-major stride (ACCUM_STRIDE=258) so we
+        // compute the real address from (sample, feat).
         int total = batch_size * OutFeatures;
         for (int i = lane; i < total; i += 32) {
-            float x = __half2float(smem_output[i]);
-            smem_output[i] = __float2half(x * __frcp_rn(1.0f + __expf(-x)));
+            int sample = i / OutFeatures;
+            int feat   = i % OutFeatures;
+            int idx    = sample * ACCUM_STRIDE + feat;
+            float x = __half2float(smem_output[idx]);
+            smem_output[idx] = __float2half(x * __frcp_rn(1.0f + __expf(-x)));
         }
 
         __syncwarp();

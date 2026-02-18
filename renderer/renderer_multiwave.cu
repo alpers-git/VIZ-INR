@@ -73,7 +73,8 @@ extern "C" void launch_init_mw_extras(MultiWaveExtras* mw_extras, int count)
  * - Each hit contributes to the final weighted average via transmittance weighting
  * - Ray only terminates when it exits the volume or exceeds iteration limit
  */
-__global__ void mwf_traverse_kernel(
+__global__ __launch_bounds__(128)
+void mwf_traverse_kernel(
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
     float4* sample_coords,

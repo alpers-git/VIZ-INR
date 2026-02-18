@@ -53,7 +53,8 @@ struct WavefrontBuffers {
     void free();
     void resetForNewFrame();
     void resetSampleCounter();
-    void syncCounters();
+    void syncCounters();       // copies both h_sample_count and h_active_ray_count (use externally)
+    void syncSampleCount();    // copies only h_sample_count — use in hot render loops
 };
 
 /**

@@ -104,6 +104,12 @@ void WavefrontBuffers::syncCounters() {
     cudaMemcpy(&h_active_ray_count, d_active_ray_count, sizeof(int), cudaMemcpyDeviceToHost);
 }
 
+void WavefrontBuffers::syncSampleCount() {
+    // Only copies h_sample_count — saves one D2H transfer per iteration.
+    // h_active_ray_count is NOT needed to drive the render loop.
+    cudaMemcpy(&h_sample_count, d_sample_count, sizeof(int), cudaMemcpyDeviceToHost);
+}
+
 // Forward declarations of kernel launch wrappers defined in renderer.cu
 extern "C" void launch_wavefront_init_rays(
     TraversalState* ray_states,
@@ -190,26 +196,22 @@ extern "C" void launch_wavefront_tracking(
     // Note: Global cache is accessed via launchParams.globalCache in kernels
 
     // Stage 0: Initialize all ray states
-    NVTX_PUSH("WF: init rays", 0x4CAF50);  // green
     launch_wavefront_init_rays(
         ray_states,
         active_ray_count,
         width, height, grid
     );
-    cudaDeviceSynchronize();
-    NVTX_POP();
+    // No sync needed — traverse is on the same stream and will naturally follow.
 
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
     while (iteration < WAVEFRONT_MAX_ITERATIONS) {
         iteration++;
 
-        // Reset sample counter for this iteration
+        // Reset sample counter for this iteration (async cudaMemset, same stream).
         wavefront_buffers->resetSampleCounter();
-        cudaDeviceSynchronize();
 
         // Stage 1: Traverse until samples needed
-        NVTX_PUSH("WF: traverse", 0x2196F3);  // blue
         launch_wavefront_traverse(
             ray_states,
             sample_coords,
@@ -218,11 +220,11 @@ extern "C" void launch_wavefront_tracking(
             wavefront_buffers->wavefront_capacity,
             width, height, grid
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
 
-        // Get sample count from device
-        wavefront_buffers->syncCounters();
+        // D2H copy — this is the ONE necessary sync point per iteration.
+        // cudaMemcpy(DeviceToHost) blocks until all prior stream-0 work completes,
+        // so no explicit cudaDeviceSynchronize() is needed before or after traverse.
+        wavefront_buffers->syncSampleCount();
         int sample_count = wavefront_buffers->h_sample_count;
 
         // If no samples needed, all rays are done
@@ -230,7 +232,6 @@ extern "C" void launch_wavefront_tracking(
             break;
 
         // Stage 2: Wavefront INR evaluation using WMMA tensor cores
-        NVTX_PUSH("WF: INR eval", 0xFF9800);  // orange
         float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
         launch_wavefront_inr_evaluate(
             sample_coords,
@@ -241,29 +242,24 @@ extern "C" void launch_wavefront_tracking(
             modelType,
             cacheStrategy
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
+        // No sync — next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
     // Shadow ray phase (if point light enabled)
     if (enablePointLight) {
         // Initialize shadow rays from primary hit points
-        NVTX_PUSH("WF: shadow init", 0x9C27B0);  // purple
         launch_wavefront_shadow_init_single(
             ray_states, width, height, grid
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
+        // No sync — shadow traverse follows on same stream.
 
         // Shadow ray traverse loop - reuses single-sample wavefront traverse
         int shadow_iteration = 0;
         while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
             shadow_iteration++;
 
-            wavefront_buffers->resetSampleCounter();
-            cudaDeviceSynchronize();
+            wavefront_buffers->resetSampleCounter();  // async cudaMemset, same stream
 
-            NVTX_PUSH("WF: shadow traverse", 0x607D8B);  // blue-grey
             launch_wavefront_traverse(
                 ray_states,
                 sample_coords,
@@ -272,16 +268,13 @@ extern "C" void launch_wavefront_tracking(
                 wavefront_buffers->wavefront_capacity,
                 width, height, grid
             );
-            cudaDeviceSynchronize();
-            NVTX_POP();
 
-            wavefront_buffers->syncCounters();
+            wavefront_buffers->syncSampleCount();  // D2H — only necessary sync
             int shadow_sample_count = wavefront_buffers->h_sample_count;
 
             if (shadow_sample_count == 0)
                 break;
 
-            NVTX_PUSH("WF: shadow INR eval", 0xFF5722);  // deep orange
             float* shadow_sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
             launch_wavefront_inr_evaluate(
                 sample_coords,
@@ -292,8 +285,7 @@ extern "C" void launch_wavefront_tracking(
                 modelType,
                 cacheStrategy
             );
-            cudaDeviceSynchronize();
-            NVTX_POP();
+            // No sync — next iteration follows on same stream.
         }
 
         // Final: Apply shadow shading and write to framebuffer
@@ -429,31 +421,23 @@ extern "C" void launch_multi_wavefront_tracking(
     float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
     int* sample_count_ptr = reinterpret_cast<int*>(wavefront_buffers->d_sample_count);
     
-    cudaDeviceSynchronize();
-    NVTX_POP();
-
-    // Stage 0: Initialize all ray states (reuses same kernel as wavefront - just uses multi-wave fields)
-    NVTX_PUSH("MWF: init rays", 0x8BC34A);  // light green
+    // Stage 0: Initialize all ray states
     launch_multiwave_init_rays(
         ray_states,
         active_ray_count,
         width, height, grid
     );
-    cudaDeviceSynchronize();
-    NVTX_POP();
+    // No sync — traverse is on the same stream and will naturally follow.
 
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
     while (iteration < WAVEFRONT_MAX_ITERATIONS) {
         iteration++;
 
-        // Reset sample counter for this iteration
+        // Reset sample counter (async cudaMemset, same stream).
         wavefront_buffers->resetSampleCounter();
-        cudaDeviceSynchronize();
 
         // Stage 1: Traverse and collect multiple samples per ray across waves
-        // Tracks accumulated optical depth (τ) for MIS weighting
-        NVTX_PUSH("MWF: traverse", 0x2196F3);  // blue
         launch_multiwave_traverse(
             ray_states, mw_extras,
             sample_coords,
@@ -464,22 +448,18 @@ extern "C" void launch_multi_wavefront_tracking(
             sample_majorants,
             sample_count_ptr,
             wavefront_buffers->wavefront_capacity,
-            0,  // numWaves will be read from launchParams in kernel
+            0,  // numWaves read from launchParams in kernel
             width, height, grid
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
 
-        // Get sample count from device
-        wavefront_buffers->syncCounters();
+        // D2H copy — only necessary sync point per iteration.
+        wavefront_buffers->syncSampleCount();
         int sample_count = wavefront_buffers->h_sample_count;
 
-        // If no samples needed, all rays are done
         if (sample_count == 0)
             break;
 
-        // Stage 2a: Morton-code sort for spatial coherence (TC batches)
-        NVTX_PUSH("MWF: morton sort", 0xFFEB3B);  // yellow
+        // Stage 2a: Morton-code sort for spatial coherence (same stream, no sync needed)
         launch_multiwave_morton_sort(
             sample_coords, sample_ray_indices,
             sample_t_values, sample_collision_thresholds,
@@ -487,9 +467,7 @@ extern "C" void launch_multi_wavefront_tracking(
             sample_count
         );
 
-        // Stage 2b: Wavefront INR evaluation for all samples
-        NVTX_POP();
-        NVTX_PUSH("MWF: INR eval", 0xFF9800);  // orange
+        // Stage 2b: INR evaluation — reads sorted sample_coords (same stream, safe)
         launch_multiwave_inr_evaluate(
             sample_coords,
             sample_values,
@@ -497,11 +475,8 @@ extern "C" void launch_multi_wavefront_tracking(
             modelType,
             cacheStrategy
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
 
-        // Stage 3: Process evaluated samples with MIS weighting
-        NVTX_PUSH("MWF: process samples", 0x9C27B0);  // purple
+        // Stage 3: MIS-weighted sample processing (reads sample_values from stage 2b)
         launch_multiwave_process_samples(
             ray_states, mw_extras,
             sample_coords,
@@ -514,43 +489,29 @@ extern "C" void launch_multi_wavefront_tracking(
             sample_count,
             grid
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
 
-        // Stage 4: Update resolved front for stability (resolved-front clamping)
-        // resolved_tau = max(resolved_tau, accumulated_tau)
-        // This prevents future samples from claiming survival probability from unresolved regions
-        NVTX_PUSH("MWF: update front", 0x607D8B);  // blue-grey
+        // Stage 4: Resolved-front update (reads ray_states from stage 3, same stream)
         launch_multiwave_update_resolved_front(
             ray_states, mw_extras,
             width, height
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
+        // No sync — next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
     // Shadow ray phase (if point light enabled)
     if (enablePointLight) {
         // Initialize shadow rays from MIS-weighted primary hits
-        NVTX_PUSH("MWF: shadow init", 0x9C27B0);  // purple
         launch_wavefront_shadow_init_mis(
             ray_states, mw_extras, width, height, grid
         );
-        cudaDeviceSynchronize();
-        NVTX_POP();
+        // No sync — shadow traverse follows on same stream.
 
-        // Shadow ray traverse loop - uses single-sample wavefront traverse
-        // (no MIS needed for shadows, just hit/miss detection)
-        // Each iteration picks up where it left off - no re-traversal
         int shadow_iteration = 0;
         while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
             shadow_iteration++;
 
-            wavefront_buffers->resetSampleCounter();
-            cudaDeviceSynchronize();
+            wavefront_buffers->resetSampleCounter();  // async cudaMemset, same stream
 
-            // Reuse single-wavefront traverse for shadow rays
-            NVTX_PUSH("MWF: shadow traverse", 0x607D8B);  // blue-grey
             launch_wavefront_traverse(
                 ray_states,
                 sample_coords,
@@ -559,17 +520,13 @@ extern "C" void launch_multi_wavefront_tracking(
                 wavefront_buffers->wavefront_capacity,
                 width, height, grid
             );
-            cudaDeviceSynchronize();
-            NVTX_POP();
 
-            wavefront_buffers->syncCounters();
+            wavefront_buffers->syncSampleCount();  // D2H — only necessary sync
             int shadow_sample_count = wavefront_buffers->h_sample_count;
 
             if (shadow_sample_count == 0)
                 break;
 
-            // Reuse single-wavefront INR evaluate for shadow (now uses WMMA)
-            NVTX_PUSH("MWF: shadow INR eval", 0xFF5722);  // deep orange
             float* shadow_sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
             launch_wavefront_inr_evaluate(
                 sample_coords,
@@ -580,8 +537,7 @@ extern "C" void launch_multi_wavefront_tracking(
                 modelType,
                 cacheStrategy
             );
-            cudaDeviceSynchronize();
-            NVTX_POP();
+            // No sync — next iteration follows on same stream.
         }
 
         // Final: Apply shadow shading and write to framebuffer

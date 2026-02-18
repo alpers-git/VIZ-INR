@@ -211,6 +211,10 @@ void Viewer::AddArguments()
         .nargs(4)
         .scan<'g', float>()
         .help("Point light: position XYZ and intensity (enables shadows when specified)");
+    program->add_argument("--ray-budget", "-rbgt")
+        .default_value(false)
+        .implicit_value(true)
+        .help("Ray budget mode: enables per-frame ray count limit and displays ray count in UI (default: false)");
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -396,12 +400,19 @@ void Viewer::Run()
         }
     }
 
-    // Set cache parameters from command line (strategy, [size_mb], [temporal_sensitivity])
+    // Set cache parameters from command line
+    // Format: --cache <strategy> [size_mb] [param1] [param2]
+    //   lazy:         --cache lazy 384
+    //   tss:          --cache tss 384 <temporal_sensitivity>
+    //   accumulation: --cache accumulation 384 <accum_probability>
+    //   restir:       --cache restir 384 <refresh_probability> <max_M>
     auto cacheArgs = program->get<std::vector<std::string>>("--cache");
     std::string cacheStrategy = cacheArgs.size() > 0 ? cacheArgs[0] : "lazy";
     int cacheSizeMB = cacheArgs.size() > 1 ? std::stoi(cacheArgs[1]) : 384;
-    float temporalSensitivity = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 1.0f;
+    float temporalSensitivity     = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 1.0f;
     float accumulationProbability = cacheArgs.size() > 3 ? std::stof(cacheArgs[3]) : 0.5f;
+    float reservoirRefreshProb    = cacheArgs.size() > 2 ? std::stof(cacheArgs[2]) : 0.1f;
+    float reservoirMaxM           = cacheArgs.size() > 3 ? std::stof(cacheArgs[3]) : 32.0f;
 
     // Validate strategy and set in renderer
     int cacheStrategyId = 1; // Default to lazy
@@ -428,6 +439,13 @@ void Viewer::Run()
         std::cout << "Cache strategy: Accumulation (Probabilistic Refinement), size: "
                   << cacheSizeMB << " MB, probability: " << accumulationProbability << std::endl;
     }
+    else if (cacheStrategy == "restir")
+    {
+        cacheStrategyId = 4;
+        std::cout << "Cache strategy: ReSTIR (WRS reservoir), size: " << cacheSizeMB
+                  << " MB, refresh_prob: " << reservoirRefreshProb
+                  << ", max_M: " << reservoirMaxM << std::endl;
+    }
     else
     {
         std::cerr << "Warning: Unknown cache strategy '" << cacheStrategy
@@ -441,13 +459,18 @@ void Viewer::Run()
     {
         renderer->setCacheSize(cacheSizeMB);
     }
+    if (cacheStrategyId == 2)
+    {
+        renderer->setTemporalSensitivity(temporalSensitivity);
+    }
     if (cacheStrategyId == 3)
     {
         renderer->setAccumulationProbability(accumulationProbability);
     }
-    if (cacheStrategyId == 2)
+    if (cacheStrategyId == 4)
     {
-        renderer->setTemporalSensitivity(temporalSensitivity);
+        renderer->setReservoirRefreshProbability(reservoirRefreshProb);
+        renderer->setReservoirMaxM(reservoirMaxM);
     }
 
     // Set number of waves for multi-wavefront tracking
@@ -488,6 +511,11 @@ void Viewer::Run()
         std::cout << "Point light enabled at position (" << pointLightPosition.x << ", "
                   << pointLightPosition.y << ", " << pointLightPosition.z << ") with intensity "
                   << pointLightIntensity << std::endl;
+    }
+
+    if (program->get<bool>("--ray-budget"))
+    {
+        renderer->setEnableRayBudgeting(true);
     }
 
     while (!glfw->windowShouldClose())
@@ -1170,6 +1198,20 @@ void Viewer::DrawGUI()
                 if (ImGui::SliderFloat("Refinement Probability", &probability, 0.0f, 1.0f, "%.3f"))
                 {
                     renderer->setAccumulationProbability(probability);
+                }
+            }
+            else if (strategy == 4)
+            {
+                ImGui::Text("Strategy: ReSTIR (WRS Reservoir)");
+                float refreshProb = renderer->getReservoirRefreshProbability();
+                if (ImGui::SliderFloat("Refresh Probability", &refreshProb, 0.0f, 1.0f, "%.3f"))
+                {
+                    renderer->setReservoirRefreshProbability(refreshProb);
+                }
+                float maxM = renderer->getReservoirMaxM();
+                if (ImGui::SliderFloat("Max M (age cap)", &maxM, 2.0f, 256.0f, "%.0f"))
+                {
+                    renderer->setReservoirMaxM(maxM);
                 }
             }
 

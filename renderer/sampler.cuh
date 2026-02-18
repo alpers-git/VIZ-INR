@@ -54,7 +54,8 @@ enum class CacheStrategy : int {
     NONE = 0,           // Use DirectSampler
     LAZY = 1,           // Use LazySampler (spatial only)
     TSS = 2,            // Use TemporallyStochasticSampler (stochastic temporal refresh)
-    ACCUMULATION = 3    // Use AccumulationSampler (probabilistic accumulation refinement)
+    ACCUMULATION = 3,   // Use AccumulationSampler (probabilistic accumulation refinement)
+    RESTIR = 4          // Use ReservoirSampler (WRS reservoir importance-weighted cache)
 };
 
 // ================================
@@ -308,6 +309,114 @@ struct AccumulationCacheMem {
             writeValue(idx, old_sum + new_value);
             writeCounter(idx, old_count + 1u);
         }
+    }
+#endif // __CUDACC__
+};
+
+// ================================
+// Reservoir Cache Memory Layout (float4: value, W_sum, w_selected, M)
+// ================================
+
+/**
+ * @brief GPU-resident 3D reservoir cache for ReSTIR-style WRS importance sampling
+ *
+ * Each voxel stores a Weighted Reservoir Sampling (WRS) reservoir packed as float4:
+ *   .x = sample_value  — selected INR scalar (the representative cached value)
+ *   .y = cached_time   — time coordinate at which this reservoir was seeded/restarted
+ *   .z = W_sum         — accumulated weight sum of all candidates seen
+ *   .w = M             — stream length (0 = empty; capped at max_M for freshness)
+ *
+ * Operation per sample request:
+ *   1. If M == 0 OR |cached_time - current_time| > time_epsilon (empty/stale):
+ *         evaluate INR, initialize fresh reservoir → return value.
+ *   2. If rand() < refresh_probability: evaluate INR, WRS-merge → return reservoir value.
+ *   3. Otherwise: return cached reservoir sample_value directly (cache hit).
+ *
+ * Time invalidation: cached_time is stored per-voxel. When the query time changes
+ * (e.g., the user moves the time slider), voxels from the previous time step are
+ * treated as empty and re-evaluated — eliminating temporal ghosting.
+ *
+ * WRS update: candidate (v, w) is accepted with probability w / (W_sum + w).
+ * When M reaches max_M the reservoir restarts fresh (value + time updated).
+ *
+ * Weight function: w = |value| + 1e-4f — biases toward high-density regions.
+ */
+struct ReservoirCacheMem {
+    cudaSurfaceObject_t cache;  // 3D surface object (float4 per voxel)
+    uint3 dims;                 // Grid dimensions
+    float3 bounds_min;          // World-space bounds min
+    float3 bounds_max;          // World-space bounds max
+    float refresh_probability;  // Probability of WRS update on cache hit (0=fully lazy, 1=always update)
+    float max_M;                // Cap on stream length for temporal freshness (e.g. 32)
+    float time_epsilon;         // Max |Δt| before treating voxel as stale (default: 1e-6f)
+
+#ifdef __CUDACC__
+    __device__ __forceinline__ int3 worldToGrid(float3 world_pos) const {
+        float3 normalized = make_float3(
+            (world_pos.x - bounds_min.x) / (bounds_max.x - bounds_min.x),
+            (world_pos.y - bounds_min.y) / (bounds_max.y - bounds_min.y),
+            (world_pos.z - bounds_min.z) / (bounds_max.z - bounds_min.z)
+        );
+        return make_int3(
+            __float2int_rd(normalized.x * dims.x),
+            __float2int_rd(normalized.y * dims.y),
+            __float2int_rd(normalized.z * dims.z)
+        );
+    }
+
+    __device__ __forceinline__ bool isValidIndex(int3 idx) const {
+        return idx.x >= 0 && idx.x < (int)dims.x &&
+               idx.y >= 0 && idx.y < (int)dims.y &&
+               idx.z >= 0 && idx.z < (int)dims.z;
+    }
+
+    __device__ __forceinline__ float4 read(int3 idx) const {
+        float4 val;
+        surf3Dread(&val, cache, idx.x * sizeof(float4), idx.y, idx.z);
+        return val;
+    }
+
+    __device__ __forceinline__ void write(int3 idx, float4 reservoir) const {
+        surf3Dwrite(reservoir, cache, idx.x * sizeof(float4), idx.y, idx.z);
+    }
+
+    __device__ __forceinline__ bool hasValidSample(float4 reservoir, float current_time) const {
+        // M > 0 means at least one sample; time must also match current query time
+        return reservoir.w > 0.5f && fabsf(reservoir.y - current_time) <= time_epsilon;
+    }
+
+    /**
+     * @brief WRS update: merge new sample (new_value, w=|new_value|+eps) into reservoir.
+     *
+     * float4 layout: .x=value, .y=cached_time, .z=W_sum, .w=M
+     *
+     * @param reservoir    Current float4 reservoir state
+     * @param new_value    Newly evaluated INR scalar
+     * @param rand_u       Uniform random in [0, 1) for accept/reject
+     * @param current_time Current query time (from coord.w)
+     * @return             Updated reservoir state
+     */
+    __device__ __forceinline__ float4 wrsUpdate(
+        float4 reservoir,
+        float  new_value,
+        float  rand_u,
+        float  current_time) const
+    {
+        const float new_w = fabsf(new_value) + 1e-4f;
+        const float M     = reservoir.w;
+
+        if (M < 0.5f || M >= max_M) {
+            // Empty or M-cap reached: start fresh with this sample at current_time
+            return make_float4(new_value, current_time, new_w, 1.0f);
+        }
+
+        // Standard WRS stream update (layout: .x=value, .y=cached_time, .z=W_sum, .w=M)
+        const float W_sum_new = reservoir.z + new_w;
+        float value_out = reservoir.x;
+        if (rand_u < new_w / W_sum_new) {
+            value_out = new_value;
+        }
+        return make_float4(value_out, reservoir.y, W_sum_new, M + 1.0f);
     }
 #endif // __CUDACC__
 };
@@ -595,6 +704,82 @@ public:
 };
 
 // ================================
+// Reservoir Sampler (ReSTIR-style WRS)
+// ================================
+
+/**
+ * @brief WRS reservoir sampler for importance-weighted INR caching
+ *
+ * Maintains a per-voxel float4 reservoir selected via Weighted Reservoir
+ * Sampling, biasing toward high-density (high |value|) INR positions.
+ *
+ * On each sample() call:
+ *   - Empty voxel    → evaluate INR, initialize reservoir, return value.
+ *   - Hit + refresh  → evaluate INR, WRS-merge into reservoir, return
+ *                      the reservoir's current best sample (not the new eval).
+ *   - Hit + no-refresh → return cached reservoir sample directly.
+ *
+ * The reservoir restarts automatically when M >= max_M, providing temporal
+ * freshness without explicit time tracking.
+ */
+template<typename INRModel>
+class ReservoirSampler : public SamplerBase<ReservoirSampler<INRModel>, INRModel> {
+    using Base = SamplerBase<ReservoirSampler<INRModel>, INRModel>;
+
+    ReservoirCacheMem cache_;
+    unsigned int seed_;
+
+    __device__ __forceinline__ float randf() {
+        seed_ = seed_ * 1664525u + 1013904223u;
+        return float(seed_) * (1.0f / 4294967296.0f);
+    }
+
+public:
+    __device__ __forceinline__ ReservoirSampler(
+        const INRModel* model,
+        ReservoirCacheMem cache,
+        unsigned int seed)
+        : Base(model), cache_(cache), seed_(seed) {}
+
+    __device__ __forceinline__ float sample_impl(float4 coord) {
+        float3 world_pos = make_float3(coord.x, coord.y, coord.z);
+        const float current_time = coord.w;
+
+        int3 idx = cache_.worldToGrid(world_pos);
+        if (!cache_.cache || !cache_.isValidIndex(idx)) {
+            return Base::model_->evaluate(coord);
+        }
+
+        float4 reservoir = cache_.read(idx);
+
+        if (!cache_.hasValidSample(reservoir, current_time)) {
+            // Empty or stale (time mismatch): evaluate INR, seed fresh reservoir
+            float val = Base::model_->evaluate(coord);
+            float w   = fabsf(val) + 1e-4f;
+            cache_.write(idx, make_float4(val, current_time, w, 1.0f));
+            return val;
+        }
+
+        // Reservoir has a valid sample at the current time
+        if (randf() < cache_.refresh_probability) {
+            // Stochastic WRS update: evaluate and potentially replace
+            float val      = Base::model_->evaluate(coord);
+            float rand_u   = randf();
+            float4 new_res = cache_.wrsUpdate(reservoir, val, rand_u, current_time);
+            cache_.write(idx, new_res);
+            return new_res.x;
+        }
+
+        // Fast path: return cached representative
+        return reservoir.x;
+    }
+
+    __device__ __forceinline__ const ReservoirCacheMem& getCache() const {
+        return cache_;
+    }
+};
+
+// ================================
 // Sampler Factory Functions
 // ================================
 
@@ -679,12 +864,12 @@ makeAccumulationSampler(const INRModel* model, AccumulationCacheMem cache, unsig
 
 /**
  * @brief Create an accumulation sampler from device pointer
- * 
+ *
  * Convenience function that reads AccumulationCacheMem from device pointer.
  * Use when cache descriptor is stored in launch params.
  */
 template<typename INRModel>
-__device__ __forceinline__ AccumulationSampler<INRModel> 
+__device__ __forceinline__ AccumulationSampler<INRModel>
 makeAccumulationSampler(const INRModel* model, AccumulationCacheMem* d_cache, unsigned int seed) {
     AccumulationCacheMem cache;
     if (d_cache) {
@@ -698,6 +883,38 @@ makeAccumulationSampler(const INRModel* model, AccumulationCacheMem* d_cache, un
         cache.accumulation_probability = 0.5f;
     }
     return AccumulationSampler<INRModel>(model, cache, seed);
+}
+
+/**
+ * @brief Create a ReSTIR reservoir sampler
+ */
+template<typename INRModel>
+__device__ __forceinline__ ReservoirSampler<INRModel>
+makeReservoirSampler(const INRModel* model, ReservoirCacheMem cache, unsigned int seed) {
+    return ReservoirSampler<INRModel>(model, cache, seed);
+}
+
+/**
+ * @brief Create a ReSTIR reservoir sampler from device pointer
+ *
+ * Convenience function that reads ReservoirCacheMem from device pointer.
+ */
+template<typename INRModel>
+__device__ __forceinline__ ReservoirSampler<INRModel>
+makeReservoirSampler(const INRModel* model, ReservoirCacheMem* d_cache, unsigned int seed) {
+    ReservoirCacheMem cache;
+    if (d_cache) {
+        cache = *d_cache;
+    } else {
+        cache.cache = 0;
+        cache.dims = make_uint3(0, 0, 0);
+        cache.bounds_min = make_float3(0, 0, 0);
+        cache.bounds_max = make_float3(0, 0, 0);
+        cache.refresh_probability = 0.1f;
+        cache.max_M = 32.0f;
+        cache.time_epsilon = 1e-6f;
+    }
+    return ReservoirSampler<INRModel>(model, cache, seed);
 }
 
 #endif // __CUDACC__

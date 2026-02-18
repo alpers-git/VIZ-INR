@@ -145,7 +145,10 @@ __global__ void wf_init_rays_kernel(
     }
 }
 
-__global__ void wf_traverse_kernel(
+// __launch_bounds__(128): launched with 128 threads/block.
+// Lets ptxas optimize register allocation for this thread count.
+__global__ __launch_bounds__(128)
+void wf_traverse_kernel(
     TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
@@ -957,4 +960,39 @@ extern "C" void launch_clear_accumulation_cache(
     );
 
     clear_accumulation_cache_kernel<<<grid_size, block_size>>>(value_cache, counter_cache, dims);
+}
+
+//=============================================================================
+// RESERVOIR CACHE CLEAR KERNEL (float4: value, W_sum, w_selected, M)
+//=============================================================================
+
+/**
+ * @brief Reset all reservoir voxels to empty state (M = 0).
+ *
+ * Writing all-zeros sets M = 0.0f which the device-side hasValidSample()
+ * test treats as "empty", causing a full INR evaluation on next access.
+ */
+__global__ void clear_reservoir_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (x >= dims.x || y >= dims.y || z >= dims.z)
+        return;
+
+    float4 empty = make_float4(0.0f, 0.0f, 0.0f, 0.0f);  // M (.w) = 0 → empty
+    surf3Dwrite(empty, cache, x * sizeof(float4), y, z);
+}
+
+extern "C" void launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 dims)
+{
+    dim3 block_size(8, 8, 8);
+    dim3 grid_size(
+        (dims.x + block_size.x - 1) / block_size.x,
+        (dims.y + block_size.y - 1) / block_size.y,
+        (dims.z + block_size.z - 1) / block_size.z
+    );
+
+    clear_reservoir_cache_kernel<<<grid_size, block_size>>>(cache, dims);
 }

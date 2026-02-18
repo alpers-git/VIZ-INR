@@ -125,13 +125,15 @@ struct NoCacheTag {};
 struct LazyCacheTag {};
 struct TSSCacheTag {};
 struct AccumulationCacheTag {};
+struct ReservoirCacheTag {};
 
 // Map CacheStrategy enum to tag type
 template<CacheStrategy S> struct CacheTagFor;
-template<> struct CacheTagFor<CacheStrategy::NONE> { using type = NoCacheTag; };
-template<> struct CacheTagFor<CacheStrategy::LAZY> { using type = LazyCacheTag; };
-template<> struct CacheTagFor<CacheStrategy::TSS> { using type = TSSCacheTag; };
-template<> struct CacheTagFor<CacheStrategy::ACCUMULATION> { using type = AccumulationCacheTag; };
+template<> struct CacheTagFor<CacheStrategy::NONE>        { using type = NoCacheTag; };
+template<> struct CacheTagFor<CacheStrategy::LAZY>        { using type = LazyCacheTag; };
+template<> struct CacheTagFor<CacheStrategy::TSS>         { using type = TSSCacheTag; };
+template<> struct CacheTagFor<CacheStrategy::ACCUMULATION>{ using type = AccumulationCacheTag; };
+template<> struct CacheTagFor<CacheStrategy::RESTIR>      { using type = ReservoirCacheTag; };
 
 template<CacheStrategy S>
 using CacheTag = typename CacheTagFor<S>::type;
@@ -287,6 +289,80 @@ __device__ __forceinline__ void cache_update(
     AccumulationCacheMem* cache = reinterpret_cast<AccumulationCacheMem*>(cache_ptr);
     float3 world_pos = make_float3(coord.x, coord.y, coord.z);
     cache->accumulate(world_pos, value);
+}
+
+// ----------------------------------------------------------------------------
+// ReSTIR Reservoir cache_lookup / cache_update
+// ----------------------------------------------------------------------------
+
+/**
+ * @brief Check reservoir cache for a coordinate.
+ *
+ * Returns true (cache hit) when the voxel has a valid reservoir sample AND
+ * the stochastic refresh decision says "reuse".  Returns false (miss) when:
+ *   - Voxel is empty (M == 0), or
+ *   - rand() < refresh_probability (force WRS update).
+ *
+ * On a hit, cached_value is set to the reservoir's representative sample.
+ */
+__device__ __forceinline__ bool cache_lookup(
+    ReservoirCacheTag,
+    float4 coord,
+    float& cached_value,
+    void* cache_ptr,
+    unsigned int seed)
+{
+    if (!cache_ptr) return false;
+    ReservoirCacheMem* cache = reinterpret_cast<ReservoirCacheMem*>(cache_ptr);
+    float3 world_pos = make_float3(coord.x, coord.y, coord.z);
+
+    int3 idx = cache->worldToGrid(world_pos);
+    if (!cache->isValidIndex(idx)) return false;
+
+    float4 reservoir = cache->read(idx);
+    if (!cache->hasValidSample(reservoir, coord.w)) return false;  // Empty or stale voxel
+
+    // Stochastic refresh: compute per-lane random with the provided seed
+    seed = seed * 1664525u + 1013904223u;
+    float rand_val = float(seed) * (1.0f / 4294967296.0f);
+    if (rand_val < cache->refresh_probability) return false;  // Force WRS update
+
+    cached_value = reservoir.x;
+    return true;
+}
+
+/**
+ * @brief WRS-merge a newly evaluated INR value into the reservoir for this voxel.
+ *
+ * Derives the accept/reject random from the voxel index + value (deterministic
+ * hash) to avoid needing an external RNG state.  Quality is sufficient for
+ * reservoir selection purposes.
+ */
+__device__ __forceinline__ void cache_update(
+    ReservoirCacheTag,
+    float4 coord,
+    float value,
+    void* cache_ptr)
+{
+    if (!cache_ptr) return;
+    ReservoirCacheMem* cache = reinterpret_cast<ReservoirCacheMem*>(cache_ptr);
+    float3 world_pos = make_float3(coord.x, coord.y, coord.z);
+
+    int3 idx = cache->worldToGrid(world_pos);
+    if (!cache->isValidIndex(idx)) return;
+
+    float4 reservoir = cache->read(idx);
+
+    // Derive a pseudo-random accept/reject decision from position + value
+    unsigned int h = __float_as_uint(value)
+        ^ (unsigned int)(idx.x * 73856093)
+        ^ (unsigned int)(idx.y * 19349669)
+        ^ (unsigned int)(idx.z * 83492791);
+    h = h * 1664525u + 1013904223u;
+    float rand_u = float(h) * (1.0f / 4294967296.0f);
+
+    float4 new_res = cache->wrsUpdate(reservoir, value, rand_u, coord.w);
+    cache->write(idx, new_res);
 }
 
 // ============================================================================
@@ -497,7 +573,12 @@ __device__ void sample_batch_scalar(
  * The WMMA heavy-lifting is behind __noinline__ do_evaluate_batch (compiled
  * once), so the 4 switch arms only duplicate the lightweight cache glue.
  */
-__global__ void batched_inr_evaluate_kernel(
+// __launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)
+// 64 threads = 2 warps/block.  minBlocks=2 tells ptxas to target ≤64 regs/thread
+// so 2 blocks (4 warps) can co-reside on an SM.  This keeps register pressure
+// in check and avoids spills while maintaining the same occupancy.
+__global__ __launch_bounds__(64, 2)
+void batched_inr_evaluate_kernel(
     const float4* __restrict__ sample_coords,
     float* __restrict__ sample_values,
     int sample_count,
@@ -512,6 +593,7 @@ __global__ void batched_inr_evaluate_kernel(
         case 1: cache_ptr = launchParams.surfaceCache; break;
         case 2: cache_ptr = launchParams.temporalCache; break;
         case 3: cache_ptr = launchParams.accumulationCache; break;
+        case 4: cache_ptr = launchParams.reservoirCache; break;
     }
 
     // Base seed from launch params
@@ -550,7 +632,8 @@ __global__ void batched_inr_evaluate_kernel(
             case 0:  sample_batch_warp<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
             case 1:  sample_batch_warp<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
             case 2:  sample_batch_warp<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
-            default: sample_batch_warp<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
         }
     } else {
         // Scalar fallback path
@@ -561,7 +644,8 @@ __global__ void batched_inr_evaluate_kernel(
             case 0:  sample_batch_scalar<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
             case 1:  sample_batch_scalar<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
             case 2:  sample_batch_scalar<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
-            default: sample_batch_scalar<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
         }
     }
 }
@@ -591,25 +675,41 @@ __host__ inline void launch_batched_inr_evaluate(
 {
     if (sample_count <= 0) return;
 
-    // 1 warp per block: each block handles exactly TC_BATCH_SIZE (16) samples.
-    // With TCSharedMemory reduced to ~17.6 KB (half accum, no buffer_b),
-    // BatchEvalWorkspace fits in ~18 KB → 5 blocks/SM on Ada vs 1 block/SM before.
-    constexpr int WARPS_PER_BLOCK = 1;
-    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * TC_BATCH_SIZE;
+    // 2 warps per block: each block handles 2 × TC_BATCH_SIZE = 32 samples.
+    // Each warp has its own independent BatchEvalWorkspace in shared memory.
+    // With 2 warps/block at ~45 KB smem, 2 blocks/SM can co-reside → 4 warps/SM
+    // on Ada (100 KB smem).  Compared to 1 warp/block × 4 blocks:
+    //   - Same warp-level parallelism (4 warps/SM)
+    //   - 2× fewer block launches → lower scheduler overhead
+    //   - Better L1 data sharing between sibling warps in the same block
+    constexpr int WARPS_PER_BLOCK = 2;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;  // 64
+    constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * TC_BATCH_SIZE;  // 32
 
     int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
 
     // Shared memory: allocate per-warp workspace only when TC path is active.
     // Scalar path uses 0 shared memory; avoids over-reservation that would
     // reduce occupancy on non-TC launches.
-    // ~18 KB is well within the default 48 KB limit — no cudaFuncSetAttribute needed.
     size_t shared_mem_size = use_tensor_cores
         ? WARPS_PER_BLOCK * sizeof(BatchEvalWorkspace)
         : 0u;
 
+    // On SM 8.0+, blocks using >48 KB dynamic shared memory require an
+    // explicit opt-in.  ~45 KB is close to the 48 KB default, so we
+    // unconditionally raise the limit to avoid silent launch failures.
+    // This is a no-op on boards where the limit is already sufficient.
+    static bool smem_configured = false;
+    if (!smem_configured && shared_mem_size > 0) {
+        cudaFuncSetAttribute(
+            batched_inr_evaluate_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_mem_size));
+        smem_configured = true;
+    }
+
     batched_inr_evaluate_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
-        sample_coords, sample_values, sample_count, cache_strategy & 0x3);
+        sample_coords, sample_values, sample_count, cache_strategy & 0x7);
 }
 
 } // namespace batched_sampler

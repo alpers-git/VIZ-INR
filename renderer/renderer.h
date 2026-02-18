@@ -221,7 +221,7 @@ public:
     float& getTimeStep() override { return timeStep; }
     
     // Cache control
-    void setCacheStrategy(int strategy);  // 0 = none, 1 = lazy, 2 = temporal_lazy
+    void setCacheStrategy(int strategy);  // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accumulation, 4 = restir
     int getCacheStrategy() const;
     bool isCacheEnabled() const;
     void setCacheSize(int sizeMB);
@@ -232,6 +232,12 @@ public:
     
     void setAccumulationProbability(float probability);  // For accumulation cache
     float getAccumulationProbability() const;
+
+    // ReSTIR reservoir cache controls (strategy 4)
+    void setReservoirRefreshProbability(float prob);  // Probability of WRS update on hit (0=lazy, 1=always)
+    float getReservoirRefreshProbability() const;
+    void setReservoirMaxM(float maxM);                // M cap for temporal freshness (default 32)
+    float getReservoirMaxM() const;
 
     // Ray budgeting (adaptive per-pixel update rate)
     void setEnableRayBudgeting(bool enable);

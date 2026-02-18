@@ -54,12 +54,15 @@ struct LaunchParameters {
     unsigned int frameID;               // Current frame ID for temporal effects
     
     // Cache parameters
-    int cacheStrategy;                  // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accumulation
+    int cacheStrategy;                  // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accumulation, 4 = restir
     void* surfaceCache;                 // Device pointer to CacheMem struct (3D voxel cache)
     void* temporalCache;                // Device pointer to TemporalCacheMem struct (float2 cache)
     void* accumulationCache;            // Device pointer to AccumulationCacheMem struct
+    void* reservoirCache;               // Device pointer to ReservoirCacheMem struct (float4 WRS cache)
     float temporalSensitivity;          // Controls stochastic refresh rate (higher = more aggressive)
     float accumulationProbability;      // Probability of refining cached samples (0-1, higher = more refinement)
+    float reservoirRefreshProbability;  // Probability of WRS update on reservoir hit (0=lazy, 1=always)
+    float reservoirMaxM;                // Reservoir stream-length cap for temporal freshness (default 32)
     
     // Ray budgeting (adaptive per-pixel update rate)
     unsigned char* rayBudgetBuffer;     // Per-pixel skip countdown (0 = render this frame, >0 = skip)

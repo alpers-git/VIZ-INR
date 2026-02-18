@@ -43,6 +43,9 @@ extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t surface, uint3 d
 extern "C" void launch_clear_accumulation_cache(
     cudaSurfaceObject_t value_cache, cudaSurfaceObject_t counter_cache, uint3 dims);
 
+// Reservoir cache clear kernel (defined in renderer_wavefront.cu)
+extern "C" void launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 dims);
+
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
     do { \
@@ -123,9 +126,18 @@ struct Renderer::Impl {
     AccumulationCacheMem* d_accumulation_cache; // Device memory for AccumulationCacheMem struct
     uint3 accum_cache_dims;                    // Grid dimensions of accumulation cache
     float accumulation_probability;            // Probability of refining cached samples
-    
+
+    // ReSTIR Reservoir 3D voxel cache (float4: value, W_sum, w_selected, M)
+    cudaArray_t d_reservoir_array;              // 3D CUDA array for reservoir cache
+    cudaSurfaceObject_t d_reservoir_surface;    // Surface object for read/write
+    ReservoirCacheMem* d_reservoir_cache;       // Device memory for ReservoirCacheMem struct
+    uint3 reservoir_cache_dims;                 // Grid dimensions of reservoir cache
+    float reservoir_refresh_probability;        // WRS refresh probability (0=lazy, 1=always update)
+    float reservoir_max_M;                      // M cap for temporal freshness (default 32)
+    float reservoir_time_epsilon;               // Max |Δt| before treating voxel as stale (default 1e-6f)
+
     int cache_size_mb;                  // Cache size in MB
-    int cache_strategy;                 // 0 = none, 1 = lazy, 2 = temporal_lazy
+    int cache_strategy;                 // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accum, 4 = restir
     
     // Current allocated sizes
     uint2 current_render_resolution;
@@ -175,6 +187,13 @@ struct Renderer::Impl {
              d_accumulation_cache(nullptr),
              accum_cache_dims({0, 0, 0}),
              accumulation_probability(0.5f),
+             d_reservoir_array(nullptr),
+             d_reservoir_surface(0),
+             d_reservoir_cache(nullptr),
+             reservoir_cache_dims({0, 0, 0}),
+             reservoir_refresh_probability(0.1f),
+             reservoir_max_M(32.0f),
+             reservoir_time_epsilon(1e-6f),
              cache_size_mb(0),
              cache_strategy(1),  // Default to lazy cache
              current_render_resolution({0, 0}),
@@ -210,8 +229,11 @@ struct Renderer::Impl {
         launchParams.surfaceCache = nullptr;
         launchParams.temporalCache = nullptr;
         launchParams.accumulationCache = nullptr;
+        launchParams.reservoirCache = nullptr;
         launchParams.temporalSensitivity = 1.0f;  // Default sensitivity
         launchParams.accumulationProbability = 0.5f;  // Default refinement probability
+        launchParams.reservoirRefreshProbability = 0.1f;
+        launchParams.reservoirMaxM = 32.0f;
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
         
         // Initialize point light parameters
@@ -306,7 +328,22 @@ struct Renderer::Impl {
             d_accumulation_cache = nullptr;
         }
         launchParams.accumulationCache = nullptr;
-        
+
+        // Free reservoir cache
+        if (d_reservoir_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_reservoir_surface));
+            d_reservoir_surface = 0;
+        }
+        if (d_reservoir_array) {
+            CUDA_CHECK(cudaFreeArray(d_reservoir_array));
+            d_reservoir_array = nullptr;
+        }
+        if (d_reservoir_cache) {
+            CUDA_CHECK(cudaFree(d_reservoir_cache));
+            d_reservoir_cache = nullptr;
+        }
+        launchParams.reservoirCache = nullptr;
+
         // Free host-side transfer function cache
         delete h_transferFunction;
         h_transferFunction = nullptr;
@@ -824,11 +861,97 @@ struct Renderer::Impl {
         if (!d_accum_value_surface || !d_accum_counter_surface || accum_cache_dims.x == 0) {
             return;
         }
-        
+
         // Reinitialize both surfaces to 0 using GPU kernels
         launch_clear_accumulation_cache(d_accum_value_surface, d_accum_counter_surface, accum_cache_dims);
     }
-    
+
+    void allocateReservoirCache(int sizeMB, float3 boundsMin, float3 boundsMax,
+                                float refresh_prob, float max_m)
+    {
+        // Free existing reservoir cache if any
+        if (d_reservoir_surface) {
+            CUDA_CHECK(cudaDestroySurfaceObject(d_reservoir_surface));
+            d_reservoir_surface = 0;
+        }
+        if (d_reservoir_array) {
+            CUDA_CHECK(cudaFreeArray(d_reservoir_array));
+            d_reservoir_array = nullptr;
+        }
+        if (d_reservoir_cache) {
+            CUDA_CHECK(cudaFree(d_reservoir_cache));
+            d_reservoir_cache = nullptr;
+        }
+
+        // Each voxel is float4 = 16 bytes
+        const size_t bytes   = static_cast<size_t>(sizeMB) * 1024 * 1024;
+        const size_t voxels  = bytes / sizeof(float4);
+        const size_t dimSize = static_cast<size_t>(cbrt(static_cast<double>(voxels)));
+        const size_t finalDim = std::max(static_cast<size_t>(2), dimSize);
+
+        reservoir_cache_dims = make_uint3(
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim),
+            static_cast<unsigned int>(finalDim)
+        );
+
+        // Create float4 3D CUDA array
+        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc(32, 32, 32, 32, cudaChannelFormatKindFloat);
+        cudaExtent extent = make_cudaExtent(reservoir_cache_dims.x, reservoir_cache_dims.y, reservoir_cache_dims.z);
+        CUDA_CHECK(cudaMalloc3DArray(&d_reservoir_array, &channelDesc, extent, cudaArraySurfaceLoadStore));
+
+        // Initialize to zero (M == 0 → empty reservoirs)
+        const size_t totalVoxels = static_cast<size_t>(reservoir_cache_dims.x) *
+                                    reservoir_cache_dims.y * reservoir_cache_dims.z;
+        std::vector<float4> h_init(totalVoxels, make_float4(0.f, 0.f, 0.f, 0.f));
+
+        cudaMemcpy3DParms copyParams = {0};
+        copyParams.srcPtr  = make_cudaPitchedPtr(h_init.data(),
+                                                  reservoir_cache_dims.x * sizeof(float4),
+                                                  reservoir_cache_dims.x,
+                                                  reservoir_cache_dims.y);
+        copyParams.dstArray = d_reservoir_array;
+        copyParams.extent   = extent;
+        copyParams.kind     = cudaMemcpyHostToDevice;
+        CUDA_CHECK(cudaMemcpy3D(&copyParams));
+
+        // Create surface object
+        cudaResourceDesc resDesc;
+        memset(&resDesc, 0, sizeof(resDesc));
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = d_reservoir_array;
+        CUDA_CHECK(cudaCreateSurfaceObject(&d_reservoir_surface, &resDesc));
+
+        // Allocate and fill the ReservoirCacheMem descriptor on device
+        CUDA_CHECK(cudaMalloc(&d_reservoir_cache, sizeof(ReservoirCacheMem)));
+
+        ReservoirCacheMem h_res_cache;
+        h_res_cache.cache                = d_reservoir_surface;
+        h_res_cache.dims                 = reservoir_cache_dims;
+        h_res_cache.bounds_min           = boundsMin;
+        h_res_cache.bounds_max           = boundsMax;
+        h_res_cache.refresh_probability  = refresh_prob;
+        h_res_cache.max_M                = max_m;
+        h_res_cache.time_epsilon         = reservoir_time_epsilon;
+        CUDA_CHECK(cudaMemcpy(d_reservoir_cache, &h_res_cache, sizeof(ReservoirCacheMem), cudaMemcpyHostToDevice));
+
+        // Update launch params
+        launchParams.reservoirCache             = d_reservoir_cache;
+        launchParams.reservoirRefreshProbability = refresh_prob;
+        launchParams.reservoirMaxM               = max_m;
+        cache_size_mb = sizeMB;
+
+        std::cout << "Allocated ReSTIR reservoir cache: " << reservoir_cache_dims.x << "x"
+                  << reservoir_cache_dims.y << "x" << reservoir_cache_dims.z
+                  << " (" << sizeMB << " MB, " << totalVoxels << " voxels, "
+                  << "refresh_prob=" << refresh_prob << ", max_M=" << max_m << ")" << std::endl;
+    }
+
+    void clearReservoirCache() {
+        if (!d_reservoir_surface || reservoir_cache_dims.x == 0) return;
+        launch_clear_reservoir_cache(d_reservoir_surface, reservoir_cache_dims);
+    }
+
     void checkTimeStepChange(float currentTimeStep) {
         if (!launchParams.macrocellGrid || numTemporalGrids <= 1) {
             return;
@@ -1273,8 +1396,8 @@ INR::ModelType Renderer::getModelType() const {
 }
 
 void Renderer::setCacheStrategy(int strategy) {
-    // Support NONE (0), LAZY (1), TEMPORAL_LAZY (2), and ACCUMULATION (3)
-    if (strategy < 0 || strategy > 3) {
+    // Support NONE (0), LAZY (1), TEMPORAL_LAZY (2), ACCUMULATION (3), RESTIR (4)
+    if (strategy < 0 || strategy > 4) {
         std::cout << "Invalid cache strategy " << strategy << ". Using NONE." << std::endl;
         strategy = 0;
     }
@@ -1303,7 +1426,15 @@ void Renderer::setCacheStrategy(int strategy) {
         CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
         pimpl_->allocateAccumulationCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max, pimpl_->accumulation_probability);
     }
-    
+
+    // If switching TO ReSTIR reservoir cache and it's not allocated, allocate it
+    if (strategy == 4 && oldStrategy != 4 && pimpl_->cache_size_mb > 0 && !pimpl_->d_reservoir_cache) {
+        AABox<float3> h_bounds;
+        CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
+        pimpl_->allocateReservoirCache(pimpl_->cache_size_mb, h_bounds.min, h_bounds.max,
+                                       pimpl_->reservoir_refresh_probability, pimpl_->reservoir_max_M);
+    }
+
     resetAccumulation();
 }
 
@@ -1332,6 +1463,10 @@ void Renderer::setCacheSize(int sizeMB) {
     } else if (pimpl_->cache_strategy == 3) {
         // Accumulation cache
         pimpl_->allocateAccumulationCache(sizeMB, h_bounds.min, h_bounds.max, pimpl_->accumulation_probability);
+    } else if (pimpl_->cache_strategy == 4) {
+        // ReSTIR reservoir cache
+        pimpl_->allocateReservoirCache(sizeMB, h_bounds.min, h_bounds.max,
+                                       pimpl_->reservoir_refresh_probability, pimpl_->reservoir_max_M);
     }
 }
 
@@ -1370,6 +1505,40 @@ void Renderer::setAccumulationProbability(float probability) {
 
 float Renderer::getAccumulationProbability() const {
     return pimpl_->accumulation_probability;
+}
+
+void Renderer::setReservoirRefreshProbability(float prob) {
+    prob = std::max(0.0f, std::min(1.0f, prob));
+    pimpl_->reservoir_refresh_probability = prob;
+    pimpl_->launchParams.reservoirRefreshProbability = prob;
+
+    if (pimpl_->d_reservoir_cache) {
+        ReservoirCacheMem h_cache;
+        CUDA_CHECK(cudaMemcpy(&h_cache, pimpl_->d_reservoir_cache, sizeof(ReservoirCacheMem), cudaMemcpyDeviceToHost));
+        h_cache.refresh_probability = prob;
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_reservoir_cache, &h_cache, sizeof(ReservoirCacheMem), cudaMemcpyHostToDevice));
+    }
+}
+
+float Renderer::getReservoirRefreshProbability() const {
+    return pimpl_->reservoir_refresh_probability;
+}
+
+void Renderer::setReservoirMaxM(float maxM) {
+    maxM = std::max(2.0f, maxM);
+    pimpl_->reservoir_max_M = maxM;
+    pimpl_->launchParams.reservoirMaxM = maxM;
+
+    if (pimpl_->d_reservoir_cache) {
+        ReservoirCacheMem h_cache;
+        CUDA_CHECK(cudaMemcpy(&h_cache, pimpl_->d_reservoir_cache, sizeof(ReservoirCacheMem), cudaMemcpyDeviceToHost));
+        h_cache.max_M = maxM;
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_reservoir_cache, &h_cache, sizeof(ReservoirCacheMem), cudaMemcpyHostToDevice));
+    }
+}
+
+float Renderer::getReservoirMaxM() const {
+    return pimpl_->reservoir_max_M;
 }
 
 void Renderer::setEnableRayBudgeting(bool enable) {
@@ -1441,6 +1610,8 @@ void Renderer::clearCache() {
         pimpl_->clearTemporalCache();
     } else if (pimpl_->cache_strategy == 3) {
         pimpl_->clearAccumulationCache();
+    } else if (pimpl_->cache_strategy == 4) {
+        pimpl_->clearReservoirCache();
     }
     resetAccumulation();
 }

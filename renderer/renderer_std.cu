@@ -283,7 +283,8 @@ __device__ void visualize_macrocells(const Ray &ray, float dt, float2 range,
 //=============================================================================
 
 template<RenderStrategy Strategy, CacheStrategy Cache, typename INRModel>
-__global__ void render_kernel(unsigned char *framebuffer, int width, int height)
+__global__ __launch_bounds__(256)
+void render_kernel(unsigned char *framebuffer, int width, int height)
 {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;

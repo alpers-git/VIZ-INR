@@ -50,14 +50,18 @@ constexpr int TC_BATCH_SIZE = 16;
 struct TCSharedMemory {
     // Single FP16 activation buffer — used in-place (no ping-pong needed).
     // Gaussian encoding writes here; each linear layer reads then overwrites it.
-    half buffer_a[TC_BATCH_SIZE * HIDDEN_DIM];    // 8KB
+    // Tiled col-major: [NUM_HIDDEN_TILES][WMMA_N][B_TILE_STRIDE].  B_TILE_STRIDE=24
+    // (WMMA_K + 8 pad) reduces load bank conflicts from 8-way → 4-way.
+    // Pad must be multiple of 8 for WMMA ldm alignment requirement.
+    half buffer_a[NUM_HIDDEN_TILES * WMMA_N * B_TILE_STRIDE];  // 12KB (was 8KB)
 
     // UNION: projections is only used during Gaussian encoding;
     // accum is only used during linear layers. They never overlap in time.
-    // Using half accum reduces this from 16KB → 8KB, matching projections exactly.
+    // Accum uses col-major stride ACCUM_STRIDE=264 (HIDDEN_DIM + 8 pad) to reduce
+    // the 16-way store bank conflict → 4-way (ldm must be mult of 8 for WMMA).
     union {
-        half  accum[TC_BATCH_SIZE * HIDDEN_DIM];  // 8KB — WMMA half-accumulator output
-        float projections[TC_BATCH_SIZE * 128];   // 8KB — Gaussian encoding FP32 scratch
+        half  accum[TC_BATCH_SIZE * ACCUM_STRIDE]; // ~8.25KB — padded WMMA half-accumulator
+        float projections[TC_BATCH_SIZE * 128];    // 8KB — Gaussian encoding FP32 scratch
     };
 
     // Triple-buffered weight tiles for 3-stage cp.async prefetching.
@@ -69,9 +73,8 @@ struct TCSharedMemory {
     // Final outputs (one float per sample)
     float outputs[TC_BATCH_SIZE];                  // 64 bytes
 
-    // Total per warp: 8 + 8 + 1.5 + 0.0625 ≈ 17.6KB  (was 33.6KB)
-    // Removing buffer_b (-8KB) + half accum (-8KB) = -16KB per warp.
-    // At WARPS_PER_BLOCK=1: ~18KB/block → 5 blocks/SM on Ada (vs 1 block/SM before).
+    // Total per warp: 12 + 8.25 + 1.5 + 0.0625 ≈ 21.8KB
+    // At WARPS_PER_BLOCK=1: ~22KB/block → 4 blocks/SM on Ada (100KB smem).
 };
 
 /**
@@ -110,7 +113,7 @@ __device__ void batch_gaussian_encoding(
             float projection = 0.0f;
             #pragma unroll
             for (int i = 0; i < NumInputs; ++i) {
-                projection += gaussian_matrix[i * NumFeatures + j] * input[i];
+                projection += __ldg(&gaussian_matrix[i * NumFeatures + j]) * input[i];
             }
             projection *= TWO_PI;
             
@@ -152,14 +155,14 @@ __device__ void batch_gaussian_encoding_cooperative(
         int sample_idx = idx / NumFeatures;
         int feat_idx = idx % NumFeatures;
         
-        // Load coordinate directly (coalesced for sequential sample_idx)
+        // Load coordinate (may be shared memory via BatchEvalWorkspace::miss_coords)
         float4 coord = coords[sample_idx];
         float input[NumInputs] = {coord.w, coord.z, coord.y, coord.x};
         
         float projection = 0.0f;
         #pragma unroll
         for (int i = 0; i < NumInputs; ++i) {
-            projection += gaussian_matrix[i * NumFeatures + feat_idx] * input[i];
+            projection += __ldg(&gaussian_matrix[i * NumFeatures + feat_idx]) * input[i];
         }
         smem_projections[idx] = projection * TWO_PI;
     }
@@ -184,8 +187,8 @@ __device__ void batch_gaussian_encoding_cooperative(
         int k_tile_s = (feat + NumFeatures) / WMMA_K;
         int local_s  = (feat + NumFeatures) % WMMA_K;
 
-        smem_encoded[k_tile_c * (WMMA_K * WMMA_N) + sample * WMMA_K + local_c] = __float2half(c);
-        smem_encoded[k_tile_s * (WMMA_K * WMMA_N) + sample * WMMA_K + local_s] = __float2half(s);
+        smem_encoded[k_tile_c * (B_TILE_STRIDE * WMMA_N) + sample * B_TILE_STRIDE + local_c] = __float2half(c);
+        smem_encoded[k_tile_s * (B_TILE_STRIDE * WMMA_N) + sample * B_TILE_STRIDE + local_s] = __float2half(s);
     }
     
     __syncwarp();
@@ -279,7 +282,7 @@ struct FCNNModelTC {
             float bias_reg[8];
             #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                bias_reg[b] = layer_bias[lane + b * 32];
+                bias_reg[b] = __ldg(&layer_bias[lane + b * 32]);
             }
 
             constexpr int total_elements = TC_BATCH_SIZE * HIDDEN_DIM;
@@ -289,10 +292,10 @@ struct FCNNModelTC {
                 int k_tile  = feat >> 4;    // feat / WMMA_K  (power-of-2)
                 int local_k = feat & 0xF;   // feat % WMMA_K
 
-                // accum holds half values — convert to FP32 for Swish precision
-                float x = __half2float(smem.accum[i]) + bias_reg[(i >> 5) & 7];
+                // accum uses padded stride ACCUM_STRIDE (258) to avoid bank conflicts
+                float x = __half2float(smem.accum[sample * ACCUM_STRIDE + feat]) + bias_reg[(i >> 5) & 7];
                 float swish = x * __frcp_rn(1.0f + __expf(-x));
-                smem.buffer_a[k_tile * (WMMA_K * WMMA_N) + sample * WMMA_K + local_k] = __float2half(swish);
+                smem.buffer_a[k_tile * (B_TILE_STRIDE * WMMA_N) + sample * B_TILE_STRIDE + local_k] = __float2half(swish);
             }
 
             __syncwarp();
@@ -326,7 +329,7 @@ private:
         float w_reg[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            w_reg[k] = w[lane + k * 32];
+            w_reg[k] = __ldg(&w[lane + k * 32]);
         }
         
         // ---- Accumulate partial sums for ALL samples simultaneously ----
@@ -344,15 +347,15 @@ private:
             float wk = w_reg[k];
             #pragma unroll
             for (int s = 0; s < TC_BATCH_SIZE; ++s) {
-                // Input is tiled col-major: [NUM_K_TILES][WMMA_N][WMMA_K].
-                // Consecutive samples are only 16 halfs apart (vs 256 row-major),
-                // improving cache-line reuse across the sample loop.
-                partial[s] += wk * __half2float(input[k_tile * (WMMA_K * WMMA_N) + s * WMMA_K + local_k]);
+                // Input is tiled col-major: [NUM_K_TILES][WMMA_N][B_TILE_STRIDE].
+                // B_TILE_STRIDE=18 padding eliminates 4-way bank conflicts.
+                // Consecutive samples are only 18 halfs apart, improving cache reuse.
+                partial[s] += wk * __half2float(input[k_tile * (B_TILE_STRIDE * WMMA_N) + s * B_TILE_STRIDE + local_k]);
             }
         }
         
         // ---- Warp-reduce every sample ----
-        float bias_val = b[0];
+        float bias_val = __ldg(&b[0]);
         #pragma unroll
         for (int s = 0; s < TC_BATCH_SIZE; ++s) {
             #pragma unroll
