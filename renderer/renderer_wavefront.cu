@@ -202,16 +202,14 @@ __global__ void wf_traverse_kernel(
     if (!isnan(state.sample)) {
         float scalar = state.sample;
 
-        // Update macrocell min/max statistics — PRIMARY RAYS ONLY.
-        // had_primary_hit is false during primary traversal, true after shadow_init.
-        // Shadow samples must not feed back into the extinction grid:
-        //   (a) shadow rays travel toward the light, not the camera — their samples
-        //       are geometrically unrepresentative of the primary view direction, and
-        //   (b) the previous non-atomic float2 read-modify-write caused race conditions
-        //       when multiple shadow rays hit the same cell concurrently.
-        // Use updateIfBetter (atomicCAS) so concurrent primary rays are also safe.
-        if (!state.had_primary_hit && grid_ptr->d_minmax) {
-            grid_ptr->updateIfBetter(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z, scalar);
+        // Update macrocell min/max statistics
+        if (grid_ptr->d_minmax) {
+            int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
+            float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
+            grid_ptr->d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
         }
 
         // Apply transfer function for collision test
@@ -384,9 +382,10 @@ __global__ void unified_finalize_kernel(
                 : bg;
         }
     } else {
-        // MIS-weighted mode: use accumulated weighted colors from mw_extras
+        // MIS-weighted mode: use accumulated weighted colors in RGB space
         const MultiWaveExtras& extras = mw_extras[ray_idx];
         if (extras.mis_weight_sum > 1e-10f) {
+            // Compute normalized weighted average color: sum(w_i * c_i) / sum(w_i)
             float inv_weight = 1.0f / extras.mis_weight_sum;
             float4 hit_color = make_float4(
                 extras.mis_weighted_color.x * inv_weight,
@@ -549,6 +548,7 @@ extern "C" void launch_multiwave_finalize(
     dim3 grid_size((width + block_size.x - 1) / block_size.x,
                    (height + block_size.y - 1) / block_size.y);
 
+    // Use unified finalize kernel with MIS_WEIGHTED mode
     unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED><<<grid_size, block_size>>>(
         framebuffer, ray_states, mw_extras, width, height
     );
@@ -609,7 +609,12 @@ __global__ void wf_shadow_init_kernel(
             primary_color = applyTransferFunction(state.sample);
             primary_color.w = 1.0f;
             had_hit = true;
-            // Reconstruct hitT from accumulated grid t
+            // Reconstruct hitT: for single wavefront, the traverse kernel
+            // stores the world-space t in the collision test path.
+            // We need hitT from the ray. The sample position can be reconstructed
+            // from the DDA state, but it's simpler to use the accumulated grid t.
+            // Actually, for wavefront tracker the hit distance isn't directly stored.
+            // We compute it from the DDA state: t_world = range.x + t_grid * world_per_grid
             float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
             float3 world_to_grid_scale = make_float3(
                 float(grid_ptr->dims.x) / world_bounds_size.x,
@@ -623,8 +628,8 @@ __global__ void wf_shadow_init_kernel(
             }
         }
     } else {
-        // MIS-weighted multi-wavefront: color from mw_extras accumulators
-        const MultiWaveExtras& extras = mw_extras[ray_idx];
+        // MIS-weighted multi-wavefront: color from weighted accumulation
+        MultiWaveExtras& extras = mw_extras[ray_idx];
         if (extras.mis_weight_sum > 1e-10f) {
             float inv_weight = 1.0f / extras.mis_weight_sum;
             primary_color = make_float4(
@@ -657,18 +662,6 @@ __global__ void wf_shadow_init_kernel(
     // Construct shadow ray: from hit point toward the light
     float3 hit_point = state.ray.origin + hitT * state.ray.direction;
     float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
-
-    // Apply small probabilistic jitter to shadow ray origin to break grid-alignment
-    // artifacts at macrocell boundaries. The jitter is applied in world space using
-    // the continued RNG state, scaling by cell size to match volume granularity.
-    // This is essential because the hit point lies exactly on the boundary or at a
-    // deterministic position that correlates with the macrocell grid.
-    float3 jitter_offset = make_float3(
-        (randf(state.seed) - 0.5f) * grid.cellSize.x * 0.1f,
-        (randf(state.seed) - 0.5f) * grid.cellSize.y * 0.1f,
-        (randf(state.seed) - 0.5f) * grid.cellSize.z * 0.1f
-    );
-    hit_point += jitter_offset;
 
     Ray shadow_ray;
     shadow_ray.origin = hit_point;
@@ -717,20 +710,14 @@ __global__ void wf_shadow_init_kernel(
         return;
     }
 
-    // Reinitialize traversal state for shadow ray.
-    // Relay state.seed directly from the primary hit — do NOT reset.
-    // The seed at the primary hit point is path-dependent (encodes the RNG
-    // state after all delta-tracking steps to reach the hit), which is exactly
-    // what gives the shadow ray its per-pixel randomness without needing a
-    // separate re-seeding step.
+    // Reinitialize traversal state for shadow ray
     state.ray = shadow_ray;
     state.dda = dda_state;
     state.t_grid = 0.0f;
     state.active = true;
     state.sample = nanf("");
-    state.sample_majorant = 0.0f;
-    state.collision_threshold = 0.0f;
-    // state.seed intentionally kept from primary traversal
+    state.sample_majorant = 1.0f;  // Safe default for collision test (gets overwritten by traverse kernel when sample is enqueued)
+    state.collision_threshold = randf(state.seed);  // Fresh random threshold for shadow sampling
 }
 
 // Explicit template instantiation for shadow init kernel

@@ -163,10 +163,10 @@ struct MultiWaveExtras {
         mis_weighted_color(make_float3(0.0f, 0.0f, 0.0f)) {}
 
     // Reset per-iteration bookkeeping. Persistent accumulators are intentionally kept.
+    // Note: best_hit_t and best_hit_value persist - they track the closest hit
+    // across ALL iterations for shadow ray construction.
     __device__ __host__ void reset() {
         num_pending_samples = 0;
-        best_hit_t          = 1e20f;
-        best_hit_value      = nanf("");
     }
 };
 
