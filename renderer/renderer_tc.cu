@@ -79,6 +79,7 @@ extern "C" void launch_wavefront_inr_evaluate(
     // Determine if tensor cores should be used based on model type
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
 
+#if 0  // DISABLED: sample-level Morton sort — measuring overhead vs benefit
     // Sort samples by 3D Morton code so consecutive TC batches of 16 are spatially
     // coherent — improves L1/L2 hit rate for weight tiles and spatial caches.
     float4* eval_coords      = sample_coords;
@@ -88,6 +89,11 @@ extern "C" void launch_wavefront_inr_evaluate(
             sample_coords, sample_ray_indices, sample_count,
             &eval_coords, &eval_ray_indices);
     }
+#else
+    // No sort — evaluate samples in original (traversal) order.
+    float4* eval_coords      = sample_coords;
+    int*    eval_ray_indices  = sample_ray_indices;
+#endif
 
     // Evaluate ALL samples using batched sampler into contiguous array.
     // Model/cache/seed read from launchParams constant memory inside kernel.

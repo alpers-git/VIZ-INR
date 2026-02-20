@@ -459,6 +459,7 @@ extern "C" void launch_multi_wavefront_tracking(
         if (sample_count == 0)
             break;
 
+#if 0  // DISABLED: multiwave Morton sort — measuring overhead vs benefit
         // Stage 2a: Morton-code sort for spatial coherence (same stream, no sync needed)
         launch_multiwave_morton_sort(
             sample_coords, sample_ray_indices,
@@ -466,8 +467,9 @@ extern "C" void launch_multi_wavefront_tracking(
             sample_tau, sample_majorants,
             sample_count
         );
+#endif
 
-        // Stage 2b: INR evaluation — reads sorted sample_coords (same stream, safe)
+        // Stage 2b: INR evaluation (same stream, safe)
         launch_multiwave_inr_evaluate(
             sample_coords,
             sample_values,

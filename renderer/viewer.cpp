@@ -142,6 +142,10 @@ private:
     float lightDistance = 3.0f;
     float lightTheta = 0.0f; // Azimuthal angle
     float lightPhi = 0.0f;   // Polar angle
+
+#if OFFLINE_VIEWER
+    unsigned int numFrames = 100;
+#endif
 };
 
 void Viewer::AddArguments()
@@ -215,6 +219,12 @@ void Viewer::AddArguments()
         .default_value(false)
         .implicit_value(true)
         .help("Ray budget mode: enables per-frame ray count limit and displays ray count in UI (default: false)");
+#if OFFLINE_VIEWER
+    program->add_argument("-n", "--num-frames")
+        .default_value(100u)
+        .scan<'u', unsigned int>()
+        .help("Number of frames to render (offline mode only)");
+#endif
 }
 
 Viewer::Viewer(int argc, char *argv[])
@@ -264,9 +274,11 @@ Viewer::Viewer(int argc, char *argv[])
 
 Viewer::~Viewer()
 {
+#if !OFFLINE_VIEWER
     DestroyImGuiFrame();
     auto glfw = GLFWHandler::getInstance();
     glfw->destroyWindow();
+#endif
 }
 
 void Viewer::Run()
@@ -305,6 +317,7 @@ void Viewer::Run()
                   << "', defaulting to 'marcher'" << std::endl;
     }
 
+#if !OFFLINE_VIEWER
     auto glfw = GLFWHandler::getInstance();
     glfw->initWindow(res[0], res[1], "INR Viewer");
 
@@ -313,6 +326,10 @@ void Viewer::Run()
 
     // Initialize transfer function widget after OpenGL context is ready
     transferFunction = std::make_unique<ImTF::TransferFunctionWidget>();
+#else
+    // Initialize transfer function widget without GUI for offline mode
+    transferFunction = std::make_unique<ImTF::TransferFunctionWidget>(true);
+#endif
 
     // Store the initial render scale
     currentRenderScale = renderScale / 100.f;
@@ -399,6 +416,10 @@ void Viewer::Run()
             std::cerr << "Warning: Failed to load transfer function from: " << *tfPath << std::endl;
         }
     }
+
+#if OFFLINE_VIEWER
+    numFrames = program->get<unsigned int>("--num-frames");
+#endif
 
     // Set cache parameters from command line
     // Format: --cache <strategy> [size_mb] [param1] [param2]
@@ -518,6 +539,46 @@ void Viewer::Run()
         renderer->setEnableRayBudgeting(true);
     }
 
+#if OFFLINE_VIEWER
+    // Apply parameters once before headless rendering
+    renderer->setPointLightEnabled(enablePointLight);
+    renderer->setPointLightPosition(pointLightPosition);
+    renderer->setPointLightIntensity(pointLightIntensity);
+    renderer->setAmbientTerm(ambientTerm);
+
+    std::cout << "\nStarting offline rendering (" << numFrames << " frames)..." << std::endl;
+    
+    // Warm-up render (first frame often slower due to initialization)
+    renderer->render();
+    std::cout << "Warm-up frame complete." << std::endl;
+    
+    // Timing for frame rate calculation
+    auto startTime = std::chrono::high_resolution_clock::now();
+    
+    for (unsigned int frame = 0; frame < numFrames; ++frame)
+    {
+        renderer->render();
+        if ((frame + 1) % 10 == 0 || frame == 0)
+        {
+            printf("Rendered frame %u / %u\n", frame + 1, numFrames);
+        }
+    }
+    
+    auto endTime = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
+    float avgFrameTime = duration.count() / (float)numFrames;
+    float avgFPS = 1000.0f / avgFrameTime;
+    
+    std::cout << "\n=== Offline Rendering Complete ===" << std::endl;
+    std::cout << "Total frames: " << numFrames << std::endl;
+    std::cout << "Total time: " << duration.count() << " ms" << std::endl;
+    std::cout << "Average frame time: " << avgFrameTime << " ms" << std::endl;
+    std::cout << "Average FPS: " << avgFPS << std::endl;
+    std::cout << "===================================" << std::endl;
+    
+    TakeSnapshot("frame.png");
+    std::cout << "Final frame saved to frame.png" << std::endl;
+#else
     while (!glfw->windowShouldClose())
     {
         glfw->pollEvents();
@@ -552,6 +613,7 @@ void Viewer::Run()
 
         glfw->swapBuffers();
     }
+#endif
 }
 
 void Viewer::InitImGui()

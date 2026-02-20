@@ -196,25 +196,68 @@ if (OpenMP_CXX_FOUND)
     target_link_libraries(viewer PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
-# Test executable for batching correctness and performance
-add_executable(test_batching
-    INR/inr.h
+#=============================================================================
+# OFFLINE VIEWER — same sources as viewer, compiled with OFFLINE_VIEWER=1.
+# Renders --num-frames frames headlessly and saves a PNG; no GLFW window or
+# ImGui UI.  Build with: cmake --build . --target offline_viewer
+#=============================================================================
+add_executable(offline_viewer
+    glfwHandler.cpp
+    transferFunction.cpp
     INR/inr.cu
-    INR/fcnn_model.cuh
-    mathHelpers.h
-    testBatching.cpp)
-target_include_directories(test_batching PRIVATE
+    renderer.cpp
+    renderer.cu
+    renderer_tc.cu
+    renderer_sort.cu
+    renderer_wavefront.cu
+    renderer_multiwave.cu
+    renderer_std.cu
+    renderer_factory.cu
+    macrocellGrid.cu
+    wavefrontTracker.cu
+    viewer.cpp)
+
+target_include_directories(offline_viewer PRIVATE
     ${CUDAToolkit_INCLUDE_DIRS}
 )
-target_link_libraries(test_batching PRIVATE
-    argparse
+target_link_libraries(offline_viewer PRIVATE
     CUDA::cudart
+    glfw
+    imgui
+    imtfn
+    argparse
+    OpenGL::GL
 )
-
-set_target_properties(test_batching PROPERTIES
+target_compile_definitions(offline_viewer PRIVATE
+    -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
+    -DOFFLINE_VIEWER=1
+    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
+set_target_properties(offline_viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
-
 if (OpenMP_CXX_FOUND)
-    target_link_libraries(test_batching PRIVATE OpenMP::OpenMP_CXX)
+    target_link_libraries(offline_viewer PRIVATE OpenMP::OpenMP_CXX)
 endif()
+
+# Test executable for batching correctness and performance
+# add_executable(test_batching
+#     INR/inr.h
+#     INR/inr.cu
+#     INR/fcnn_model.cuh
+#     mathHelpers.h
+#     testBatching.cpp)
+# target_include_directories(test_batching PRIVATE
+#     ${CUDAToolkit_INCLUDE_DIRS}
+# )
+# target_link_libraries(test_batching PRIVATE
+#     argparse
+#     CUDA::cudart
+# )
+
+# set_target_properties(test_batching PROPERTIES
+#     CUDA_RESOLVE_DEVICE_SYMBOLS ON
+# )
+
+# if (OpenMP_CXX_FOUND)
+#     target_link_libraries(test_batching PRIVATE OpenMP::OpenMP_CXX)
+# endif()

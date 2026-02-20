@@ -484,6 +484,7 @@ extern "C" void launch_wavefront_traverse(
     int height,
     MacrocellGrid* grid)
 {
+#if 0  // DISABLED: ray-level Morton sort — measuring overhead vs benefit
     // Compact active rays and sort by macrocell Morton code.
     // This groups spatially nearby rays together so each TC batch
     // of 16 samples comes from the same 3D neighbourhood.
@@ -503,6 +504,19 @@ extern "C" void launch_wavefront_traverse(
         batch_capacity, width, height, grid,
         sorted_indices, active_count
     );
+#else
+    // Fallback: 2D pixel-grid launch — inactive rays early-exit in kernel.
+    // Eliminates 4 kernel launches + 1 CPU sync per iteration.
+    dim3 block_2d(16, 8);  // 128 threads
+    dim3 grid_2d((width  + block_2d.x - 1) / block_2d.x,
+                 (height + block_2d.y - 1) / block_2d.y);
+
+    wf_traverse_kernel<<<grid_2d, block_2d>>>(
+        ray_states, sample_coords, sample_ray_indices, sample_count,
+        batch_capacity, width, height, grid,
+        nullptr, 0  // null sorted_indices → kernel uses 2D pixel-grid mode
+    );
+#endif
 }
 
 extern "C" void launch_wavefront_finalize(

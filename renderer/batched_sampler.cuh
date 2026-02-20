@@ -573,6 +573,7 @@ __device__ void sample_batch_scalar(
  * The WMMA heavy-lifting is behind __noinline__ do_evaluate_batch (compiled
  * once), so the 4 switch arms only duplicate the lightweight cache glue.
  */
+#ifndef BATCHED_SAMPLER_SKIP_KERNEL
 // __launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)
 // 64 threads = 2 warps/block.  minBlocks=2 tells ptxas to target ≤64 regs/thread
 // so 2 blocks (4 warps) can co-reside on an SM.  This keeps register pressure
@@ -711,6 +712,8 @@ __host__ inline void launch_batched_inr_evaluate(
     batched_inr_evaluate_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
         sample_coords, sample_values, sample_count, cache_strategy & 0x7);
 }
+
+#endif // BATCHED_SAMPLER_SKIP_KERNEL
 
 } // namespace batched_sampler
 
