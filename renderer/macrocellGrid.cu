@@ -9,6 +9,17 @@
 // Static storage for the single majorants array used by the texture
 static cudaArray* s_majorants_array = nullptr;
 
+static void printMinMaxStats(const float2* d_minmax, size_t count, float time) {
+    constexpr float STATS_THRESHOLD = 1e-2f;  // For stats reporting only
+    std::vector<float2> h(count);
+    cudaMemcpy(h.data(), d_minmax, count * sizeof(float2), cudaMemcpyDeviceToHost);
+    size_t eq = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (h[i].y - h[i].x < STATS_THRESHOLD) ++eq;
+    printf("  [Macrocell stats t=%.4f] min-max < %.2e: %zu / %zu cells (%.1f%%)\n",
+           time, STATS_THRESHOLD, eq, count, 100.0f * eq / count);
+}
+
 //=============================================================================
 // ERROR HANDLING
 //=============================================================================
@@ -348,7 +359,9 @@ void MacrocellGrid::computeGridForTime(float2* output, void* model, float time) 
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Grid slice computation failed at t=%.4f: %s\n", time, cudaGetErrorString(err));
+        return;
     }
+    printMinMaxStats(output, (size_t)dims.x * dims.y * dims.z, time);
 }
 
 /**

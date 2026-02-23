@@ -243,6 +243,10 @@ public:
     void setEnableRayBudgeting(bool enable);
     bool isRayBudgetingEnabled() const;
     
+    // Macrocell homogeneity culling (0 = disabled, skip INR when cell range < threshold)
+    void setMacrocellHomogeneityThreshold(float threshold);
+    float getMacrocellHomogeneityThreshold() const;
+
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
     int getNumWaves() const;

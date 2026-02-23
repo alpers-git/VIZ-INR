@@ -192,6 +192,32 @@ void mwf_traverse_kernel(
             float3 sample_world_pos = ray_origin + t_world * ray_direction;
             float collision_threshold = randf(seed);
 
+            // Homogeneity culling: inline collision test without INR
+            {
+                float hThresh = launchParams.macrocellHomogeneityThreshold;
+                if (hThresh > 0.0f) {
+                    float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
+                    if (mm.y - mm.x < hThresh) {
+                        float scalar = (mm.x + mm.y) * 0.5f;
+                        float4 color = applyTransferFunction(scalar);
+                        if (collision_threshold < color.w * inv_majorant) {
+                            // Hit — accumulate MIS weight inline
+                            float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
+                            float w = expf(-eff_tau);
+                            atomicAdd(&extras.mis_weight_sum, w);
+                            atomicAdd(&extras.mis_weighted_color.x, w * color.x);
+                            atomicAdd(&extras.mis_weighted_color.y, w * color.y);
+                            atomicAdd(&extras.mis_weighted_color.z, w * color.z);
+                            if (t_world < extras.best_hit_t) {
+                                extras.best_hit_t = t_world;
+                                extras.best_hit_value = scalar;
+                            }
+                        }
+                        continue;  // Null or hit — continue collecting samples
+                    }
+                }
+            }
+
             int sample_idx = atomicAdd(sample_count, 1);
 
             if (sample_idx < batch_capacity) {

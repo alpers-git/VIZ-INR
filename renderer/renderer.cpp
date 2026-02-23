@@ -234,6 +234,7 @@ struct Renderer::Impl {
         launchParams.accumulationProbability = 0.5f;  // Default refinement probability
         launchParams.reservoirRefreshProbability = 0.1f;
         launchParams.reservoirMaxM = 32.0f;
+        launchParams.macrocellHomogeneityThreshold = 0.0f;  // Disabled by default
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
         
         // Initialize point light parameters
@@ -1597,6 +1598,14 @@ float Renderer::getPointLightIntensity() const {
 
 float Renderer::getAmbientTerm() const {
     return pimpl_->launchParams.ambientTerm;
+}
+
+void Renderer::setMacrocellHomogeneityThreshold(float threshold) {
+    pimpl_->launchParams.macrocellHomogeneityThreshold = std::max(0.0f, std::min(0.1f, threshold));
+}
+
+float Renderer::getMacrocellHomogeneityThreshold() const {
+    return pimpl_->launchParams.macrocellHomogeneityThreshold;
 }
 
 int Renderer::getCacheSizeMB() const {

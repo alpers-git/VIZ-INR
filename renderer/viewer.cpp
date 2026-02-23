@@ -215,6 +215,10 @@ void Viewer::AddArguments()
         .nargs(4)
         .scan<'g', float>()
         .help("Point light: position XYZ and intensity (enables shadows when specified)");
+    program->add_argument("-hmthr","--homogeneity-threshold")
+        .default_value(0.0f)
+        .scan<'g', float>()
+        .help("Macrocell homogeneity culling threshold (0 = disabled, try 0.01). Skips INR when cell scalar range < threshold.");
     program->add_argument("--ray-budget", "-rbgt")
         .default_value(false)
         .implicit_value(true)
@@ -537,6 +541,12 @@ void Viewer::Run()
     if (program->get<bool>("--ray-budget"))
     {
         renderer->setEnableRayBudgeting(true);
+    }
+
+    float homogeneityThreshold = program->get<float>("--homogeneity-threshold");
+    if (homogeneityThreshold > 0.0f) {
+        renderer->setMacrocellHomogeneityThreshold(homogeneityThreshold);
+        std::cout << "Macrocell homogeneity culling enabled: threshold = " << homogeneityThreshold << std::endl;
     }
 
 #if OFFLINE_VIEWER
@@ -1145,6 +1155,22 @@ void Viewer::DrawGUI()
                 renderer->resetAccumulation();
             }
         }
+        // Macrocell homogeneity culling - show for wavefront trackers
+        if (renderer->getStrategy() == RenderStrategy::WAVEFRONT_TRACKER ||
+            renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+        {
+            float hThresh = renderer->getMacrocellHomogeneityThreshold();
+            if (ImGui::SliderFloat("Homogeneity Cull", &hThresh, 0.0f, 0.1f, "%.7f")) {
+                renderer->setMacrocellHomogeneityThreshold(hThresh);
+                renderer->resetAccumulation();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Off##hcull")) {
+                renderer->setMacrocellHomogeneityThreshold(0.0f);
+                renderer->resetAccumulation();
+            }
+        }
+
         // Time Step slider - uses temporal range from command line
         if (ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
         {

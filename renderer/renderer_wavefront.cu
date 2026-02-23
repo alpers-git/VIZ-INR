@@ -286,20 +286,39 @@ void wf_traverse_kernel(
             // Compute world position for INR sample
             sample_world_pos = ray_origin + t_world * ray_direction;
 
+            // Homogeneity culling: inline collision test without INR
+            {
+                float hThresh = launchParams.macrocellHomogeneityThreshold;
+                if (hThresh > 0.0f) {
+                    float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
+                    if (mm.y - mm.x < hThresh) {
+                        float scalar = (mm.x + mm.y) * 0.5f;
+                        float4 color = applyTransferFunction(scalar);
+                        if (randf(seed) < color.w * inv_majorant) {
+                            // Hit — store sample and terminate ray
+                            state.sample = scalar;
+                            state.active = false;
+                            return dda::TraverseAction::STOP;
+                        }
+                        continue;  // Null collision — stay in delta tracking loop
+                    }
+                }
+            }
+
             // Pre-generate the collision test random number
             state.collision_threshold = randf(seed);
 
-            // Atomically allocate a slot in the sample buffer
+            // Full INR sample path
             int sample_idx = atomicAdd(sample_count, 1);
-
             if (sample_idx < batch_capacity) {
-                // Store sample request
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
                 state.sample_majorant = majorant;
                 need_sample = true;
-                return dda::TraverseAction::PAUSE;  // Wait for INR evaluation
-            } else {
+                return dda::TraverseAction::PAUSE;
+            }
+ 
+            else {
                 // Buffer overflow - revert and retry next iteration
                 t_grid -= step_grid;
                 atomicSub(sample_count, 1);
@@ -410,7 +429,7 @@ __global__ void unified_finalize_kernel(
     }
 
     // Apply accumulation blending if enabled (shared logic)
-    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+    if (launchParams.enableAccumulation && launchParams.accumID > 0 && launchParams.accumBuffer) {
         int accum_idx = y * width + x;
         float4 accum_color = launchParams.accumBuffer[accum_idx];
 
