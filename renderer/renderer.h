@@ -211,6 +211,7 @@ public:
     void resetAccumulation() override;
 
     float getAvgFrameTime() const override;
+    void resetFrameTime();  // Reset average frame time to start new measurement
     MemoryStats getMemoryStats() const override;
     
     // Camera and parameter access (maintaining backward compatibility)

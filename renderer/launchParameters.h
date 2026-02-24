@@ -79,9 +79,9 @@ struct LaunchParameters {
     // Layout: [tex_idx * 128*128 + y * 128 + x], tex_idx in [0..15].
     unsigned char* stbnData;            // All 16 STBN textures packed on device
     int stbnTextureCount;               // Number of temporal textures (16)
-    float4* stbnAccumBuffer;            // Per-pixel running color sum (device)
     int* stbnSampleCount;               // Per-pixel sample count (device)
     float stbnRenderFraction;           // Fraction of pixels to render per frame (0-1, e.g. 0.5)
+    // NOTE: STBN reuses accumBuffer for pixel color storage (no separate buffer).
 
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)

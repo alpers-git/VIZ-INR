@@ -392,14 +392,16 @@ __global__ void unified_finalize_kernel(
 
     // Ray budgeting: handle skipped pixels
     if (state.budget_skipped) {
-        if (launchParams.rayBudgetMode == 1 && launchParams.stbnAccumBuffer) {
-            // STBN mode: display running mean from STBN accumulators
-            float4 display = stbnGetDisplayColor(ray_idx);
-            set_pixel(framebuffer, x, y, width, display);
-        } else if (launchParams.accumBuffer) {
-            // Histogram mode: reuse last accumulated color
-            float4 cached = launchParams.accumBuffer[ray_idx];
-            set_pixel(framebuffer, x, y, width, cached);
+        if (launchParams.accumBuffer) {
+            if (launchParams.rayBudgetMode == 1) {
+                // STBN mode: display running average from shared accumBuffer
+                float4 display = stbnGetDisplayColor(ray_idx);
+                set_pixel(framebuffer, x, y, width, display);
+            } else {
+                // Histogram mode: reuse last accumulated color
+                float4 cached = launchParams.accumBuffer[ray_idx];
+                set_pixel(framebuffer, x, y, width, cached);
+            }
         }
         return;
     }
@@ -447,9 +449,9 @@ __global__ void unified_finalize_kernel(
 
     // Mode-dependent post-render: divergence vs STBN accumulation
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
-        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
+        && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // STBN mode: accumulate sample and display running mean
+        // STBN mode: accumulate into shared accumBuffer and display running mean
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
@@ -802,12 +804,14 @@ __global__ void wf_shadow_finalize_kernel(
 
     // Ray budgeting: handle skipped pixels
     if (state.budget_skipped) {
-        if (launchParams.rayBudgetMode == 1 && launchParams.stbnAccumBuffer) {
-            float4 display = stbnGetDisplayColor(ray_idx);
-            set_pixel(framebuffer, x, y, width, display);
-        } else if (launchParams.accumBuffer) {
-            float4 cached = launchParams.accumBuffer[ray_idx];
-            set_pixel(framebuffer, x, y, width, cached);
+        if (launchParams.accumBuffer) {
+            if (launchParams.rayBudgetMode == 1) {
+                float4 display = stbnGetDisplayColor(ray_idx);
+                set_pixel(framebuffer, x, y, width, display);
+            } else {
+                float4 cached = launchParams.accumBuffer[ray_idx];
+                set_pixel(framebuffer, x, y, width, cached);
+            }
         }
         return;
     }
@@ -834,7 +838,7 @@ __global__ void wf_shadow_finalize_kernel(
 
     // Mode-dependent post-render: divergence vs STBN accumulation
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
-        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
+        && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);

@@ -298,8 +298,8 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         if (launchParams.rayBudgetMode == 1) {
             // STBN mode: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
-                // Display last known color from STBN accumulators
-                if (launchParams.stbnAccumBuffer) {
+                // Display last known color from shared accumBuffer
+                if (launchParams.accumBuffer) {
                     float4 display = stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
@@ -401,9 +401,9 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
 
     // Mode-dependent post-render: divergence vs STBN accumulation
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
-        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
+        && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // STBN mode: accumulate sample and display running mean
+        // STBN mode: accumulate into shared accumBuffer and display running mean
         stbnAccumulate(pixel_idx, finalColor);
         finalColor = stbnGetDisplayColor(pixel_idx);
     }

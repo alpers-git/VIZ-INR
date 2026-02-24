@@ -100,10 +100,9 @@ struct Renderer::Impl {
     unsigned int h_ray_budget_histogram[256]; // Host-side copy for percentile scan
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
-    unsigned char* d_stbn_data;             // All 16 STBN textures packed on device
+    unsigned char* d_stbn_data;             // All STBN textures packed on device
     size_t stbn_data_size;                  // Total bytes allocated for STBN data
-    // (stbn_slice_count removed — the 16 textures ARE the temporal set)
-    float4* d_stbn_accum_buffer;            // Per-pixel running color sum (device)
+    // (STBN reuses d_accumulation_buffer for pixel colors — no separate accum buffer)
     int* d_stbn_sample_count;               // Per-pixel sample count (device)
     bool stbn_textures_loaded;              // Whether STBN textures have been loaded
     
@@ -187,7 +186,6 @@ struct Renderer::Impl {
              d_ray_budget_histogram(nullptr),
              d_stbn_data(nullptr),
              stbn_data_size(0),
-             d_stbn_accum_buffer(nullptr),
              d_stbn_sample_count(nullptr),
              stbn_textures_loaded(false),
              h_transferFunction(nullptr),
@@ -247,7 +245,6 @@ struct Renderer::Impl {
         launchParams.rayBudgetMaxSkipFrames = 5;            // Default max skip
         launchParams.stbnData = nullptr;
         launchParams.stbnTextureCount = 0;
-        launchParams.stbnAccumBuffer = nullptr;
         launchParams.stbnSampleCount = nullptr;
         launchParams.stbnRenderFraction = 0.5f;             // Default: render 50% of pixels per frame
         launchParams.cacheStrategy = 1;  // Default to lazy cache
@@ -318,16 +315,11 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_stbn_data));
             d_stbn_data = nullptr;
         }
-        if (d_stbn_accum_buffer) {
-            CUDA_CHECK(cudaFree(d_stbn_accum_buffer));
-            d_stbn_accum_buffer = nullptr;
-        }
         if (d_stbn_sample_count) {
             CUDA_CHECK(cudaFree(d_stbn_sample_count));
             d_stbn_sample_count = nullptr;
         }
         launchParams.stbnData = nullptr;
-        launchParams.stbnAccumBuffer = nullptr;
         launchParams.stbnSampleCount = nullptr;
 
         // Free wavefront tracking buffers
@@ -529,21 +521,14 @@ struct Renderer::Impl {
             launchParams.rayBudgetHistogram = d_ray_budget_histogram;
             memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
 
-            // Allocate STBN per-pixel accumulators
-            if (d_stbn_accum_buffer) {
-                CUDA_CHECK(cudaFree(d_stbn_accum_buffer));
-                d_stbn_accum_buffer = nullptr;
-            }
+            // Allocate STBN per-pixel sample counter (colors stored in accumBuffer)
             if (d_stbn_sample_count) {
                 CUDA_CHECK(cudaFree(d_stbn_sample_count));
                 d_stbn_sample_count = nullptr;
             }
             size_t npix = static_cast<size_t>(renderRes.x) * renderRes.y;
-            CUDA_CHECK(cudaMalloc(&d_stbn_accum_buffer, npix * sizeof(float4)));
-            CUDA_CHECK(cudaMemset(d_stbn_accum_buffer, 0, npix * sizeof(float4)));
             CUDA_CHECK(cudaMalloc(&d_stbn_sample_count, npix * sizeof(int)));
             CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, npix * sizeof(int)));
-            launchParams.stbnAccumBuffer = d_stbn_accum_buffer;
             launchParams.stbnSampleCount = d_stbn_sample_count;
             
             // Reallocate wavefront tracking buffers
@@ -1077,12 +1062,12 @@ struct Renderer::Impl {
     }
 
     /**
-     * @brief Load 16 STBN textures from PNG files and upload to device memory.
+     * @brief Load STBN textures from PNG files and upload to device memory.
      *
      * Each PNG is a single 128×128 blue-noise texture (1 channel).
-     * The 16 textures provide temporal variation: the kernel cycles through
-     * them using (tile_hash + frameID) % 16 so that every pixel sees all 16
-     * patterns over 16 consecutive frames.
+     * The textures provide temporal variation: the kernel cycles through
+     * them using (tile_hash + frameID) % NUM_TEXTURES so that every pixel sees all NUM_TEXTURES
+     * patterns over NUM_TEXTURES consecutive frames.
      *
      * Device layout: [tex_idx * 128*128 + y * 128 + x], tex_idx in [0..15].
      *
@@ -1092,10 +1077,10 @@ struct Renderer::Impl {
     bool loadSTBNTextures(const std::string& directory) {
         if (stbn_textures_loaded) return true;
 
-        constexpr int NUM_TEXTURES = 16;
+        constexpr int NUM_TEXTURES = 32;
         constexpr int SPATIAL_RES = 128;
-        constexpr size_t PER_TEX = SPATIAL_RES * SPATIAL_RES;  // 16384 bytes
-        constexpr size_t TOTAL_SIZE = NUM_TEXTURES * PER_TEX;  // 262144 bytes (256 KB)
+        constexpr size_t PER_TEX = SPATIAL_RES * SPATIAL_RES;  
+        constexpr size_t TOTAL_SIZE = NUM_TEXTURES * PER_TEX;
 
         std::vector<unsigned char> h_stbn(TOTAL_SIZE);
 
@@ -1460,8 +1445,13 @@ void Renderer::setEnableAccumulation(bool enable) {
 
 void Renderer::resetAccumulation() {
     pimpl_->resetAccumulation();
+    resetFrameTime();
+}
+
+void Renderer::resetFrameTime() {
     avgFrameTimeMs = 0.0f;
 }
+
 
 float Renderer::getAvgFrameTime() const {
     return avgFrameTimeMs;
@@ -1758,6 +1748,7 @@ void Renderer::setEnableRayBudgeting(bool enable) {
         memset(pimpl_->h_ray_budget_histogram, 0, sizeof(pimpl_->h_ray_budget_histogram));
         pimpl_->launchParams.rayBudgetDivergenceThreshold = 0.0f;
     }
+    resetFrameTime();
 }
 
 bool Renderer::isRayBudgetingEnabled() const {
@@ -1766,6 +1757,7 @@ bool Renderer::isRayBudgetingEnabled() const {
 
 void Renderer::setRayBudgetMaxSkipFrames(unsigned int maxSkip) {
     pimpl_->launchParams.rayBudgetMaxSkipFrames = maxSkip;
+    resetFrameTime();
 }
 
 unsigned int Renderer::getRayBudgetMaxSkipFrames() const {
@@ -1775,6 +1767,7 @@ unsigned int Renderer::getRayBudgetMaxSkipFrames() const {
 void Renderer::setRayBudgetDivergencePercentile(float percentile) {
     percentile = std::max(0.0f, std::min(1.0f, percentile));
     pimpl_->launchParams.rayBudgetDivergencePercentile = percentile;
+    resetFrameTime();
 }
 
 float Renderer::getRayBudgetDivergencePercentile() const {
@@ -1783,9 +1776,19 @@ float Renderer::getRayBudgetDivergencePercentile() const {
 
 void Renderer::setRayBudgetMode(int mode) {
     mode = std::max(0, std::min(1, mode));  // 0 = histogram, 1 = STBN
+    if (mode == pimpl_->launchParams.rayBudgetMode) return;
     pimpl_->launchParams.rayBudgetMode = mode;
-    // Reset accum when switching modes so the view doesn't show stale data
-    // pimpl_->resetAccumulation();
+
+    // Clear BOTH buffer sets so the new mode doesn't show stale data
+    pimpl_->resetAccumulation();
+
+    // Also clear STBN sample counts so the new mode doesn't see stale per-pixel counts.
+    if (pimpl_->d_stbn_sample_count && pimpl_->current_render_resolution.x > 0) {
+        size_t npix = static_cast<size_t>(pimpl_->current_render_resolution.x)
+                    * pimpl_->current_render_resolution.y;
+        cudaMemset(pimpl_->d_stbn_sample_count, 0, npix * sizeof(int));
+    }
+    resetFrameTime();
 }
 
 int Renderer::getRayBudgetMode() const {
@@ -1795,6 +1798,7 @@ int Renderer::getRayBudgetMode() const {
 void Renderer::setSTBNRenderFraction(float fraction) {
     fraction = std::max(0.01f, std::min(1.0f, fraction));
     pimpl_->launchParams.stbnRenderFraction = fraction;
+    resetFrameTime();
 }
 
 float Renderer::getSTBNRenderFraction() const {

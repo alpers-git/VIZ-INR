@@ -242,12 +242,14 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
 }
 
 /**
- * @brief Accumulate a rendered color into the STBN running sum for a pixel.
+ * @brief Accumulate a rendered color for STBN into the shared accumBuffer.
  *
- * When accumID == 0 (camera just moved / first frame after reset), the color
- * REPLACES the old accumulator so stale data from previous camera positions
- * doesn't persist.  During static accumulation (accumID > 0), samples are
- * summed for progressive convergence.
+ * Stores a running average directly in accumBuffer.  Uses the per-pixel
+ * stbnSampleCount to weight old vs new since pixels render at different
+ * rates under the blue-noise mask.
+ *
+ * When accumID == 0 (camera just moved): REPLACE so stale data doesn't persist.
+ * When accumID  > 0 (static camera):     blend as running average.
  *
  * @param ray_idx Linear pixel index
  * @param color   The rendered color to accumulate
@@ -257,25 +259,28 @@ void stbnAccumulate(int ray_idx, const float4& color)
 {
     if (launchParams.accumID == 0) {
         // Fresh frame (camera moved or first frame): replace old data
-        launchParams.stbnAccumBuffer[ray_idx] = color;
+        launchParams.accumBuffer[ray_idx] = color;
         launchParams.stbnSampleCount[ray_idx] = 1;
     } else {
-        // Static camera: progressive accumulation
-        float4 prev_sum = launchParams.stbnAccumBuffer[ray_idx];
-        launchParams.stbnAccumBuffer[ray_idx] = make_float4(
-            prev_sum.x + color.x,
-            prev_sum.y + color.y,
-            prev_sum.z + color.z,
-            prev_sum.w + color.w
+        // Static camera: blend into running average
+        int count = launchParams.stbnSampleCount[ray_idx] + 1;
+        float weight_old = (float)(count - 1) / (float)count;
+        float weight_new = 1.0f / (float)count;
+        float4 prev = launchParams.accumBuffer[ray_idx];
+        launchParams.accumBuffer[ray_idx] = make_float4(
+            prev.x * weight_old + color.x * weight_new,
+            prev.y * weight_old + color.y * weight_new,
+            prev.z * weight_old + color.z * weight_new,
+            prev.w * weight_old + color.w * weight_new
         );
-        launchParams.stbnSampleCount[ray_idx] += 1;
+        launchParams.stbnSampleCount[ray_idx] = count;
     }
 }
 
 /**
- * @brief Get the current display color for a pixel from the STBN accumulators.
+ * @brief Get the current display color for a pixel from accumBuffer (STBN path).
  *
- * Returns the running mean: accum_sum / sample_count.
+ * Since stbnAccumulate stores a running average, just return the buffer value.
  * Falls back to background color if no samples have been accumulated yet.
  *
  * @param ray_idx Linear pixel index
@@ -289,7 +294,5 @@ float4 stbnGetDisplayColor(int ray_idx)
         float3 bg = launchParams.backgroundColor;
         return make_float4(bg.x, bg.y, bg.z, 1.0f);
     }
-    float inv = 1.0f / (float)count;
-    float4 sum = launchParams.stbnAccumBuffer[ray_idx];
-    return make_float4(sum.x * inv, sum.y * inv, sum.z * inv, 1.0f);
+    return launchParams.accumBuffer[ray_idx];
 }
