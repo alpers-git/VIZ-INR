@@ -59,6 +59,14 @@ __global__ void wf_init_rays_kernel(
                 ray_states[ray_idx] = state;
                 return;
             }
+        } else if (launchParams.rayBudgetMode == 2) {
+            // Hybrid mode: divergence-weighted STBN, active from frame 0
+            if (!stbnShouldRenderHybrid(x, y, launchParams.frameID, ray_idx)) {
+                TraversalState state;
+                state.budget_skipped = true;
+                ray_states[ray_idx] = state;
+                return;
+            }
         } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
             // Histogram/percentile mode: needs baseline frame (accumID > 0)
             unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
@@ -393,8 +401,8 @@ __global__ void unified_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.budget_skipped) {
         if (launchParams.accumBuffer) {
-            if (launchParams.rayBudgetMode == 1) {
-                // STBN mode: display running average from shared accumBuffer
+            if (launchParams.rayBudgetMode >= 1) {
+                // STBN / Hybrid mode: display running average from shared accumBuffer
                 float4 display = stbnGetDisplayColor(ray_idx);
                 set_pixel(framebuffer, x, y, width, display);
             } else {
@@ -452,6 +460,15 @@ __global__ void unified_finalize_kernel(
         && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
         // STBN mode: accumulate into shared accumBuffer and display running mean
+        stbnAccumulate(ray_idx, finalColor);
+        finalColor = stbnGetDisplayColor(ray_idx);
+    }
+    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+             && launchParams.accumBuffer && launchParams.stbnSampleCount)
+    {
+        // Hybrid mode: compute divergence (for next frame's adaptive selection)
+        // then do STBN-style accumulation
+        rayBudgetComputeDivergence(finalColor, ray_idx);
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
@@ -805,7 +822,7 @@ __global__ void wf_shadow_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.budget_skipped) {
         if (launchParams.accumBuffer) {
-            if (launchParams.rayBudgetMode == 1) {
+            if (launchParams.rayBudgetMode >= 1) {
                 float4 display = stbnGetDisplayColor(ray_idx);
                 set_pixel(framebuffer, x, y, width, display);
             } else {
@@ -840,6 +857,14 @@ __global__ void wf_shadow_finalize_kernel(
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
         && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
+        stbnAccumulate(ray_idx, finalColor);
+        finalColor = stbnGetDisplayColor(ray_idx);
+    }
+    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+             && launchParams.accumBuffer && launchParams.stbnSampleCount)
+    {
+        // Hybrid mode: divergence + STBN accumulation
+        rayBudgetComputeDivergence(finalColor, ray_idx);
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }

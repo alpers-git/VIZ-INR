@@ -242,6 +242,63 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
 }
 
 /**
+ * @brief Hybrid mode: divergence-weighted STBN selection.
+ *
+ * Same blue-noise pattern as stbnShouldRender, but the per-pixel threshold
+ * is modulated by the divergence from the previous frame.  High-divergence
+ * pixels get a boosted render probability; low-divergence pixels get reduced.
+ *
+ * effective_fraction = baseFraction + adaptivity * (divergence - baseFraction)
+ *
+ * When adaptivity=0 this is identical to pure STBN.  When adaptivity=1 the
+ * threshold is fully proportional to divergence (clamped to [floor, 1]).
+ *
+ * A small floor (2/256) guarantees every pixel has some render chance per
+ * frame so no pixel is permanently starved.
+ *
+ * @param x         Pixel x coordinate
+ * @param y         Pixel y coordinate
+ * @param frameID   Current frame counter
+ * @param ray_idx   Linear pixel index (for divergence buffer lookup)
+ * @return true if this pixel should trace a ray this frame
+ */
+__device__ __forceinline__
+bool stbnShouldRenderHybrid(int x, int y, unsigned int frameID, int ray_idx)
+{
+    if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
+        return true;
+
+    int numTex = launchParams.stbnTextureCount;
+    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
+    int tex_idx = (tile_hash + frameID) % numTex;
+    int local_x = x & 127;
+    int local_y = y & 127;
+    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
+            + local_y *  STBN_SPATIAL_RES
+            + local_x;
+
+    unsigned char noise = launchParams.stbnData[idx];
+
+    float baseFrac   = launchParams.stbnRenderFraction;
+    float adaptivity = launchParams.stbnAdaptivity;
+
+    // Read per-pixel divergence (0 on first frame / after reset)
+    float divergence = 0.0f;
+    if (launchParams.rayBudgetDivergenceBuffer && launchParams.accumID > 0)
+        divergence = launchParams.rayBudgetDivergenceBuffer[ray_idx];
+
+    // Blend: pure STBN fraction ---[adaptivity]---> divergence-driven fraction
+    float effective = baseFrac + adaptivity * (divergence - baseFrac);
+
+    // Floor: guarantee minimum render chance so no pixel is permanently starved
+    effective = fmaxf(effective, 2.0f / 256.0f);
+    effective = fminf(effective, 1.0f);
+
+    int threshold = (int)(effective * 256.0f);
+    return (int)noise < threshold;
+}
+
+/**
  * @brief Accumulate a rendered color for STBN into the shared accumBuffer.
  *
  * Stores a running average directly in accumBuffer.  Uses the per-pixel

@@ -305,6 +305,15 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 }
                 return;
             }
+        } else if (launchParams.rayBudgetMode == 2) {
+            // Hybrid mode: divergence-weighted STBN, active from frame 0
+            if (!stbnShouldRenderHybrid(x, y, launchParams.frameID, pixel_idx)) {
+                if (launchParams.accumBuffer) {
+                    float4 display = stbnGetDisplayColor(pixel_idx);
+                    set_pixel(framebuffer, x, y, width, display);
+                }
+                return;
+            }
         } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
             // Histogram/percentile mode: needs baseline frame (accumID > 0)
             unsigned char skip = launchParams.rayBudgetBuffer[pixel_idx];
@@ -404,6 +413,14 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
         // STBN mode: accumulate into shared accumBuffer and display running mean
+        stbnAccumulate(pixel_idx, finalColor);
+        finalColor = stbnGetDisplayColor(pixel_idx);
+    }
+    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+             && launchParams.accumBuffer && launchParams.stbnSampleCount)
+    {
+        // Hybrid mode: compute divergence for next frame, then STBN-style accumulation
+        rayBudgetComputeDivergence(finalColor, pixel_idx);
         stbnAccumulate(pixel_idx, finalColor);
         finalColor = stbnGetDisplayColor(pixel_idx);
     }

@@ -223,10 +223,11 @@ void Viewer::AddArguments()
         .nargs(argparse::nargs_pattern::any)
         .default_value(std::vector<std::string>{})
         .help("Enable ray budgeting. Usage:\n"
-              "  -rbgt                       histogram mode, defaults (percentile=0.2, max_skip=5)\n"
-              "  -rbgt histogram [p] [s]     histogram mode, optional percentile & max_skip\n"
-              "  -rbgt stbn [fraction]       STBN blue-noise mode, optional render fraction (default 0.5)\n"
-              "  -rbgt [p] [s]              legacy: histogram mode with percentile & max_skip");
+              "  -rbgt                            histogram mode, defaults (percentile=0.2, max_skip=5)\n"
+              "  -rbgt histogram [p] [s]          histogram mode, optional percentile & max_skip\n"
+              "  -rbgt stbn [fraction]             STBN blue-noise mode, optional render fraction (default 0.5)\n"
+              "  -rbgt hybrid [frac] [adaptivity]  divergence-weighted STBN (default frac=0.5, adapt=0.5)\n"
+              "  -rbgt [p] [s]                    legacy: histogram mode with percentile & max_skip");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -556,19 +557,29 @@ void Viewer::Run()
         // Detect mode keyword in first token (if present)
         std::string firstToken = rayBudgetArgs.size() > 0 ? rayBudgetArgs[0] : "";
         bool isSTBN = (firstToken == "stbn");
+        bool isHybrid = (firstToken == "hybrid");
         bool isHistogramKeyword = (firstToken == "histogram");
-        int paramOffset = (isSTBN || isHistogramKeyword) ? 1 : 0;  // skip keyword
+        int paramOffset = (isSTBN || isHybrid || isHistogramKeyword) ? 1 : 0;  // skip keyword
 
-        if (isSTBN) {
-            renderer->setRayBudgetMode(1);
+        if (isSTBN || isHybrid) {
+            int mode = isHybrid ? 2 : 1;
+            renderer->setRayBudgetMode(mode);
             float stbnFrac = (rayBudgetArgs.size() > (size_t)paramOffset)
                 ? std::stof(rayBudgetArgs[paramOffset]) : 0.5f;
             renderer->setSTBNRenderFraction(stbnFrac);
+            if (isHybrid) {
+                float adapt = (rayBudgetArgs.size() > (size_t)(paramOffset + 1))
+                    ? std::stof(rayBudgetArgs[paramOffset + 1]) : 0.5f;
+                renderer->setSTBNAdaptivity(adapt);
+            }
             if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
                 std::cerr << "Warning: failed to load STBN textures, falling back to histogram mode" << std::endl;
                 renderer->setRayBudgetMode(0);
             } else {
-                std::cout << "Ray budgeting enabled: STBN mode, fraction = " << stbnFrac << std::endl;
+                const char* modeName = isHybrid ? "hybrid" : "STBN";
+                std::cout << "Ray budgeting enabled: " << modeName << " mode, fraction = " << stbnFrac;
+                if (isHybrid) std::cout << ", adaptivity = " << renderer->getSTBNAdaptivity();
+                std::cout << std::endl;
             }
         } else {
             // Histogram/percentile mode (default)
@@ -1155,12 +1166,12 @@ void Viewer::DrawGUI()
         {
             ImGui::Indent();
 
-            // Mode selection: Histogram (0) or STBN (1)
+            // Mode selection: Histogram (0), STBN (1), or Hybrid (2)
             static int rbMode = renderer->getRayBudgetMode();
-            const char* modeLabels[] = { "Histogram/Percentile", "STBN (Blue Noise)" };
-            if (ImGui::Combo("Budget Mode", &rbMode, modeLabels, 2))
+            const char* modeLabels[] = { "Histogram-percentile", "STBN (Blue Noise)", "Hybrid (Div-weighted STBN)" };
+            if (ImGui::Combo("Budget Mode", &rbMode, modeLabels, 3))
             {
-                if (rbMode == 1 && !renderer->areSTBNTexturesLoaded()) {
+                if ((rbMode == 1 || rbMode == 2) && !renderer->areSTBNTexturesLoaded()) {
                     // Auto-load STBN textures on first switch
                     if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
                         rbMode = 0;  // fallback
@@ -1183,7 +1194,7 @@ void Viewer::DrawGUI()
                     renderer->setRayBudgetMaxSkipFrames((unsigned int)maxSkipFrames);
                 }
                 ImGui::SetItemTooltip("Maximum frames a stable pixel can be skipped");
-            } else {
+            } else if (rbMode == 1) {
                 // STBN mode controls
                 static float stbnFraction = renderer->getSTBNRenderFraction();
                 if (ImGui::SliderFloat("Render Fraction", &stbnFraction, 0.01f, 1.0f, "%.2f"))
@@ -1191,6 +1202,20 @@ void Viewer::DrawGUI()
                     renderer->setSTBNRenderFraction(stbnFraction);
                 }
                 ImGui::SetItemTooltip("Fraction of pixels rendered per frame via blue-noise scheduling");
+            } else {
+                // Hybrid mode controls
+                static float stbnFraction = renderer->getSTBNRenderFraction();
+                if (ImGui::SliderFloat("Base Fraction", &stbnFraction, 0.01f, 1.0f, "%.2f"))
+                {
+                    renderer->setSTBNRenderFraction(stbnFraction);
+                }
+                ImGui::SetItemTooltip("Base render fraction (modulated by divergence)");
+                static float adaptivity = renderer->getSTBNAdaptivity();
+                if (ImGui::SliderFloat("Adaptivity", &adaptivity, 0.0f, 1.0f, "%.2f"))
+                {
+                    renderer->setSTBNAdaptivity(adaptivity);
+                }
+                ImGui::SetItemTooltip("0 = pure STBN (uniform), 1 = fully divergence-weighted");
             }
 
             ImGui::Unindent();

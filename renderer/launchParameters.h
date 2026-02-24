@@ -81,6 +81,7 @@ struct LaunchParameters {
     int stbnTextureCount;               // Number of temporal textures (16)
     int* stbnSampleCount;               // Per-pixel sample count (device)
     float stbnRenderFraction;           // Fraction of pixels to render per frame (0-1, e.g. 0.5)
+    float stbnAdaptivity;               // Hybrid mode: 0 = pure STBN, 1 = fully divergence-weighted
     // NOTE: STBN reuses accumBuffer for pixel color storage (no separate buffer).
 
     // Multi-wavefront tracking parameters

@@ -247,6 +247,7 @@ struct Renderer::Impl {
         launchParams.stbnTextureCount = 0;
         launchParams.stbnSampleCount = nullptr;
         launchParams.stbnRenderFraction = 0.5f;             // Default: render 50% of pixels per frame
+        launchParams.stbnAdaptivity = 0.5f;                  // Default hybrid adaptivity
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
@@ -1275,8 +1276,9 @@ void Renderer::render() {
 
     // Post-render: compute divergence-based ray budget threshold for next frame.
     // The histogram was populated by the finalize kernel during this frame.
-    // Only used in histogram/percentile mode (rayBudgetMode == 0).
-    if (pimpl_->launchParams.enableRayBudgeting && pimpl_->launchParams.rayBudgetMode == 0 &&
+    // Used by histogram mode (0) and hybrid mode (2) — both compute divergence.
+    if (pimpl_->launchParams.enableRayBudgeting &&
+        (pimpl_->launchParams.rayBudgetMode == 0 || pimpl_->launchParams.rayBudgetMode == 2) &&
         pimpl_->d_ray_budget_histogram && pimpl_->launchParams.accumID > 0)
     {
         // Read 256-bin histogram from device (only 1 KB)
@@ -1775,7 +1777,7 @@ float Renderer::getRayBudgetDivergencePercentile() const {
 }
 
 void Renderer::setRayBudgetMode(int mode) {
-    mode = std::max(0, std::min(1, mode));  // 0 = histogram, 1 = STBN
+    mode = std::max(0, std::min(2, mode));  // 0 = histogram, 1 = STBN, 2 = hybrid
     if (mode == pimpl_->launchParams.rayBudgetMode) return;
     pimpl_->launchParams.rayBudgetMode = mode;
 
@@ -1803,6 +1805,15 @@ void Renderer::setSTBNRenderFraction(float fraction) {
 
 float Renderer::getSTBNRenderFraction() const {
     return pimpl_->launchParams.stbnRenderFraction;
+}
+
+void Renderer::setSTBNAdaptivity(float adaptivity) {
+    adaptivity = std::max(0.0f, std::min(1.0f, adaptivity));
+    pimpl_->launchParams.stbnAdaptivity = adaptivity;
+}
+
+float Renderer::getSTBNAdaptivity() const {
+    return pimpl_->launchParams.stbnAdaptivity;
 }
 
 bool Renderer::loadSTBNTextures(const std::string& directory) {

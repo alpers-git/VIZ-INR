@@ -243,7 +243,7 @@ public:
     // Ray budgeting (adaptive per-pixel update rate)
     void setEnableRayBudgeting(bool enable);
     bool isRayBudgetingEnabled() const;
-    void setRayBudgetMode(int mode);                      // 0 = histogram/percentile, 1 = STBN
+    void setRayBudgetMode(int mode);                      // 0 = histogram/percentile, 1 = STBN, 2 = hybrid
     int getRayBudgetMode() const;
     void setRayBudgetMaxSkipFrames(unsigned int maxSkip);
     unsigned int getRayBudgetMaxSkipFrames() const;
@@ -253,6 +253,8 @@ public:
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     void setSTBNRenderFraction(float fraction);           // 0-1: fraction of pixels rendered per frame
     float getSTBNRenderFraction() const;
+    void setSTBNAdaptivity(float adaptivity);             // 0-1: hybrid mode divergence weight (0=pure STBN)
+    float getSTBNAdaptivity() const;
     bool loadSTBNTextures(const std::string& directory);  // Load 16 STBN PNGs from directory
     bool areSTBNTexturesLoaded() const;
     
