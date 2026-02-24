@@ -48,17 +48,27 @@ __global__ void wf_init_rays_kernel(
 
     int ray_idx = y * width + x;
 
-    // Ray budgeting: skip pixels whose countdown > 0, reuse cached color
-    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer
-        && launchParams.accumBuffer && launchParams.accumID > 0)
+    // Ray budgeting: check whether this pixel should be skipped this frame
+    if (launchParams.enableRayBudgeting)
     {
-        unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
-        if (skip > 0) {
-            launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
-            TraversalState state;
-            state.budget_skipped = true;
-            ray_states[ray_idx] = state;
-            return;
+        if (launchParams.rayBudgetMode == 1) {
+            // STBN mode: active from frame 0 (no baseline needed)
+            if (!stbnShouldRender(x, y, launchParams.frameID)) {
+                TraversalState state;
+                state.budget_skipped = true;
+                ray_states[ray_idx] = state;
+                return;
+            }
+        } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
+            // Histogram/percentile mode: needs baseline frame (accumID > 0)
+            unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
+            if (skip > 0) {
+                launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
+                TraversalState state;
+                state.budget_skipped = true;
+                ray_states[ray_idx] = state;
+                return;
+            }
         }
     }
 
@@ -380,10 +390,17 @@ __global__ void unified_finalize_kernel(
     int ray_idx = y * width + x;
     const TraversalState& state = ray_states[ray_idx];
 
-    // Ray budgeting: reuse cached color for skipped pixels
-    if (state.budget_skipped && launchParams.accumBuffer) {
-        float4 cached = launchParams.accumBuffer[ray_idx];
-        set_pixel(framebuffer, x, y, width, cached);
+    // Ray budgeting: handle skipped pixels
+    if (state.budget_skipped) {
+        if (launchParams.rayBudgetMode == 1 && launchParams.stbnAccumBuffer) {
+            // STBN mode: display running mean from STBN accumulators
+            float4 display = stbnGetDisplayColor(ray_idx);
+            set_pixel(framebuffer, x, y, width, display);
+        } else if (launchParams.accumBuffer) {
+            // Histogram mode: reuse last accumulated color
+            float4 cached = launchParams.accumBuffer[ray_idx];
+            set_pixel(framebuffer, x, y, width, cached);
+        }
         return;
     }
 
@@ -428,31 +445,42 @@ __global__ void unified_finalize_kernel(
         }
     }
 
-    // Compute divergence BEFORE accumulation blend (compares new color vs old accum)
-    float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
-
-    // Apply accumulation blending if enabled (shared logic)
-    if (launchParams.enableAccumulation && launchParams.accumID > 0 && launchParams.accumBuffer) {
-        int accum_idx = y * width + x;
-        float4 accum_color = launchParams.accumBuffer[accum_idx];
-
-        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
-        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
-
-        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
-        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
-        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
-        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
-
-        launchParams.accumBuffer[accum_idx] = finalColor;
+    // Mode-dependent post-render: divergence vs STBN accumulation
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
+        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
+    {
+        // STBN mode: accumulate sample and display running mean
+        stbnAccumulate(ray_idx, finalColor);
+        finalColor = stbnGetDisplayColor(ray_idx);
     }
-    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
-        int accum_idx = y * width + x;
-        launchParams.accumBuffer[accum_idx] = finalColor;
-    }
+    else
+    {
+        // Histogram mode (or budgeting disabled): divergence + standard accumulation
+        float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
 
-    // Ray budgeting: assign skip countdown based on divergence percentile
-    rayBudgetAssignSkip(ray_idx, divergence);
+        // Apply accumulation blending if enabled (shared logic)
+        if (launchParams.enableAccumulation && launchParams.accumID > 0 && launchParams.accumBuffer) {
+            int accum_idx = y * width + x;
+            float4 accum_color = launchParams.accumBuffer[accum_idx];
+
+            float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+            float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+
+            finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+            finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+            finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+            finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+
+            launchParams.accumBuffer[accum_idx] = finalColor;
+        }
+        else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+            int accum_idx = y * width + x;
+            launchParams.accumBuffer[accum_idx] = finalColor;
+        }
+
+        // Ray budgeting: assign skip countdown based on divergence percentile
+        rayBudgetAssignSkip(ray_idx, divergence);
+    }
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }
@@ -772,10 +800,15 @@ __global__ void wf_shadow_finalize_kernel(
     int ray_idx = y * width + x;
     const TraversalState& state = ray_states[ray_idx];
 
-    // Ray budgeting: reuse cached color for skipped pixels
-    if (state.budget_skipped && launchParams.accumBuffer) {
-        float4 cached = launchParams.accumBuffer[ray_idx];
-        set_pixel(framebuffer, x, y, width, cached);
+    // Ray budgeting: handle skipped pixels
+    if (state.budget_skipped) {
+        if (launchParams.rayBudgetMode == 1 && launchParams.stbnAccumBuffer) {
+            float4 display = stbnGetDisplayColor(ray_idx);
+            set_pixel(framebuffer, x, y, width, display);
+        } else if (launchParams.accumBuffer) {
+            float4 cached = launchParams.accumBuffer[ray_idx];
+            set_pixel(framebuffer, x, y, width, cached);
+        }
         return;
     }
 
@@ -799,31 +832,41 @@ __global__ void wf_shadow_finalize_kernel(
             : bg;
     }
 
-    // Compute divergence BEFORE accumulation blend
-    float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
-
-    // Apply accumulation blending if enabled
-    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
-        int accum_idx = y * width + x;
-        float4 accum_color = launchParams.accumBuffer[accum_idx];
-
-        float weight_new = 1.0f / (float)(launchParams.accumID + 1);
-        float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
-
-        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
-        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
-        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
-        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
-
-        launchParams.accumBuffer[accum_idx] = finalColor;
+    // Mode-dependent post-render: divergence vs STBN accumulation
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
+        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
+    {
+        stbnAccumulate(ray_idx, finalColor);
+        finalColor = stbnGetDisplayColor(ray_idx);
     }
-    else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
-        int accum_idx = y * width + x;
-        launchParams.accumBuffer[accum_idx] = finalColor;
-    }
+    else
+    {
+        // Compute divergence BEFORE accumulation blend
+        float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
 
-    // Ray budgeting: assign skip countdown based on divergence percentile
-    rayBudgetAssignSkip(ray_idx, divergence);
+        // Apply accumulation blending if enabled
+        if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
+            int accum_idx = y * width + x;
+            float4 accum_color = launchParams.accumBuffer[accum_idx];
+
+            float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+            float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+
+            finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+            finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+            finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+            finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+
+            launchParams.accumBuffer[accum_idx] = finalColor;
+        }
+        else if (launchParams.enableAccumulation && launchParams.accumBuffer) {
+            int accum_idx = y * width + x;
+            launchParams.accumBuffer[accum_idx] = finalColor;
+        }
+
+        // Ray budgeting: assign skip countdown based on divergence percentile
+        rayBudgetAssignSkip(ray_idx, divergence);
+    }
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }

@@ -242,10 +242,18 @@ public:
     // Ray budgeting (adaptive per-pixel update rate)
     void setEnableRayBudgeting(bool enable);
     bool isRayBudgetingEnabled() const;
+    void setRayBudgetMode(int mode);                      // 0 = histogram/percentile, 1 = STBN
+    int getRayBudgetMode() const;
     void setRayBudgetMaxSkipFrames(unsigned int maxSkip);
     unsigned int getRayBudgetMaxSkipFrames() const;
     void setRayBudgetDivergencePercentile(float percentile);  // 0-1: fraction of pixels to re-render
     float getRayBudgetDivergencePercentile() const;
+
+    // STBN (Spatiotemporal Blue Noise) ray budgeting
+    void setSTBNRenderFraction(float fraction);           // 0-1: fraction of pixels rendered per frame
+    float getSTBNRenderFraction() const;
+    bool loadSTBNTextures(const std::string& directory);  // Load 16 STBN PNGs from directory
+    bool areSTBNTexturesLoaded() const;
     
     // Macrocell homogeneity culling (0 = disabled, skip INR when cell range < threshold)
     void setMacrocellHomogeneityThreshold(float threshold);

@@ -222,8 +222,11 @@ void Viewer::AddArguments()
     program->add_argument("--ray-budget", "-rbgt")
         .nargs(argparse::nargs_pattern::any)
         .default_value(std::vector<std::string>{})
-        .help("Ray budget mode: [re-render_percentile] [max_skip_frames] (default: 0.2 5). "
-              "Enables adaptive per-pixel update rate. Omit values for defaults.");
+        .help("Enable ray budgeting. Usage:\n"
+              "  -rbgt                       histogram mode, defaults (percentile=0.2, max_skip=5)\n"
+              "  -rbgt histogram [p] [s]     histogram mode, optional percentile & max_skip\n"
+              "  -rbgt stbn [fraction]       STBN blue-noise mode, optional render fraction (default 0.5)\n"
+              "  -rbgt [p] [s]              legacy: histogram mode with percentile & max_skip");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -506,6 +509,11 @@ void Viewer::Run()
     {
         std::cout << "Multi-wavefront tracking with " << numWaves << " waves" << std::endl;
     }
+    else if(program->is_used("--waves")) // 4 is the default value, only print warning if user explicitly set it to something else
+    {
+        std::cout << "Number of waves parameter set to " << numWaves
+                  << " but will be ignored since strategy is not multi-wavefront" << std::endl;
+    }
 
     // Parse light parameters - only enable if --light argument is provided
     auto lightParamsOpt = program->present<std::vector<float>>("--light");
@@ -539,16 +547,41 @@ void Viewer::Run()
                   << pointLightIntensity << std::endl;
     }
 
+    // Parse unified ray budget argument: -rbgt [histogram|stbn] [params...]
     auto rayBudgetArgs = program->get<std::vector<std::string>>("--ray-budget");
     if (program->is_used("--ray-budget"))
     {
         renderer->setEnableRayBudgeting(true);
-        float rbPercentile = rayBudgetArgs.size() > 0 ? std::stof(rayBudgetArgs[0]) : 0.2f;
-        unsigned int rbMaxSkip = rayBudgetArgs.size() > 1 ? (unsigned int)std::stoi(rayBudgetArgs[1]) : 5u;
-        renderer->setRayBudgetDivergencePercentile(rbPercentile);
-        renderer->setRayBudgetMaxSkipFrames(rbMaxSkip);
-        std::cout << "Ray budgeting enabled: re-render percentile = " << rbPercentile
-                  << ", max skip frames = " << rbMaxSkip << std::endl;
+
+        // Detect mode keyword in first token (if present)
+        std::string firstToken = rayBudgetArgs.size() > 0 ? rayBudgetArgs[0] : "";
+        bool isSTBN = (firstToken == "stbn");
+        bool isHistogramKeyword = (firstToken == "histogram");
+        int paramOffset = (isSTBN || isHistogramKeyword) ? 1 : 0;  // skip keyword
+
+        if (isSTBN) {
+            renderer->setRayBudgetMode(1);
+            float stbnFrac = (rayBudgetArgs.size() > (size_t)paramOffset)
+                ? std::stof(rayBudgetArgs[paramOffset]) : 0.5f;
+            renderer->setSTBNRenderFraction(stbnFrac);
+            if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
+                std::cerr << "Warning: failed to load STBN textures, falling back to histogram mode" << std::endl;
+                renderer->setRayBudgetMode(0);
+            } else {
+                std::cout << "Ray budgeting enabled: STBN mode, fraction = " << stbnFrac << std::endl;
+            }
+        } else {
+            // Histogram/percentile mode (default)
+            renderer->setRayBudgetMode(0);
+            float rbPercentile = (rayBudgetArgs.size() > (size_t)paramOffset)
+                ? std::stof(rayBudgetArgs[paramOffset]) : 0.2f;
+            unsigned int rbMaxSkip = (rayBudgetArgs.size() > (size_t)(paramOffset + 1))
+                ? (unsigned int)std::stoi(rayBudgetArgs[paramOffset + 1]) : 5u;
+            renderer->setRayBudgetDivergencePercentile(rbPercentile);
+            renderer->setRayBudgetMaxSkipFrames(rbMaxSkip);
+            std::cout << "Ray budgeting enabled: histogram mode, percentile = " << rbPercentile
+                      << ", max skip = " << rbMaxSkip << std::endl;
+        }
     }
 
     float homogeneityThreshold = program->get<float>("--homogeneity-threshold");
@@ -1121,20 +1154,45 @@ void Viewer::DrawGUI()
         if (rayBudgets)
         {
             ImGui::Indent();
-            static float divergencePercentile = renderer->getRayBudgetDivergencePercentile();
-            if (ImGui::SliderFloat("Re-render Percentile", &divergencePercentile, 0.01f, 1.0f, "%.2f"))
+
+            // Mode selection: Histogram (0) or STBN (1)
+            static int rbMode = renderer->getRayBudgetMode();
+            const char* modeLabels[] = { "Histogram/Percentile", "STBN (Blue Noise)" };
+            if (ImGui::Combo("Budget Mode", &rbMode, modeLabels, 2))
             {
-                renderer->setRayBudgetDivergencePercentile(divergencePercentile);
-                // renderer->resetAccumulation();
+                if (rbMode == 1 && !renderer->areSTBNTexturesLoaded()) {
+                    // Auto-load STBN textures on first switch
+                    if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
+                        rbMode = 0;  // fallback
+                    }
+                }
+                renderer->setRayBudgetMode(rbMode);
             }
-            ImGui::SetItemTooltip("Fraction of most-divergent pixels re-rendered each frame");
-            static int maxSkipFrames = (int)renderer->getRayBudgetMaxSkipFrames();
-            if (ImGui::SliderInt("Max Skip Frames", &maxSkipFrames, 1, 30))
-            {
-                renderer->setRayBudgetMaxSkipFrames((unsigned int)maxSkipFrames);
-                // renderer->resetAccumulation();
+
+            if (rbMode == 0) {
+                // Histogram mode controls
+                static float divergencePercentile = renderer->getRayBudgetDivergencePercentile();
+                if (ImGui::SliderFloat("Re-render Percentile", &divergencePercentile, 0.01f, 1.0f, "%.2f"))
+                {
+                    renderer->setRayBudgetDivergencePercentile(divergencePercentile);
+                }
+                ImGui::SetItemTooltip("Fraction of most-divergent pixels re-rendered each frame");
+                static int maxSkipFrames = (int)renderer->getRayBudgetMaxSkipFrames();
+                if (ImGui::SliderInt("Max Skip Frames", &maxSkipFrames, 1, 30))
+                {
+                    renderer->setRayBudgetMaxSkipFrames((unsigned int)maxSkipFrames);
+                }
+                ImGui::SetItemTooltip("Maximum frames a stable pixel can be skipped");
+            } else {
+                // STBN mode controls
+                static float stbnFraction = renderer->getSTBNRenderFraction();
+                if (ImGui::SliderFloat("Render Fraction", &stbnFraction, 0.01f, 1.0f, "%.2f"))
+                {
+                    renderer->setSTBNRenderFraction(stbnFraction);
+                }
+                ImGui::SetItemTooltip("Fraction of pixels rendered per frame via blue-noise scheduling");
             }
-            ImGui::SetItemTooltip("Maximum frames a stable pixel can be skipped");
+
             ImGui::Unindent();
         }
         // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)

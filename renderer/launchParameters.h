@@ -67,11 +67,21 @@ struct LaunchParameters {
     // Ray budgeting (adaptive per-pixel update rate)
     unsigned char* rayBudgetBuffer;     // Per-pixel skip countdown (0 = render this frame, >0 = skip)
     bool enableRayBudgeting;            // Master toggle for ray budgeting
+    int rayBudgetMode;                  // 0 = histogram/percentile, 1 = STBN (spatiotemporal blue noise)
     float* rayBudgetDivergenceBuffer;   // Per-pixel color divergence from accum buffer
     unsigned int* rayBudgetHistogram;   // 256-bin divergence histogram (device)
     float rayBudgetDivergenceThreshold; // Percentile threshold (computed by CPU from histogram)
     float rayBudgetDivergencePercentile;// Fraction of pixels to re-render (0-1, e.g. 0.2 = top 20% divergent)
     unsigned int rayBudgetMaxSkipFrames;// Maximum frames a pixel can be skipped (UI-adjustable)
+
+    // STBN (Spatiotemporal Blue Noise) ray budgeting
+    // 16 blue-noise textures (128×128 each), cycled temporally.
+    // Layout: [tex_idx * 128*128 + y * 128 + x], tex_idx in [0..15].
+    unsigned char* stbnData;            // All 16 STBN textures packed on device
+    int stbnTextureCount;               // Number of temporal textures (16)
+    float4* stbnAccumBuffer;            // Per-pixel running color sum (device)
+    int* stbnSampleCount;               // Per-pixel sample count (device)
+    float stbnRenderFraction;           // Fraction of pixels to render per frame (0-1, e.g. 0.5)
 
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)

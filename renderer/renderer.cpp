@@ -16,6 +16,9 @@
 #include <cstring>
 #include <memory>
 
+// stb_image for loading STBN textures (implementation linked from imtfn)
+#include "stb_image.h"
+
 // Forward declarations
 struct MacrocellGrid;
 struct TraversalState;
@@ -95,6 +98,14 @@ struct Renderer::Impl {
     float* d_ray_budget_divergence;         // Per-pixel divergence (device float)
     unsigned int* d_ray_budget_histogram;   // 256-bin histogram (device)
     unsigned int h_ray_budget_histogram[256]; // Host-side copy for percentile scan
+
+    // STBN (Spatiotemporal Blue Noise) ray budgeting
+    unsigned char* d_stbn_data;             // All 16 STBN textures packed on device
+    size_t stbn_data_size;                  // Total bytes allocated for STBN data
+    // (stbn_slice_count removed — the 16 textures ARE the temporal set)
+    float4* d_stbn_accum_buffer;            // Per-pixel running color sum (device)
+    int* d_stbn_sample_count;               // Per-pixel sample count (device)
+    bool stbn_textures_loaded;              // Whether STBN textures have been loaded
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
@@ -174,6 +185,11 @@ struct Renderer::Impl {
              d_ray_budget_buffer(nullptr),
              d_ray_budget_divergence(nullptr),
              d_ray_budget_histogram(nullptr),
+             d_stbn_data(nullptr),
+             stbn_data_size(0),
+             d_stbn_accum_buffer(nullptr),
+             d_stbn_sample_count(nullptr),
+             stbn_textures_loaded(false),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
              d_lazy_array(nullptr),
@@ -223,11 +239,17 @@ struct Renderer::Impl {
         launchParams.accumBuffer = nullptr;
         launchParams.rayBudgetBuffer = nullptr;
         launchParams.enableRayBudgeting = false;
+        launchParams.rayBudgetMode = 0;  // Default: histogram/percentile mode
         launchParams.rayBudgetDivergenceBuffer = nullptr;
         launchParams.rayBudgetHistogram = nullptr;
         launchParams.rayBudgetDivergenceThreshold = 0.0f;  // No threshold until first frame
         launchParams.rayBudgetDivergencePercentile = 0.2f;  // Default: re-render top 20% divergent
         launchParams.rayBudgetMaxSkipFrames = 5;            // Default max skip
+        launchParams.stbnData = nullptr;
+        launchParams.stbnTextureCount = 0;
+        launchParams.stbnAccumBuffer = nullptr;
+        launchParams.stbnSampleCount = nullptr;
+        launchParams.stbnRenderFraction = 0.5f;             // Default: render 50% of pixels per frame
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
@@ -290,6 +312,23 @@ struct Renderer::Impl {
         launchParams.rayBudgetBuffer = nullptr;
         launchParams.rayBudgetDivergenceBuffer = nullptr;
         launchParams.rayBudgetHistogram = nullptr;
+
+        // Free STBN buffers
+        if (d_stbn_data) {
+            CUDA_CHECK(cudaFree(d_stbn_data));
+            d_stbn_data = nullptr;
+        }
+        if (d_stbn_accum_buffer) {
+            CUDA_CHECK(cudaFree(d_stbn_accum_buffer));
+            d_stbn_accum_buffer = nullptr;
+        }
+        if (d_stbn_sample_count) {
+            CUDA_CHECK(cudaFree(d_stbn_sample_count));
+            d_stbn_sample_count = nullptr;
+        }
+        launchParams.stbnData = nullptr;
+        launchParams.stbnAccumBuffer = nullptr;
+        launchParams.stbnSampleCount = nullptr;
 
         // Free wavefront tracking buffers
         if (wavefrontBuffers) {
@@ -414,6 +453,13 @@ struct Renderer::Impl {
         }
         memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
         launchParams.rayBudgetDivergenceThreshold = 0.0f;
+
+        // STBN accumulators are NOT cleared on camera move.
+        // Instead, stbnAccumulate() replaces (rather than accumulates) when
+        // accumID == 0, so rendered pixels get fresh data while skipped pixels
+        // retain their last-known color from the previous frame.
+        // This allows STBN ray budgeting to remain active during interaction,
+        // providing the frame-rate benefit of partial-pixel rendering.
     }
     
     // Allocate or reallocate framebuffers only if size changed
@@ -482,6 +528,23 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
             launchParams.rayBudgetHistogram = d_ray_budget_histogram;
             memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
+
+            // Allocate STBN per-pixel accumulators
+            if (d_stbn_accum_buffer) {
+                CUDA_CHECK(cudaFree(d_stbn_accum_buffer));
+                d_stbn_accum_buffer = nullptr;
+            }
+            if (d_stbn_sample_count) {
+                CUDA_CHECK(cudaFree(d_stbn_sample_count));
+                d_stbn_sample_count = nullptr;
+            }
+            size_t npix = static_cast<size_t>(renderRes.x) * renderRes.y;
+            CUDA_CHECK(cudaMalloc(&d_stbn_accum_buffer, npix * sizeof(float4)));
+            CUDA_CHECK(cudaMemset(d_stbn_accum_buffer, 0, npix * sizeof(float4)));
+            CUDA_CHECK(cudaMalloc(&d_stbn_sample_count, npix * sizeof(int)));
+            CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, npix * sizeof(int)));
+            launchParams.stbnAccumBuffer = d_stbn_accum_buffer;
+            launchParams.stbnSampleCount = d_stbn_sample_count;
             
             // Reallocate wavefront tracking buffers
             if (wavefrontBuffers) {
@@ -1012,6 +1075,66 @@ struct Renderer::Impl {
             majorants_need_update = true;
         }
     }
+
+    /**
+     * @brief Load 16 STBN textures from PNG files and upload to device memory.
+     *
+     * Each PNG is a single 128×128 blue-noise texture (1 channel).
+     * The 16 textures provide temporal variation: the kernel cycles through
+     * them using (tile_hash + frameID) % 16 so that every pixel sees all 16
+     * patterns over 16 consecutive frames.
+     *
+     * Device layout: [tex_idx * 128*128 + y * 128 + x], tex_idx in [0..15].
+     *
+     * @param directory Path to the directory containing the STBN PNGs
+     * @return true on success
+     */
+    bool loadSTBNTextures(const std::string& directory) {
+        if (stbn_textures_loaded) return true;
+
+        constexpr int NUM_TEXTURES = 16;
+        constexpr int SPATIAL_RES = 128;
+        constexpr size_t PER_TEX = SPATIAL_RES * SPATIAL_RES;  // 16384 bytes
+        constexpr size_t TOTAL_SIZE = NUM_TEXTURES * PER_TEX;  // 262144 bytes (256 KB)
+
+        std::vector<unsigned char> h_stbn(TOTAL_SIZE);
+
+        for (int t = 0; t < NUM_TEXTURES; ++t) {
+            std::string path = directory + "/stbn_scalar_2Dx1Dx1D_128x128x64x1_" + std::to_string(t) + ".png";
+            int w, h, ch;
+            unsigned char* img = stbi_load(path.c_str(), &w, &h, &ch, 1);  // force 1 channel
+            if (!img) {
+                std::cerr << "STBN: failed to load texture " << t << ": " << path << std::endl;
+                return false;
+            }
+            if (w != SPATIAL_RES || h != SPATIAL_RES) {
+                std::cerr << "STBN: texture " << t << " size " << w << "x" << h
+                          << " (expected " << SPATIAL_RES << "x" << SPATIAL_RES << ")" << std::endl;
+                stbi_image_free(img);
+                return false;
+            }
+            std::memcpy(h_stbn.data() + t * PER_TEX, img, PER_TEX);
+            stbi_image_free(img);
+        }
+
+        // Upload to device
+        if (d_stbn_data) {
+            CUDA_CHECK(cudaFree(d_stbn_data));
+            d_stbn_data = nullptr;
+        }
+        stbn_data_size = TOTAL_SIZE;
+        CUDA_CHECK(cudaMalloc(&d_stbn_data, TOTAL_SIZE));
+        CUDA_CHECK(cudaMemcpy(d_stbn_data, h_stbn.data(), TOTAL_SIZE, cudaMemcpyHostToDevice));
+
+        launchParams.stbnData = d_stbn_data;
+        launchParams.stbnTextureCount = NUM_TEXTURES;
+        stbn_textures_loaded = true;
+
+        std::cout << "STBN: loaded " << NUM_TEXTURES << " textures ("
+                  << SPATIAL_RES << "x" << SPATIAL_RES
+                  << "), " << (TOTAL_SIZE / 1024) << " KB" << std::endl;
+        return true;
+    }
 };
 
 Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float renderScale):
@@ -1167,8 +1290,9 @@ void Renderer::render() {
 
     // Post-render: compute divergence-based ray budget threshold for next frame.
     // The histogram was populated by the finalize kernel during this frame.
-    if (pimpl_->launchParams.enableRayBudgeting && pimpl_->d_ray_budget_histogram &&
-        pimpl_->launchParams.accumID > 0)
+    // Only used in histogram/percentile mode (rayBudgetMode == 0).
+    if (pimpl_->launchParams.enableRayBudgeting && pimpl_->launchParams.rayBudgetMode == 0 &&
+        pimpl_->d_ray_budget_histogram && pimpl_->launchParams.accumID > 0)
     {
         // Read 256-bin histogram from device (only 1 KB)
         CUDA_CHECK(cudaMemcpy(pimpl_->h_ray_budget_histogram, pimpl_->d_ray_budget_histogram,
@@ -1655,6 +1779,34 @@ void Renderer::setRayBudgetDivergencePercentile(float percentile) {
 
 float Renderer::getRayBudgetDivergencePercentile() const {
     return pimpl_->launchParams.rayBudgetDivergencePercentile;
+}
+
+void Renderer::setRayBudgetMode(int mode) {
+    mode = std::max(0, std::min(1, mode));  // 0 = histogram, 1 = STBN
+    pimpl_->launchParams.rayBudgetMode = mode;
+    // Reset accum when switching modes so the view doesn't show stale data
+    // pimpl_->resetAccumulation();
+}
+
+int Renderer::getRayBudgetMode() const {
+    return pimpl_->launchParams.rayBudgetMode;
+}
+
+void Renderer::setSTBNRenderFraction(float fraction) {
+    fraction = std::max(0.01f, std::min(1.0f, fraction));
+    pimpl_->launchParams.stbnRenderFraction = fraction;
+}
+
+float Renderer::getSTBNRenderFraction() const {
+    return pimpl_->launchParams.stbnRenderFraction;
+}
+
+bool Renderer::loadSTBNTextures(const std::string& directory) {
+    return pimpl_->loadSTBNTextures(directory);
+}
+
+bool Renderer::areSTBNTexturesLoaded() const {
+    return pimpl_->stbn_textures_loaded;
 }
 
 void Renderer::setNumWaves(int numWaves) {

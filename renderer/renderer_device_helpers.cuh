@@ -185,3 +185,111 @@ void rayBudgetAssignSkip(int ray_idx, float divergence)
         launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)skip;
     }
 }
+
+//=============================================================================
+// STBN (SPATIOTEMPORAL BLUE NOISE) RAY BUDGET HELPERS
+//=============================================================================
+
+/// STBN texture spatial resolution (each texture is 128×128)
+constexpr int STBN_SPATIAL_RES = 128;
+
+/**
+ * @brief Determine if a pixel should be rendered this frame using the STBN mask.
+ *
+ * We have 16 spatially-decorrelated blue-noise textures (128×128 each).
+ * Each frame, a pixel selects its texture via:
+ *   tex_idx = (spatial_tile_hash + frameID) % 16
+ * This ensures every pixel cycles through all 16 different noise patterns
+ * over 16 consecutive frames.  With a well-distributed threshold, every
+ * pixel will be selected in approximately fraction × 16 out of every 16 frames,
+ * guaranteeing full coverage.
+ *
+ * @param x       Pixel x coordinate
+ * @param y       Pixel y coordinate
+ * @param frameID Current frame counter
+ * @return true if this pixel should trace a ray this frame
+ */
+__device__ __forceinline__
+bool stbnShouldRender(int x, int y, unsigned int frameID)
+{
+    if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
+        return true;
+
+    int numTex = launchParams.stbnTextureCount;  // 16
+
+    // Spatial tile hash: decorrelates adjacent 128×128 blocks
+    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
+
+    // Temporal cycling: rotate through the 16 textures each frame
+    int tex_idx = (tile_hash + frameID) % numTex;
+
+    // Local coordinates within the 128×128 tile
+    int local_x = x & 127;
+    int local_y = y & 127;
+
+    // Flat index: [tex_idx][local_y][local_x]
+    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
+            + local_y *  STBN_SPATIAL_RES
+            + local_x;
+
+    unsigned char noise = launchParams.stbnData[idx];
+
+    // Threshold: render this pixel if noise value is below fraction * 256
+    // Using 256 (not 255) so that fraction=1.0 maps to threshold=256 and ALL
+    // byte values 0-255 pass, guaranteeing every pixel renders at fraction=1.
+    int threshold = (int)(launchParams.stbnRenderFraction * 256.0f);
+    return (int)noise < threshold;
+}
+
+/**
+ * @brief Accumulate a rendered color into the STBN running sum for a pixel.
+ *
+ * When accumID == 0 (camera just moved / first frame after reset), the color
+ * REPLACES the old accumulator so stale data from previous camera positions
+ * doesn't persist.  During static accumulation (accumID > 0), samples are
+ * summed for progressive convergence.
+ *
+ * @param ray_idx Linear pixel index
+ * @param color   The rendered color to accumulate
+ */
+__device__ __forceinline__
+void stbnAccumulate(int ray_idx, const float4& color)
+{
+    if (launchParams.accumID == 0) {
+        // Fresh frame (camera moved or first frame): replace old data
+        launchParams.stbnAccumBuffer[ray_idx] = color;
+        launchParams.stbnSampleCount[ray_idx] = 1;
+    } else {
+        // Static camera: progressive accumulation
+        float4 prev_sum = launchParams.stbnAccumBuffer[ray_idx];
+        launchParams.stbnAccumBuffer[ray_idx] = make_float4(
+            prev_sum.x + color.x,
+            prev_sum.y + color.y,
+            prev_sum.z + color.z,
+            prev_sum.w + color.w
+        );
+        launchParams.stbnSampleCount[ray_idx] += 1;
+    }
+}
+
+/**
+ * @brief Get the current display color for a pixel from the STBN accumulators.
+ *
+ * Returns the running mean: accum_sum / sample_count.
+ * Falls back to background color if no samples have been accumulated yet.
+ *
+ * @param ray_idx Linear pixel index
+ * @return The current averaged color
+ */
+__device__ __forceinline__
+float4 stbnGetDisplayColor(int ray_idx)
+{
+    int count = launchParams.stbnSampleCount[ray_idx];
+    if (count == 0) {
+        float3 bg = launchParams.backgroundColor;
+        return make_float4(bg.x, bg.y, bg.z, 1.0f);
+    }
+    float inv = 1.0f / (float)count;
+    float4 sum = launchParams.stbnAccumBuffer[ray_idx];
+    return make_float4(sum.x * inv, sum.y * inv, sum.z * inv, 1.0f);
+}

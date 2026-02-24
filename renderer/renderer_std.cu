@@ -290,17 +290,30 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
 
-    // Ray budgeting: skip pixels whose countdown > 0, reuse cached color
-    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer
-        && launchParams.accumBuffer && launchParams.accumID > 0)
+    int pixel_idx = y * width + x;
+
+    // Ray budgeting: check whether this pixel should be skipped this frame
+    if (launchParams.enableRayBudgeting)
     {
-        int budget_idx = y * width + x;
-        unsigned char skip = launchParams.rayBudgetBuffer[budget_idx];
-        if (skip > 0) {
-            launchParams.rayBudgetBuffer[budget_idx] = skip - 1;
-            float4 cached = launchParams.accumBuffer[budget_idx];
-            set_pixel(framebuffer, x, y, width, cached);
-            return;
+        if (launchParams.rayBudgetMode == 1) {
+            // STBN mode: active from frame 0 (no baseline needed)
+            if (!stbnShouldRender(x, y, launchParams.frameID)) {
+                // Display last known color from STBN accumulators
+                if (launchParams.stbnAccumBuffer) {
+                    float4 display = stbnGetDisplayColor(pixel_idx);
+                    set_pixel(framebuffer, x, y, width, display);
+                }
+                return;
+            }
+        } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
+            // Histogram/percentile mode: needs baseline frame (accumID > 0)
+            unsigned char skip = launchParams.rayBudgetBuffer[pixel_idx];
+            if (skip > 0) {
+                launchParams.rayBudgetBuffer[pixel_idx] = skip - 1;
+                float4 cached = launchParams.accumBuffer[pixel_idx];
+                set_pixel(framebuffer, x, y, width, cached);
+                return;
+            }
         }
     }
 
@@ -386,29 +399,39 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
     }
 
-    // Compute divergence BEFORE accumulation blend
-    int pixel_idx = y * width + x;
-    float divergence = rayBudgetComputeDivergence(finalColor, pixel_idx);
-
-    if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0)
+    // Mode-dependent post-render: divergence vs STBN accumulation
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
+        && launchParams.stbnAccumBuffer && launchParams.stbnSampleCount)
     {
-        int accum_idx    = y * width + x;
-        float4 accum_color = launchParams.accumBuffer[accum_idx];
-        const float weight_new = 1.0f / (float)(launchParams.accumID + 1);
-        const float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
-        finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
-        finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
-        finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
-        finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
-        launchParams.accumBuffer[accum_idx] = finalColor;
+        // STBN mode: accumulate sample and display running mean
+        stbnAccumulate(pixel_idx, finalColor);
+        finalColor = stbnGetDisplayColor(pixel_idx);
     }
-    else if (launchParams.enableAccumulation && launchParams.accumBuffer)
+    else
     {
-        launchParams.accumBuffer[y * width + x] = finalColor;
-    }
+        // Histogram mode (or budgeting disabled): divergence + standard accumulation
+        float divergence = rayBudgetComputeDivergence(finalColor, pixel_idx);
 
-    // Ray budgeting: assign skip countdown based on divergence percentile
-    rayBudgetAssignSkip(pixel_idx, divergence);
+        if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0)
+        {
+            int accum_idx    = y * width + x;
+            float4 accum_color = launchParams.accumBuffer[accum_idx];
+            const float weight_new = 1.0f / (float)(launchParams.accumID + 1);
+            const float weight_old = (float)(launchParams.accumID) / (float)(launchParams.accumID + 1);
+            finalColor.x = finalColor.x * weight_new + accum_color.x * weight_old;
+            finalColor.y = finalColor.y * weight_new + accum_color.y * weight_old;
+            finalColor.z = finalColor.z * weight_new + accum_color.z * weight_old;
+            finalColor.w = finalColor.w * weight_new + accum_color.w * weight_old;
+            launchParams.accumBuffer[accum_idx] = finalColor;
+        }
+        else if (launchParams.enableAccumulation && launchParams.accumBuffer)
+        {
+            launchParams.accumBuffer[y * width + x] = finalColor;
+        }
+
+        // Ray budgeting: assign skip countdown based on divergence percentile
+        rayBudgetAssignSkip(pixel_idx, divergence);
+    }
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }

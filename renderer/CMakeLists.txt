@@ -183,6 +183,7 @@ option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spati
 
 target_compile_definitions(viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
+    -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
 
 # Set CUDA-specific compile options for viewer
@@ -231,6 +232,7 @@ target_link_libraries(offline_viewer PRIVATE
 target_compile_definitions(offline_viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
     -DOFFLINE_VIEWER=1
+    -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
 set_target_properties(offline_viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
