@@ -353,3 +353,155 @@ float4 stbnGetDisplayColor(int ray_idx)
     }
     return launchParams.accumBuffer[ray_idx];
 }
+
+//=============================================================================
+// Temporal Reprojection Helpers (STBN / Hybrid modes)
+//=============================================================================
+
+/**
+ * @brief Project a world-space position to continuous pixel coordinates.
+ *
+ * Uses the camera's basis vectors (forward, right, up) to reverse the
+ * generate_camera_ray mapping.  Returns pixel-center coordinates (so
+ * integer + 0.5 = exact pixel center).  Returns (-1,-1) if the point
+ * is behind the camera.
+ */
+__device__ __forceinline__
+float2 reprojProjectToScreen(float3 worldPos, const Camera& cam, int width, int height)
+{
+    float3 pos = cam.getPosition();
+    float3 fwd = cam.getForward();
+    float3 rgt = cam.getRight();
+    float3 upv = cam.getUp();
+
+    float3 local = make_float3(worldPos.x - pos.x,
+                               worldPos.y - pos.y,
+                               worldPos.z - pos.z);
+
+    float z = local.x * fwd.x + local.y * fwd.y + local.z * fwd.z;
+    if (z <= 1e-6f) return make_float2(-1.0f, -1.0f);  // behind camera
+
+    float aspect = (float)width / (float)height;
+    float px = (local.x * rgt.x + local.y * rgt.y + local.z * rgt.z) / (z * aspect);
+    float py = (local.x * upv.x + local.y * upv.y + local.z * upv.z) / z;
+
+    // Map NDC [-1..1] → pixel coordinates
+    float u = (px + 1.0f) * 0.5f;          // [0, 1]
+    float v = (1.0f - py) * 0.5f;          // [0, 1], y-inverted
+    return make_float2(u * width, v * height);
+}
+
+/**
+ * @brief Bilinear sample from a float4 buffer at fractional pixel coordinates.
+ *
+ * @param buffer  The float4 image buffer (row-major)
+ * @param cx, cy  Continuous pixel coordinates (pixel centres at integer + 0.5)
+ */
+__device__ __forceinline__
+float4 bilinearSampleF4(const float4* buffer, float cx, float cy, int width, int height)
+{
+    float fx = cx - 0.5f;   // shift to corner-based coords
+    float fy = cy - 0.5f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float wx = fx - x0;     // fractional part [0,1)
+    float wy = fy - y0;
+
+    // Clamp
+    int x1 = min(x0 + 1, width  - 1);
+    int y1 = min(y0 + 1, height - 1);
+    x0 = max(x0, 0);
+    y0 = max(y0, 0);
+    x1 = max(x1, 0);
+    y1 = max(y1, 0);
+
+    float4 c00 = buffer[y0 * width + x0];
+    float4 c10 = buffer[y0 * width + x1];
+    float4 c01 = buffer[y1 * width + x0];
+    float4 c11 = buffer[y1 * width + x1];
+
+    // Horizontal lerp
+    float4 c0 = make_float4(c00.x * (1 - wx) + c10.x * wx,
+                             c00.y * (1 - wx) + c10.y * wx,
+                             c00.z * (1 - wx) + c10.z * wx,
+                             c00.w * (1 - wx) + c10.w * wx);
+    float4 c1 = make_float4(c01.x * (1 - wx) + c11.x * wx,
+                             c01.y * (1 - wx) + c11.y * wx,
+                             c01.z * (1 - wx) + c11.z * wx,
+                             c01.w * (1 - wx) + c11.w * wx);
+    // Vertical lerp
+    return make_float4(c0.x * (1 - wy) + c1.x * wy,
+                       c0.y * (1 - wy) + c1.y * wy,
+                       c0.z * (1 - wy) + c1.z * wy,
+                       c0.w * (1 - wy) + c1.w * wy);
+}
+
+/**
+ * @brief Gather a reprojected color for a skipped pixel (STBN / Hybrid modes).
+ *
+ * Uses the stored world-space hit position to compute a motion vector
+ * (where the old content moved on screen) and fetches from the
+ * accumBuffer at the backward-offset source location.
+ *
+ * Falls back to stbnGetDisplayColor if reprojection data is unavailable
+ * or the source is out of screen bounds.
+ */
+__device__ __forceinline__
+float4 reprojGatherColor(int x, int y, int ray_idx, int width, int height)
+{
+    // Fall back if prerequisites missing
+    if (!launchParams.reprojWorldPos || !launchParams.prevCamera ||
+        !launchParams.accumBuffer)
+        return stbnGetDisplayColor(ray_idx);
+
+    float4 stored = launchParams.reprojWorldPos[ray_idx];
+    if (stored.w == 0.0f)                             // miss — no world pos
+        return stbnGetDisplayColor(ray_idx);
+
+    float3 worldPos = make_float3(stored.x, stored.y, stored.z);
+
+    // Where does the stored world position appear on screen NOW?
+    float2 curr = reprojProjectToScreen(worldPos, *launchParams.camera, width, height);
+    if (curr.x < 0.0f)                               // behind current camera
+        return stbnGetDisplayColor(ray_idx);
+
+    // Motion vector: how far the content at this pixel shifted
+    float pxCenterX = x + 0.5f;
+    float pxCenterY = y + 0.5f;
+    float dx = curr.x - pxCenterX;
+    float dy = curr.y - pxCenterY;
+
+    // Backward gather: source pixel = pixel centre minus motion
+    float srcX = pxCenterX - dx;
+    float srcY = pxCenterY - dy;
+
+    // Reject if source is off screen (extreme or invalid motion)
+    if (srcX < 0.0f || srcX >= (float)width || srcY < 0.0f || srcY >= (float)height)
+        return stbnGetDisplayColor(ray_idx);
+
+    return bilinearSampleF4(launchParams.accumBuffer, srcX, srcY, width, height);
+}
+
+/**
+ * @brief Store the world-space hit position for a rendered pixel.
+ *
+ * Called from finalize kernels for every rendered pixel that hit the volume.
+ * Skipped pixels do not call this, so their stored world pos from the
+ * previous render is preserved for future reprojection.
+ */
+__device__ __forceinline__
+void reprojStoreHit(int ray_idx, float3 hitPos)
+{
+    if (launchParams.reprojWorldPos)
+        launchParams.reprojWorldPos[ray_idx] = make_float4(hitPos.x, hitPos.y, hitPos.z, 1.0f);
+}
+
+/**
+ * @brief Mark a rendered pixel as a miss (no volume hit) for reprojection.
+ */
+__device__ __forceinline__
+void reprojStoreMiss(int ray_idx)
+{
+    if (launchParams.reprojWorldPos)
+        launchParams.reprojWorldPos[ray_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}

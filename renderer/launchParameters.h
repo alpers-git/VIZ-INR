@@ -67,6 +67,7 @@ struct LaunchParameters {
     // Ray budgeting (adaptive per-pixel update rate)
     unsigned char* rayBudgetBuffer;     // Per-pixel skip countdown (0 = render this frame, >0 = skip)
     bool enableRayBudgeting;            // Master toggle for ray budgeting
+    bool forceFullFrame;                // Force ALL pixels to render next frame (scene change, not camera)
     int rayBudgetMode;                  // 0 = histogram/percentile, 1 = STBN (spatiotemporal blue noise)
     float* rayBudgetDivergenceBuffer;   // Per-pixel color divergence from accum buffer
     unsigned int* rayBudgetHistogram;   // 256-bin divergence histogram (device)
@@ -83,6 +84,11 @@ struct LaunchParameters {
     float stbnRenderFraction;           // Fraction of pixels to render per frame (0-1, e.g. 0.5)
     float stbnAdaptivity;               // Hybrid mode: 0 = pure STBN, 1 = fully divergence-weighted
     // NOTE: STBN reuses accumBuffer for pixel color storage (no separate buffer).
+
+    // Temporal reprojection (reduces ghosting when camera moves in STBN/hybrid modes)
+    float4* reprojWorldPos;              // Per-pixel world-space hit position (xyz=pos, w=1 valid/0 miss)
+    Camera* prevCamera;                  // Previous frame's camera (device pointer)
+    bool enableReprojection;             // Toggle temporal reprojection
 
     // Multi-wavefront tracking parameters
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)

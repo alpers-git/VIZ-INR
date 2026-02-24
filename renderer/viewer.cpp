@@ -228,6 +228,10 @@ void Viewer::AddArguments()
               "  -rbgt stbn [fraction]             STBN blue-noise mode, optional render fraction (default 0.5)\n"
               "  -rbgt hybrid [frac] [adaptivity]  divergence-weighted STBN (default frac=0.5, adapt=0.5)\n"
               "  -rbgt [p] [s]                    legacy: histogram mode with percentile & max_skip");
+    program->add_argument("--no-reproj")
+        .default_value(false)
+        .implicit_value(true)
+        .help("Disable temporal reprojection for STBN/hybrid modes");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -595,6 +599,12 @@ void Viewer::Run()
         }
     }
 
+    // Temporal reprojection toggle (applies to STBN/hybrid modes)
+    if (program->get<bool>("--no-reproj")) {
+        renderer->setEnableReprojection(false);
+        std::cout << "Temporal reprojection disabled" << std::endl;
+    }
+
     float homogeneityThreshold = program->get<float>("--homogeneity-threshold");
     if (homogeneityThreshold > 0.0f) {
         renderer->setMacrocellHomogeneityThreshold(homogeneityThreshold);
@@ -770,12 +780,12 @@ void Viewer::ProcessInputs()
     if (glfw->key.isDown(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT))
     {
         renderer->dt *= 1.1f;
-        renderer->resetAccumulation();
+        renderer->forceFullFrameRender();
     }
     if (glfw->key.isDown(GLFW_KEY_MINUS))
     {
         renderer->dt *= 0.9f;
-        renderer->resetAccumulation();
+        renderer->forceFullFrameRender();
     }
     // Toggle between orbit and gaze camera modes
     if (glfw->key.isPressed(GLFW_KEY_O))
@@ -1074,7 +1084,7 @@ void Viewer::DrawGUI()
                     renderer->SetTFColormap(colorMapVec);
                     renderer->SetTFOpacityScale(transferFunction->GetOpacityScale());
                     renderer->SetTFRange(make_float2(transferFunction->GetRange().x, transferFunction->GetRange().y));
-                    renderer->resetAccumulation();
+                    renderer->forceFullFrameRender();
                 }
                 else
                 {
@@ -1218,30 +1228,40 @@ void Viewer::DrawGUI()
                 ImGui::SetItemTooltip("0 = pure STBN (uniform), 1 = fully divergence-weighted");
             }
 
+            // Temporal reprojection checkbox (only relevant for STBN/Hybrid modes)
+            if (rbMode >= 1) {
+                static bool reproj = renderer->isReprojectionEnabled();
+                if (ImGui::Checkbox("Temporal Reprojection", &reproj))
+                {
+                    renderer->setEnableReprojection(reproj);
+                }
+                ImGui::SetItemTooltip("Reproject skipped pixels to reduce ghosting during camera movement");
+            }
+
             ImGui::Unindent();
         }
         // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         ImGui::SameLine();
         if (ImGui::Button("Reset##99"))
         {
             renderer->dt = 0.1f;
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
 
         ImGui::SameLine();
         if (ImGui::Button("+"))
         {
             renderer->dt *= 1.1f;
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
 
         ImGui::SameLine();
         if (ImGui::Button("-"))
         {
             renderer->dt *= 0.9f;
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
 
         // Background color picker (normalized 0-1 RGB)
@@ -1251,7 +1271,7 @@ void Viewer::DrawGUI()
             prev_bg.y != renderer->backgroundColor.y ||
             prev_bg.z != renderer->backgroundColor.z)
         {
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
 
         // Number of Waves control - only show for multi-wavefront tracker
@@ -1262,7 +1282,7 @@ void Viewer::DrawGUI()
             if (ImGui::InputInt("Waves", &numWaves, 1))
             {
                 renderer->setNumWaves(numWaves);
-                renderer->resetAccumulation();
+                renderer->forceFullFrameRender();
             }
         }
         // Macrocell homogeneity culling - show for wavefront trackers
@@ -1272,19 +1292,19 @@ void Viewer::DrawGUI()
             float hThresh = renderer->getMacrocellHomogeneityThreshold();
             if (ImGui::SliderFloat("Homogeneity Cull", &hThresh, 0.0f, 0.1f, "%.7f")) {
                 renderer->setMacrocellHomogeneityThreshold(hThresh);
-                renderer->resetAccumulation();
+                renderer->forceFullFrameRender();
             }
             ImGui::SameLine();
             if (ImGui::Button("Off##hcull")) {
                 renderer->setMacrocellHomogeneityThreshold(0.0f);
-                renderer->resetAccumulation();
+                renderer->forceFullFrameRender();
             }
         }
 
         // Time Step slider - uses temporal range from command line
         if (ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
         {
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
             // Only clear LAZY cache when time changes - it has no temporal awareness
             // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
             if (renderer->getCacheStrategy() == 1)
@@ -1294,7 +1314,7 @@ void Viewer::DrawGUI()
         }
         if(ImGui::Checkbox("Shadows", &enablePointLight))
         {
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }   
     }
 
@@ -1344,7 +1364,7 @@ void Viewer::DrawGUI()
                                     pointLightPosition.z * pointLightPosition.z);
             lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
             lightPhi = acosf(pointLightPosition.z / lightDistance);
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
         ImGui::EndGroup();
         
@@ -1363,7 +1383,7 @@ void Viewer::DrawGUI()
             pointLightPosition.x = lightDistance * sinf(lightPhi) * cosf(lightTheta);
             pointLightPosition.y = lightDistance * sinf(lightPhi) * sinf(lightTheta);
             pointLightPosition.z = lightDistance * cosf(lightPhi);
-            renderer->resetAccumulation();
+            renderer->forceFullFrameRender();
         }
     }
 

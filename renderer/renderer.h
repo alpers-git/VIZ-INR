@@ -209,6 +209,7 @@ public:
     
     void setEnableAccumulation(bool enable) override;
     void resetAccumulation() override;
+    void forceFullFrameRender();  // Force all pixels to render next frame (scene changes)
 
     float getAvgFrameTime() const override;
     void resetFrameTime();  // Reset average frame time to start new measurement
@@ -257,6 +258,10 @@ public:
     float getSTBNAdaptivity() const;
     bool loadSTBNTextures(const std::string& directory);  // Load 16 STBN PNGs from directory
     bool areSTBNTexturesLoaded() const;
+
+    // Temporal reprojection (reduces ghosting in STBN/hybrid modes during camera movement)
+    void setEnableReprojection(bool enable);
+    bool isReprojectionEnabled() const;
     
     // Macrocell homogeneity culling (0 = disabled, skip INR when cell range < threshold)
     void setMacrocellHomogeneityThreshold(float threshold);

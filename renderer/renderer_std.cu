@@ -293,14 +293,17 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     int pixel_idx = y * width + x;
 
     // Ray budgeting: check whether this pixel should be skipped this frame
-    if (launchParams.enableRayBudgeting)
+    // forceFullFrame bypasses all skip logic (scene parameter change)
+    if (launchParams.enableRayBudgeting && !launchParams.forceFullFrame)
     {
         if (launchParams.rayBudgetMode == 1) {
             // STBN mode: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
-                // Display last known color from shared accumBuffer
+                // Display reprojected or last known color from shared accumBuffer
                 if (launchParams.accumBuffer) {
-                    float4 display = stbnGetDisplayColor(pixel_idx);
+                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                        : stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
                 return;
@@ -309,7 +312,9 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
             // Hybrid mode: divergence-weighted STBN, active from frame 0
             if (!stbnShouldRenderHybrid(x, y, launchParams.frameID, pixel_idx)) {
                 if (launchParams.accumBuffer) {
-                    float4 display = stbnGetDisplayColor(pixel_idx);
+                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                        : stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
                 return;
@@ -406,6 +411,16 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     else if (light_hit)
     {
         finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
+    }
+
+    // Store world-space hit position for temporal reprojection (rendered pixels only)
+    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
+        if (hit && payload.hit && payload.hitT > 0.0f) {
+            float3 hp = ray.origin + payload.hitT * ray.direction;
+            reprojStoreHit(pixel_idx, hp);
+        } else {
+            reprojStoreMiss(pixel_idx);
+        }
     }
 
     // Mode-dependent post-render: divergence vs STBN accumulation

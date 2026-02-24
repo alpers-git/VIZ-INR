@@ -49,7 +49,8 @@ __global__ void wf_init_rays_kernel(
     int ray_idx = y * width + x;
 
     // Ray budgeting: check whether this pixel should be skipped this frame
-    if (launchParams.enableRayBudgeting)
+    // forceFullFrame bypasses all skip logic (scene parameter change)
+    if (launchParams.enableRayBudgeting && !launchParams.forceFullFrame)
     {
         if (launchParams.rayBudgetMode == 1) {
             // STBN mode: active from frame 0 (no baseline needed)
@@ -402,8 +403,10 @@ __global__ void unified_finalize_kernel(
     if (state.budget_skipped) {
         if (launchParams.accumBuffer) {
             if (launchParams.rayBudgetMode >= 1) {
-                // STBN / Hybrid mode: display running average from shared accumBuffer
-                float4 display = stbnGetDisplayColor(ray_idx);
+                // STBN / Hybrid mode: use reprojection if enabled, else display running average
+                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                    ? reprojGatherColor(x, y, ray_idx, width, height)
+                    : stbnGetDisplayColor(ray_idx);
                 set_pixel(framebuffer, x, y, width, display);
             } else {
                 // Histogram mode: reuse last accumulated color
@@ -452,6 +455,37 @@ __global__ void unified_finalize_kernel(
             finalColor = (launchParams.enablePointLight && state.light_hit)
                 ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
                 : bg;
+        }
+    }
+
+    // Store world-space hit position for temporal reprojection (rendered pixels only)
+    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
+        bool validHit = false;
+        float hitT_world = 0.0f;
+        if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
+            if (!isnan(state.sample) && launchParams.macrocellGrid) {
+                const MacrocellGrid& grid = *launchParams.macrocellGrid;
+                float3 wbs = grid.bounds.max - grid.bounds.min;
+                float3 w2g = make_float3(float(grid.dims.x)/wbs.x, float(grid.dims.y)/wbs.y, float(grid.dims.z)/wbs.z);
+                float3 gd = state.ray.direction * w2g;
+                float gdl = length_f3(gd);
+                if (gdl > 1e-8f) {
+                    hitT_world = state.ray.range.x + state.t_grid / gdl;
+                    validHit = true;
+                }
+            }
+        } else {
+            const MultiWaveExtras& ext = mw_extras[ray_idx];
+            if (ext.best_hit_t < 1e19f) {
+                hitT_world = ext.best_hit_t;
+                validHit = true;
+            }
+        }
+        if (validHit) {
+            float3 hp = state.ray.origin + hitT_world * state.ray.direction;
+            reprojStoreHit(ray_idx, hp);
+        } else {
+            reprojStoreMiss(ray_idx);
         }
     }
 
@@ -823,7 +857,9 @@ __global__ void wf_shadow_finalize_kernel(
     if (state.budget_skipped) {
         if (launchParams.accumBuffer) {
             if (launchParams.rayBudgetMode >= 1) {
-                float4 display = stbnGetDisplayColor(ray_idx);
+                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                    ? reprojGatherColor(x, y, ray_idx, width, height)
+                    : stbnGetDisplayColor(ray_idx);
                 set_pixel(framebuffer, x, y, width, display);
             } else {
                 float4 cached = launchParams.accumBuffer[ray_idx];
@@ -851,6 +887,20 @@ __global__ void wf_shadow_finalize_kernel(
         finalColor = (launchParams.enablePointLight && state.light_hit)
             ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
             : bg;
+    }
+
+    // Store world-space hit position for temporal reprojection
+    // In shadow finalize, state.ray has been overwritten with the shadow ray,
+    // so recompute the original camera ray at pixel center for the world pos.
+    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
+        if (state.had_primary_hit && state.primary_hitT > 0.0f && state.primary_hitT < 1e19f) {
+            Ray origRay = generate_camera_ray(*launchParams.camera,
+                make_uint2(x, y), make_uint2(width, height), make_float2(0.5f, 0.5f));
+            float3 hp = origRay.origin + state.primary_hitT * origRay.direction;
+            reprojStoreHit(ray_idx, hp);
+        } else {
+            reprojStoreMiss(ray_idx);
+        }
     }
 
     // Mode-dependent post-render: divergence vs STBN accumulation

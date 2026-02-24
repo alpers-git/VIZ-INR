@@ -105,6 +105,10 @@ struct Renderer::Impl {
     // (STBN reuses d_accumulation_buffer for pixel colors — no separate accum buffer)
     int* d_stbn_sample_count;               // Per-pixel sample count (device)
     bool stbn_textures_loaded;              // Whether STBN textures have been loaded
+
+    // Temporal reprojection (reduces ghosting in STBN/hybrid modes)
+    float4* d_reproj_world_pos;             // Per-pixel world-space hit position (device)
+    Camera* d_prev_camera;                  // Previous frame's camera (device)
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
@@ -188,6 +192,8 @@ struct Renderer::Impl {
              stbn_data_size(0),
              d_stbn_sample_count(nullptr),
              stbn_textures_loaded(false),
+             d_reproj_world_pos(nullptr),
+             d_prev_camera(nullptr),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
              d_lazy_array(nullptr),
@@ -237,6 +243,7 @@ struct Renderer::Impl {
         launchParams.accumBuffer = nullptr;
         launchParams.rayBudgetBuffer = nullptr;
         launchParams.enableRayBudgeting = false;
+        launchParams.forceFullFrame = false;
         launchParams.rayBudgetMode = 0;  // Default: histogram/percentile mode
         launchParams.rayBudgetDivergenceBuffer = nullptr;
         launchParams.rayBudgetHistogram = nullptr;
@@ -248,6 +255,12 @@ struct Renderer::Impl {
         launchParams.stbnSampleCount = nullptr;
         launchParams.stbnRenderFraction = 0.5f;             // Default: render 50% of pixels per frame
         launchParams.stbnAdaptivity = 0.5f;                  // Default hybrid adaptivity
+        launchParams.reprojWorldPos = nullptr;
+        launchParams.prevCamera = nullptr;
+        launchParams.enableReprojection = true;               // Temporal reprojection on by default
+        // Allocate persistent device memory for prevCamera
+        CUDA_CHECK(cudaMalloc(&d_prev_camera, sizeof(Camera)));
+        launchParams.prevCamera = d_prev_camera;
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
@@ -322,6 +335,18 @@ struct Renderer::Impl {
         }
         launchParams.stbnData = nullptr;
         launchParams.stbnSampleCount = nullptr;
+
+        // Free temporal reprojection buffers
+        if (d_reproj_world_pos) {
+            CUDA_CHECK(cudaFree(d_reproj_world_pos));
+            d_reproj_world_pos = nullptr;
+        }
+        if (d_prev_camera) {
+            CUDA_CHECK(cudaFree(d_prev_camera));
+            d_prev_camera = nullptr;
+        }
+        launchParams.reprojWorldPos = nullptr;
+        launchParams.prevCamera = nullptr;
 
         // Free wavefront tracking buffers
         if (wavefrontBuffers) {
@@ -427,6 +452,12 @@ struct Renderer::Impl {
         display_framebuffer_size = 0;
     }
     
+    // Force all pixels to render next frame (for scene parameter changes)
+    void forceFullFrameRender() {
+        launchParams.forceFullFrame = true;
+        resetAccumulation();
+    }
+
     // Reset accumulation buffer to start fresh accumulation
     void resetAccumulation() {
         accumID = 0;
@@ -531,6 +562,15 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_stbn_sample_count, npix * sizeof(int)));
             CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, npix * sizeof(int)));
             launchParams.stbnSampleCount = d_stbn_sample_count;
+
+            // Allocate temporal reprojection world-position buffer (float4 per pixel)
+            if (d_reproj_world_pos) {
+                CUDA_CHECK(cudaFree(d_reproj_world_pos));
+                d_reproj_world_pos = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_reproj_world_pos, npix * sizeof(float4)));
+            CUDA_CHECK(cudaMemset(d_reproj_world_pos, 0, npix * sizeof(float4)));
+            launchParams.reprojWorldPos = d_reproj_world_pos;
             
             // Reallocate wavefront tracking buffers
             if (wavefrontBuffers) {
@@ -1147,6 +1187,10 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
     
     // Copy initial camera to device
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    // Initialize prevCamera to the same so first frame has no motion
+    if (pimpl_->d_prev_camera) {
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_prev_camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    }
     
     // Allocate framebuffers
     resizeFramebuffers();
@@ -1166,6 +1210,11 @@ void Renderer::render() {
     }
     
     // Copy parameters from host to device
+    // Save current camera as prevCamera BEFORE uploading the new camera
+    if (pimpl_->d_prev_camera) {
+        CUDA_CHECK(cudaMemcpy(pimpl_->d_prev_camera, pimpl_->launchParams.camera,
+                              sizeof(Camera), cudaMemcpyDeviceToDevice));
+    }
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
     
     // Update scalar values directly (no memcpy needed)
@@ -1252,6 +1301,8 @@ void Renderer::render() {
     pimpl_->accumID++;
     // Increment frame counter for next frame
     pimpl_->frameID++;
+    // Auto-clear forceFullFrame after the frame has rendered
+    pimpl_->launchParams.forceFullFrame = false;
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -1399,7 +1450,7 @@ void Renderer::SetTFColormap(const std::vector<float4>& colormap) {
     
     // Mark majorants for update
     pimpl_->majorants_need_update = true;
-    pimpl_->resetAccumulation();
+    pimpl_->forceFullFrameRender();
     
     // std::cout << "Transfer function colormap updated (" << colormap.size() << " entries)" << std::endl;
 }
@@ -1419,7 +1470,7 @@ void Renderer::SetTFOpacityScale(float opacityScale) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
-    pimpl_->resetAccumulation();
+    pimpl_->forceFullFrameRender();
 }
 
 void Renderer::SetTFRange(float2 range) {
@@ -1437,7 +1488,7 @@ void Renderer::SetTFRange(float2 range) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
-    pimpl_->resetAccumulation();
+    pimpl_->forceFullFrameRender();
 }
 
 void Renderer::setEnableAccumulation(bool enable) {
@@ -1447,6 +1498,11 @@ void Renderer::setEnableAccumulation(bool enable) {
 
 void Renderer::resetAccumulation() {
     pimpl_->resetAccumulation();
+    resetFrameTime();
+}
+
+void Renderer::forceFullFrameRender() {
+    pimpl_->forceFullFrameRender();
     resetFrameTime();
 }
 
@@ -1814,6 +1870,14 @@ void Renderer::setSTBNAdaptivity(float adaptivity) {
 
 float Renderer::getSTBNAdaptivity() const {
     return pimpl_->launchParams.stbnAdaptivity;
+}
+
+void Renderer::setEnableReprojection(bool enable) {
+    pimpl_->launchParams.enableReprojection = enable;
+}
+
+bool Renderer::isReprojectionEnabled() const {
+    return pimpl_->launchParams.enableReprojection;
 }
 
 bool Renderer::loadSTBNTextures(const std::string& directory) {
