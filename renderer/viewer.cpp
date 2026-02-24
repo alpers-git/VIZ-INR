@@ -220,9 +220,10 @@ void Viewer::AddArguments()
         .scan<'g', float>()
         .help("Macrocell homogeneity culling threshold (0 = disabled, try 0.01). Skips INR when cell scalar range < threshold.");
     program->add_argument("--ray-budget", "-rbgt")
-        .default_value(false)
-        .implicit_value(true)
-        .help("Ray budget mode: enables per-frame ray count limit and displays ray count in UI (default: false)");
+        .nargs(argparse::nargs_pattern::any)
+        .default_value(std::vector<std::string>{})
+        .help("Ray budget mode: [re-render_percentile] [max_skip_frames] (default: 0.2 5). "
+              "Enables adaptive per-pixel update rate. Omit values for defaults.");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -538,9 +539,16 @@ void Viewer::Run()
                   << pointLightIntensity << std::endl;
     }
 
-    if (program->get<bool>("--ray-budget"))
+    auto rayBudgetArgs = program->get<std::vector<std::string>>("--ray-budget");
+    if (program->is_used("--ray-budget"))
     {
         renderer->setEnableRayBudgeting(true);
+        float rbPercentile = rayBudgetArgs.size() > 0 ? std::stof(rayBudgetArgs[0]) : 0.2f;
+        unsigned int rbMaxSkip = rayBudgetArgs.size() > 1 ? (unsigned int)std::stoi(rayBudgetArgs[1]) : 5u;
+        renderer->setRayBudgetDivergencePercentile(rbPercentile);
+        renderer->setRayBudgetMaxSkipFrames(rbMaxSkip);
+        std::cout << "Ray budgeting enabled: re-render percentile = " << rbPercentile
+                  << ", max skip frames = " << rbMaxSkip << std::endl;
     }
 
     float homogeneityThreshold = program->get<float>("--homogeneity-threshold");
@@ -1109,6 +1117,25 @@ void Viewer::DrawGUI()
         if(ImGui::Checkbox("Ray Budgeting", &rayBudgets))
         {
             renderer->setEnableRayBudgeting(rayBudgets);
+        }
+        if (rayBudgets)
+        {
+            ImGui::Indent();
+            static float divergencePercentile = renderer->getRayBudgetDivergencePercentile();
+            if (ImGui::SliderFloat("Re-render Percentile", &divergencePercentile, 0.01f, 1.0f, "%.2f"))
+            {
+                renderer->setRayBudgetDivergencePercentile(divergencePercentile);
+                // renderer->resetAccumulation();
+            }
+            ImGui::SetItemTooltip("Fraction of most-divergent pixels re-rendered each frame");
+            static int maxSkipFrames = (int)renderer->getRayBudgetMaxSkipFrames();
+            if (ImGui::SliderInt("Max Skip Frames", &maxSkipFrames, 1, 30))
+            {
+                renderer->setRayBudgetMaxSkipFrames((unsigned int)maxSkipFrames);
+                // renderer->resetAccumulation();
+            }
+            ImGui::SetItemTooltip("Maximum frames a stable pixel can be skipped");
+            ImGui::Unindent();
         }
         // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))

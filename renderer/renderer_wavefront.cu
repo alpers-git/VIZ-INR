@@ -428,6 +428,9 @@ __global__ void unified_finalize_kernel(
         }
     }
 
+    // Compute divergence BEFORE accumulation blend (compares new color vs old accum)
+    float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
+
     // Apply accumulation blending if enabled (shared logic)
     if (launchParams.enableAccumulation && launchParams.accumID > 0 && launchParams.accumBuffer) {
         int accum_idx = y * width + x;
@@ -448,23 +451,8 @@ __global__ void unified_finalize_kernel(
         launchParams.accumBuffer[accum_idx] = finalColor;
     }
 
-    // Ray budgeting: set next skip countdown based on volume hit
-    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
-    {
-        bool pixelHadHit;
-        if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
-            pixelHadHit = !isnan(state.sample);
-        } else {
-            const MultiWaveExtras& extras = mw_extras[ray_idx];
-            pixelHadHit = extras.mis_weight_sum > 1e-10f || !isnan(extras.best_hit_value);
-        }
-        if (!pixelHadHit) {
-            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
-            launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)max_skip;
-        } else {
-            launchParams.rayBudgetBuffer[ray_idx] = 0;
-        }
-    }
+    // Ray budgeting: assign skip countdown based on divergence percentile
+    rayBudgetAssignSkip(ray_idx, divergence);
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }
@@ -811,6 +799,9 @@ __global__ void wf_shadow_finalize_kernel(
             : bg;
     }
 
+    // Compute divergence BEFORE accumulation blend
+    float divergence = rayBudgetComputeDivergence(finalColor, ray_idx);
+
     // Apply accumulation blending if enabled
     if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0) {
         int accum_idx = y * width + x;
@@ -831,16 +822,8 @@ __global__ void wf_shadow_finalize_kernel(
         launchParams.accumBuffer[accum_idx] = finalColor;
     }
 
-    // Ray budgeting: set next skip countdown based on primary hit
-    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
-    {
-        if (!state.had_primary_hit) {
-            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
-            launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)max_skip;
-        } else {
-            launchParams.rayBudgetBuffer[ray_idx] = 0;
-        }
-    }
+    // Ray budgeting: assign skip countdown based on divergence percentile
+    rayBudgetAssignSkip(ray_idx, divergence);
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }

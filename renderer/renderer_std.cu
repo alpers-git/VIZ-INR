@@ -386,6 +386,10 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
     }
 
+    // Compute divergence BEFORE accumulation blend
+    int pixel_idx = y * width + x;
+    float divergence = rayBudgetComputeDivergence(finalColor, pixel_idx);
+
     if (launchParams.enableAccumulation && launchParams.accumBuffer && launchParams.accumID > 0)
     {
         int accum_idx    = y * width + x;
@@ -403,19 +407,8 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         launchParams.accumBuffer[y * width + x] = finalColor;
     }
 
-    // Ray budgeting: set next skip countdown based on volume hit
-    if (launchParams.enableRayBudgeting && launchParams.rayBudgetBuffer)
-    {
-        int budget_idx = y * width + x;
-        bool pixelHadHit = hit && payload.color.w > 0.01f;
-        if (!pixelHadHit) {
-            // Ramp up skip interval gradually: 0 for first frames, up to 5
-            unsigned int max_skip = min(launchParams.accumID / 4u, 5u);
-            launchParams.rayBudgetBuffer[budget_idx] = (unsigned char)max_skip;
-        } else {
-            launchParams.rayBudgetBuffer[budget_idx] = 0;
-        }
-    }
+    // Ray budgeting: assign skip countdown based on divergence percentile
+    rayBudgetAssignSkip(pixel_idx, divergence);
 
     set_pixel(framebuffer, x, y, width, finalColor);
 }

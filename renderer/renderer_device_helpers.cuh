@@ -107,3 +107,81 @@ __device__ __forceinline__ void calculateAttenuation(float4 &color, bool shadow_
         color.z *= ambient * intensity;
     }
 }
+
+//=============================================================================
+// RAY BUDGET DIVERGENCE HELPERS
+//=============================================================================
+
+/// Number of histogram bins for divergence distribution (maps [0,1] → 256 bins)
+constexpr int RAY_BUDGET_HISTOGRAM_BINS = 256;
+
+/**
+ * @brief Compute color divergence and contribute to histogram.
+ *
+ * Call BEFORE the accumulation blend so that finalColor is the raw new-frame
+ * result and accumBuffer still holds the previous blended value.
+ *
+ * @param finalColor   The new frame's color for this pixel
+ * @param ray_idx      Linear pixel index (y * width + x)
+ * @return The computed divergence value [0,1]
+ */
+__device__ __forceinline__
+float rayBudgetComputeDivergence(const float4& finalColor, int ray_idx)
+{
+    if (!launchParams.enableRayBudgeting ||
+        !launchParams.rayBudgetDivergenceBuffer ||
+        !launchParams.rayBudgetHistogram ||
+        !launchParams.accumBuffer ||
+        launchParams.accumID == 0)
+        return 0.0f;
+
+    float4 prev = launchParams.accumBuffer[ray_idx];
+    float diff = (fabsf(finalColor.x - prev.x) +
+                  fabsf(finalColor.y - prev.y) +
+                  fabsf(finalColor.z - prev.z)) * (1.0f / 3.0f);
+    diff = fminf(diff, 1.0f);
+
+    // Store per-pixel divergence
+    launchParams.rayBudgetDivergenceBuffer[ray_idx] = diff;
+
+    // Contribute to histogram
+    int bin = min(__float2int_rd(diff * RAY_BUDGET_HISTOGRAM_BINS), RAY_BUDGET_HISTOGRAM_BINS - 1);
+    atomicAdd(&launchParams.rayBudgetHistogram[bin], 1u);
+
+    return diff;
+}
+
+/**
+ * @brief Assign skip countdown based on divergence vs threshold.
+ *
+ * Pixels above the threshold (most divergent) get skip=0 (render next frame).
+ * Pixels below get a skip proportional to how far below they are, up to
+ * rayBudgetMaxSkipFrames.
+ *
+ * Call AFTER the accumulation blend and divergence computation.
+ *
+ * @param ray_idx    Linear pixel index
+ * @param divergence Per-pixel divergence computed by rayBudgetComputeDivergence
+ */
+__device__ __forceinline__
+void rayBudgetAssignSkip(int ray_idx, float divergence)
+{
+    if (!launchParams.enableRayBudgeting || !launchParams.rayBudgetBuffer)
+        return;
+
+    float threshold = launchParams.rayBudgetDivergenceThreshold;
+    unsigned int maxSkip = launchParams.rayBudgetMaxSkipFrames;
+    // Ramp max skip with accumID so early frames aren't over-skipped
+    maxSkip = min(maxSkip, launchParams.accumID / 4u);
+
+    if (threshold <= 0.0f || divergence >= threshold) {
+        // Above threshold → render next frame
+        launchParams.rayBudgetBuffer[ray_idx] = 0;
+    } else {
+        // Below threshold → skip proportional to stability
+        float ratio = 1.0f - (divergence / threshold);  // 0..1, higher = more stable
+        unsigned int skip = (unsigned int)(ratio * maxSkip + 0.5f);
+        skip = min(skip, maxSkip);
+        launchParams.rayBudgetBuffer[ray_idx] = (unsigned char)skip;
+    }
+}

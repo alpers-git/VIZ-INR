@@ -92,6 +92,9 @@ struct Renderer::Impl {
 
     // Ray budgeting buffer (per-pixel skip countdown)
     unsigned char* d_ray_budget_buffer;     // Device buffer (1 byte per pixel)
+    float* d_ray_budget_divergence;         // Per-pixel divergence (device float)
+    unsigned int* d_ray_budget_histogram;   // 256-bin histogram (device)
+    unsigned int h_ray_budget_histogram[256]; // Host-side copy for percentile scan
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
@@ -169,6 +172,8 @@ struct Renderer::Impl {
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
              d_ray_budget_buffer(nullptr),
+             d_ray_budget_divergence(nullptr),
+             d_ray_budget_histogram(nullptr),
              h_transferFunction(nullptr),
              wavefrontBuffers(nullptr),
              d_lazy_array(nullptr),
@@ -218,6 +223,11 @@ struct Renderer::Impl {
         launchParams.accumBuffer = nullptr;
         launchParams.rayBudgetBuffer = nullptr;
         launchParams.enableRayBudgeting = false;
+        launchParams.rayBudgetDivergenceBuffer = nullptr;
+        launchParams.rayBudgetHistogram = nullptr;
+        launchParams.rayBudgetDivergenceThreshold = 0.0f;  // No threshold until first frame
+        launchParams.rayBudgetDivergencePercentile = 0.2f;  // Default: re-render top 20% divergent
+        launchParams.rayBudgetMaxSkipFrames = 5;            // Default max skip
         launchParams.cacheStrategy = 1;  // Default to lazy cache
         
         launchParams.inrModel = nullptr;
@@ -269,7 +279,17 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_ray_budget_buffer));
             d_ray_budget_buffer = nullptr;
         }
+        if (d_ray_budget_divergence) {
+            CUDA_CHECK(cudaFree(d_ray_budget_divergence));
+            d_ray_budget_divergence = nullptr;
+        }
+        if (d_ray_budget_histogram) {
+            CUDA_CHECK(cudaFree(d_ray_budget_histogram));
+            d_ray_budget_histogram = nullptr;
+        }
         launchParams.rayBudgetBuffer = nullptr;
+        launchParams.rayBudgetDivergenceBuffer = nullptr;
+        launchParams.rayBudgetHistogram = nullptr;
 
         // Free wavefront tracking buffers
         if (wavefrontBuffers) {
@@ -378,15 +398,22 @@ struct Renderer::Impl {
     // Reset accumulation buffer to start fresh accumulation
     void resetAccumulation() {
         accumID = 0;
-        // if (d_accumulation_buffer) {
-        //     CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, sizeof(float4) * current_render_resolution.x * current_render_resolution.y));
-        // }
 
         // Reset ray budget buffer so all pixels render next frame
         if (d_ray_budget_buffer && current_render_resolution.x > 0 && current_render_resolution.y > 0) {
             size_t budget_size = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
             CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
         }
+        // Reset divergence buffer and histogram
+        if (d_ray_budget_divergence && current_render_resolution.x > 0 && current_render_resolution.y > 0) {
+            size_t div_size = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y * sizeof(float);
+            CUDA_CHECK(cudaMemset(d_ray_budget_divergence, 0, div_size));
+        }
+        if (d_ray_budget_histogram) {
+            CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+        }
+        memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
+        launchParams.rayBudgetDivergenceThreshold = 0.0f;
     }
     
     // Allocate or reallocate framebuffers only if size changed
@@ -436,6 +463,25 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_ray_budget_buffer, budget_size));
             CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
             launchParams.rayBudgetBuffer = d_ray_budget_buffer;
+
+            // Allocate ray budget divergence buffer (1 float per pixel)
+            if (d_ray_budget_divergence) {
+                CUDA_CHECK(cudaFree(d_ray_budget_divergence));
+                d_ray_budget_divergence = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_divergence, budget_size * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_ray_budget_divergence, 0, budget_size * sizeof(float)));
+            launchParams.rayBudgetDivergenceBuffer = d_ray_budget_divergence;
+
+            // Allocate ray budget divergence histogram (256 bins)
+            if (d_ray_budget_histogram) {
+                CUDA_CHECK(cudaFree(d_ray_budget_histogram));
+                d_ray_budget_histogram = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_histogram, 256 * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+            launchParams.rayBudgetHistogram = d_ray_budget_histogram;
+            memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
             
             // Reallocate wavefront tracking buffers
             if (wavefrontBuffers) {
@@ -1118,6 +1164,37 @@ void Renderer::render() {
     
     // Synchronize to ensure completion
     CUDA_CHECK(cudaDeviceSynchronize());
+
+    // Post-render: compute divergence-based ray budget threshold for next frame.
+    // The histogram was populated by the finalize kernel during this frame.
+    if (pimpl_->launchParams.enableRayBudgeting && pimpl_->d_ray_budget_histogram &&
+        pimpl_->launchParams.accumID > 0)
+    {
+        // Read 256-bin histogram from device (only 1 KB)
+        CUDA_CHECK(cudaMemcpy(pimpl_->h_ray_budget_histogram, pimpl_->d_ray_budget_histogram,
+                              256 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+
+        // Scan histogram to find percentile threshold.
+        // rayBudgetDivergencePercentile is the fraction of pixels to RE-RENDER (most divergent).
+        // We want to find the divergence value such that (1-percentile) of pixels are below it.
+        unsigned int totalPixels = frameResolution.x * frameResolution.y;
+        float keepFraction = 1.0f - pimpl_->launchParams.rayBudgetDivergencePercentile;
+        unsigned int targetCount = static_cast<unsigned int>(keepFraction * totalPixels);
+        unsigned int cumulative = 0;
+        int thresholdBin = 255;
+        for (int i = 0; i < 256; ++i) {
+            cumulative += pimpl_->h_ray_budget_histogram[i];
+            if (cumulative >= targetCount) {
+                thresholdBin = i;
+                break;
+            }
+        }
+        // Map bin back to divergence value [0, 1]
+        pimpl_->launchParams.rayBudgetDivergenceThreshold = (thresholdBin + 0.5f) / 256.0f;
+
+        // Clear histogram for next frame
+        CUDA_CHECK(cudaMemsetAsync(pimpl_->d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+    }
 }
 
 void* Renderer::getFramebuffer() const {
@@ -1544,17 +1621,40 @@ float Renderer::getReservoirMaxM() const {
 
 void Renderer::setEnableRayBudgeting(bool enable) {
     pimpl_->launchParams.enableRayBudgeting = enable;
-    if (!enable && pimpl_->d_ray_budget_buffer &&
-        pimpl_->current_render_resolution.x > 0 && pimpl_->current_render_resolution.y > 0) {
-        // Clear the buffer when disabling so re-enable starts fresh
+    if (!enable && pimpl_->current_render_resolution.x > 0 && pimpl_->current_render_resolution.y > 0) {
+        // Clear all ray budget buffers when disabling so re-enable starts fresh
         size_t budget_size = static_cast<size_t>(pimpl_->current_render_resolution.x) *
                              pimpl_->current_render_resolution.y;
-        CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_buffer, 0, budget_size));
+        if (pimpl_->d_ray_budget_buffer)
+            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_buffer, 0, budget_size));
+        if (pimpl_->d_ray_budget_divergence)
+            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_divergence, 0, budget_size * sizeof(float)));
+        if (pimpl_->d_ray_budget_histogram)
+            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+        memset(pimpl_->h_ray_budget_histogram, 0, sizeof(pimpl_->h_ray_budget_histogram));
+        pimpl_->launchParams.rayBudgetDivergenceThreshold = 0.0f;
     }
 }
 
 bool Renderer::isRayBudgetingEnabled() const {
     return pimpl_->launchParams.enableRayBudgeting;
+}
+
+void Renderer::setRayBudgetMaxSkipFrames(unsigned int maxSkip) {
+    pimpl_->launchParams.rayBudgetMaxSkipFrames = maxSkip;
+}
+
+unsigned int Renderer::getRayBudgetMaxSkipFrames() const {
+    return pimpl_->launchParams.rayBudgetMaxSkipFrames;
+}
+
+void Renderer::setRayBudgetDivergencePercentile(float percentile) {
+    percentile = std::max(0.0f, std::min(1.0f, percentile));
+    pimpl_->launchParams.rayBudgetDivergencePercentile = percentile;
+}
+
+float Renderer::getRayBudgetDivergencePercentile() const {
+    return pimpl_->launchParams.rayBudgetDivergencePercentile;
 }
 
 void Renderer::setNumWaves(int numWaves) {

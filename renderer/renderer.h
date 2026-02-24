@@ -242,6 +242,10 @@ public:
     // Ray budgeting (adaptive per-pixel update rate)
     void setEnableRayBudgeting(bool enable);
     bool isRayBudgetingEnabled() const;
+    void setRayBudgetMaxSkipFrames(unsigned int maxSkip);
+    unsigned int getRayBudgetMaxSkipFrames() const;
+    void setRayBudgetDivergencePercentile(float percentile);  // 0-1: fraction of pixels to re-render
+    float getRayBudgetDivergencePercentile() const;
     
     // Macrocell homogeneity culling (0 = disabled, skip INR when cell range < threshold)
     void setMacrocellHomogeneityThreshold(float threshold);
