@@ -1,4 +1,4 @@
-﻿// Transfer function widget - must be included first to avoid OpenGL conflicts
+// Transfer function widget - must be included first to avoid OpenGL conflicts
 #include "transfer_function_widget.h"
 
 #include <argparse/argparse.hpp>
@@ -19,8 +19,8 @@
 #endif
 
 #include "glfwHandler.h"
-#include "INR/inr.h"
-#include "renderer.h"
+#include "inr/inr.h"
+#include "core/renderer.h"
 
 // ImGui includes
 #include "imgui.h"

@@ -1,5 +1,5 @@
 #pragma once
-#include "renderer.h"
+#include "core/renderer.h"
 #include "camera.h"
 #include "ray.cuh"
 

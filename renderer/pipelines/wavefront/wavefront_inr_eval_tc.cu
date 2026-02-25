@@ -1,5 +1,5 @@
 /**
- * @file renderer_tc.cu
+ * @file wavefront_inr_eval_tc.cu
  * @brief Tensor-core / batched INR evaluation and scatter kernels.
  *
  * This is the ONLY translation unit that includes the heavy WMMA headers
@@ -9,35 +9,25 @@
  * Contains:
  *   - batched_inr_evaluate_kernel  (single instantiation, runtime cache dispatch)
  *   - scatter_values_to_ray_states (copy batched results to scattered ray states)
- *   - launch_wavefront_inr_evaluate   (extern "C" — called from wavefrontTracker)
- *   - launch_multiwave_inr_evaluate   (extern "C" — called from wavefrontTracker)
+ *   - launch_wavefront_inr_evaluate   (called from wavefront tracking driver)
+ *   - launch_multiwave_inr_evaluate   (called from wavefront tracking driver)
  *
  * Requires CUDA_SEPARABLE_COMPILATION ON (set in CMakeLists.txt).
  */
 
 #include <cuda_runtime.h>
+#include "launch/wavefront_launch.h"
 #include "mathHelpers.h"
-#include "launchParameters.h"
-#include "INR/fcnn_model_tc.cuh"  // Tensor core model (includes fcnn_model.cuh)
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model_tc.cuh"  // Tensor core model (includes fcnn_model.cuh)
 #include "sampler.cuh"
-#include "wavefrontTracker.cuh"
+#include "wavefront/wavefront_types.cuh"
 
 // launchParams is defined in renderer.cu; access via extern + nvlink.
 extern __constant__ LaunchParameters launchParams;
 
 // Include batched_sampler AFTER extern launchParams so kernels can access it.
 #include "batched_sampler.cuh"
-
-//=============================================================================
-// FORWARD DECLARATIONS — sort functions defined in renderer_sort.cu
-//=============================================================================
-
-extern "C" void spatial_sort_wavefront(
-    const float4* sample_coords,
-    const int* sample_ray_indices,
-    int sample_count,
-    float4** out_sorted_coords,
-    int** out_sorted_ray_indices);
 
 //=============================================================================
 // SCATTER KERNEL: Copy batched results to scattered ray state locations
@@ -62,10 +52,10 @@ __global__ void scatter_values_to_ray_states(
 }
 
 //=============================================================================
-// INR EVALUATION LAUNCHERS (extern "C" — called from wavefrontTracker.cu)
+// INR EVALUATION LAUNCHERS
 //=============================================================================
 
-extern "C" void launch_wavefront_inr_evaluate(
+void renderer::launch::wavefront::launch_wavefront_inr_evaluate(
     float4* sample_coords,
     int* sample_ray_indices,
     TraversalState* ray_states,
@@ -79,9 +69,9 @@ extern "C" void launch_wavefront_inr_evaluate(
     // Determine if tensor cores should be used based on model type
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
 
-#if 0  // DISABLED: sample-level Morton sort — measuring overhead vs benefit
+#if 0  // DISABLED: sample-level Morton sort ---------------------------------------------------------------------------------- measuring overhead vs benefit
     // Sort samples by 3D Morton code so consecutive TC batches of 16 are spatially
-    // coherent — improves L1/L2 hit rate for weight tiles and spatial caches.
+    // coherent ---------------------------------------------------------------------------------- improves L1/L2 hit rate for weight tiles and spatial caches.
     float4* eval_coords      = sample_coords;
     int*    eval_ray_indices  = sample_ray_indices;
     if (use_tc && sample_count > 1) {
@@ -90,7 +80,7 @@ extern "C" void launch_wavefront_inr_evaluate(
             &eval_coords, &eval_ray_indices);
     }
 #else
-    // No sort — evaluate samples in original (traversal) order.
+    // No sort ---------------------------------------------------------------------------------- evaluate samples in original (traversal) order.
     float4* eval_coords      = sample_coords;
     int*    eval_ray_indices  = sample_ray_indices;
 #endif
@@ -110,7 +100,7 @@ extern "C" void launch_wavefront_inr_evaluate(
         sample_values, eval_ray_indices, ray_states, sample_count);
 }
 
-extern "C" void launch_multiwave_inr_evaluate(
+void renderer::launch::wavefront::launch_multiwave_inr_evaluate(
     float4* sample_coords,
     float* sample_values,
     int sample_count,
@@ -122,7 +112,7 @@ extern "C" void launch_multiwave_inr_evaluate(
     // Determine if tensor cores should be used based on model type
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
 
-    // Direct dispatch — all pointers read from launchParams constant memory
+    // Direct dispatch ---------------------------------------------------------------------------------- all pointers read from launchParams constant memory
     batched_sampler::launch_batched_inr_evaluate(
         sample_coords, sample_values, sample_count,
         cacheStrategy, use_tc

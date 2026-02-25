@@ -32,7 +32,7 @@ struct LayerData {
  */
 namespace INR {
 // NOTE: Host-side evaluate kernels removed - all INR evaluation happens
-// directly in GPU rendering kernels (renderer.cu, macrocellGrid.cu) via
+// directly in GPU rendering kernels (core/launch_params.cu, accel/macrocell_grid.cu) via
 // FCNNModelDevice::evaluate() called through launchParams.inrModel.
 
 /**

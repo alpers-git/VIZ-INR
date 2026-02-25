@@ -1,14 +1,16 @@
-#include "renderer_pipeline.h"
-#include "INR/inr.h"
-#include "INR/fcnn_model.cuh"
-#include "wavefrontTracker.h"
-#include "renderer.h"
+#include "core/render_pipeline.h"
+#include "inr/inr.h"
+#include "inr/fcnn_model.cuh"
+#include "wavefront/wavefront_tracking_api.h"
+#include "launch/standard_launch.h"
+#include "launch/wavefront_launch.h"
+#include "core/renderer.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <memory>
 
 /**
- * @file renderer_factory.cu
+ * @file render_pipeline_factory.cu
  * @brief Factory and CRTP pipeline implementations
  * 
  * This file contains:
@@ -19,29 +21,6 @@
  * Single place for runtime strategy/model branching.
  */
 
-// Forward declarations of kernel launchers (defined in renderer.cu)
-extern "C" void launch_render_2D(
-    unsigned char *framebuffer, int width, int height, 
-    int strategy, int modelType, MacrocellGrid* macrocellGrid);
-
-extern "C" void launch_wavefront_tracking(
-    unsigned char* framebuffer,
-    int width, int height,
-    MacrocellGrid* grid,
-    WavefrontBuffers* wavefront_buffers,
-    int modelType,
-    int cacheStrategy,
-    bool enablePointLight);
-
-extern "C" void launch_multi_wavefront_tracking(
-    unsigned char* framebuffer,
-    int width, int height,
-    MacrocellGrid* grid,
-    WavefrontBuffers* wavefront_buffers,
-    int modelType,
-    int cacheStrategy,
-    bool enablePointLight);
-
 //=============================================================================
 // SIMPLE PIPELINE IMPLEMENTATIONS
 //=============================================================================
@@ -51,22 +30,22 @@ namespace renderer {
 template<typename INRModel>
 void RayMarchPipeline<INRModel>::execute_impl(const pipeline::RenderContext& ctx)
 {
-    launch_render_2D(ctx.framebuffer, ctx.width, ctx.height, 
-                     strategy_id, ctx.modelType, ctx.macrocellGrid);
+    renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+                     strategy_id, ctx.modelType, ctx.cacheStrategy, ctx.macrocellGrid);
 }
 
 template<typename INRModel>
 void DeltaTrackingPipeline<INRModel>::execute_impl(const pipeline::RenderContext& ctx)
 {
-    launch_render_2D(ctx.framebuffer, ctx.width, ctx.height, 
-                     strategy_id, ctx.modelType, ctx.macrocellGrid);
+    renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+                     strategy_id, ctx.modelType, ctx.cacheStrategy, ctx.macrocellGrid);
 }
 
 template<typename INRModel>
 void MajorantVisPipeline<INRModel>::execute_impl(const pipeline::RenderContext& ctx)
 {
-    launch_render_2D(ctx.framebuffer, ctx.width, ctx.height, 
-                     strategy_id, ctx.modelType, ctx.macrocellGrid);
+    renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+                     strategy_id, ctx.modelType, ctx.cacheStrategy, ctx.macrocellGrid);
 }
 
 template<typename INRModel>
@@ -75,7 +54,7 @@ void WavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderCont
     if (ctx.wfBuffers) {
         ctx.wfBuffers->resetForNewFrame();
     }
-    launch_wavefront_tracking(
+    renderer::launch::wavefront::launch_wavefront_tracking(
         ctx.framebuffer, ctx.width, ctx.height,
         ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy,
         ctx.enablePointLight);
@@ -87,7 +66,7 @@ void MultiWavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::Rende
     if (ctx.wfBuffers) {
         ctx.wfBuffers->resetForNewFrame();
     }
-    launch_multi_wavefront_tracking(
+    renderer::launch::wavefront::launch_multi_wavefront_tracking(
         ctx.framebuffer, ctx.width, ctx.height,
         ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy,
         ctx.enablePointLight);

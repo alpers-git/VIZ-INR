@@ -1,10 +1,10 @@
 /**
- * @file renderer_std.cu
+ * @file standard_kernels.cu
  * @brief Standard (non-wavefront) renderer kernels.
  *
  * Contains render_kernel (ray marching / delta tracking / macrocell visualizer)
  * and scale_framebuffer_kernel.  These kernels use FCNNModelDevice (scalar,
- * one sample per thread) — they do NOT need the WMMA / tensor-core pipeline.
+ * one sample per thread) -------------------------------------- they do NOT need the WMMA / tensor-core pipeline.
  *
  * Kept in a separate translation unit so it compiles WITHOUT including
  * fcnn_model_tc.cuh / wmma_linear.cuh.  This file compiles in parallel
@@ -16,13 +16,14 @@
  */
 
 #include <cuda_runtime.h>
+#include "launch/standard_launch.h"
 #include "rt_utils.cuh"
 #include "mathHelpers.h"
 #include "transferFunction.h"
-#include "launchParameters.h"
-#include "INR/fcnn_model.cuh"   // scalar model only — NO wmma_linear.cuh pulled in
-#include "renderer.h"
-#include "macrocellGrid.cuh"
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model.cuh"   // scalar model only -------------------------------------- NO wmma_linear.cuh pulled in
+#include "core/renderer.h"
+#include "accel/macrocell_grid.cuh"
 #include "dda.h"
 #include "sampler.cuh"
 
@@ -546,7 +547,7 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
     }
 }
 
-extern "C" void launch_render_2D(
+void renderer::launch::standard::launch_render_2D(
     unsigned char *framebuffer, int width, int height,
     int strategy, int /*modelType*/, int cacheStrategy, MacrocellGrid* macrocellGrid)
 {
@@ -568,7 +569,7 @@ extern "C" void launch_render_2D(
         printf("CUDA Error: %s\n", cudaGetErrorString(err));
 }
 
-extern "C" void launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
+void renderer::launch::standard::launch_scale_framebuffer(unsigned char *src, unsigned char *dst,
                                          int src_width, int src_height,
                                          int dst_width, int dst_height)
 {

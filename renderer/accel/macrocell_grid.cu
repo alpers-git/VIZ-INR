@@ -1,10 +1,11 @@
 #include <cuda_runtime.h>
+#include "launch/macrocell_launch.h"
 #include <iostream>
 #include <cmath>
 #include <vector>
-#include "macrocellGrid.cuh"
+#include "accel/macrocell_grid.cuh"
 #include "transferFunction.h"
-#include "INR/fcnn_model.cuh"
+#include "inr/fcnn_model.cuh"
 
 // Static storage for the single majorants array used by the texture
 static cudaArray* s_majorants_array = nullptr;
@@ -543,7 +544,7 @@ void MacrocellGrid::cleanup() {
 // C WRAPPER FUNCTIONS FOR HOST CODE
 //=============================================================================
 
-extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
+MacrocellGrid* renderer::launch::macrocell::allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
                                                    unsigned int numGrids, float2 timeRange) {
     AABox<float3> bounds;
     bounds.min = boundsMin;
@@ -561,7 +562,7 @@ extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsM
     return d_grid;
 }
 
-extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time) {
+void renderer::launch::macrocell::launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time) {
     if (!d_grid) return;
     
     // Copy grid from device to host
@@ -575,7 +576,7 @@ extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, 
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }
 
-extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time) {
+void renderer::launch::macrocell::launch_reset_to_time(MacrocellGrid* d_grid, float time) {
     if (!d_grid) return;
     
     // Copy grid from device to host
@@ -589,7 +590,7 @@ extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time) {
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }
 
-extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf) {
+void renderer::launch::macrocell::launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf) {
     if (!d_grid || !h_tf) return;
     
     // Copy grid from device to host
@@ -603,7 +604,7 @@ extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction*
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }
 
-extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid) {
+void renderer::launch::macrocell::cleanup_macrocell_grid(MacrocellGrid* d_grid) {
     if (!d_grid) return;
     
     // Copy grid from device to host

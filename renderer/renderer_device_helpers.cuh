@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include "launchParameters.h"
-#include "INR/fcnn_model.cuh"  // for neural::FCNNModelDevice (DefaultINRModel)
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model.cuh"  // for neural::FCNNModelDevice (DefaultINRModel)
 
 /**
  * @file renderer_device_helpers.cuh
@@ -112,7 +112,7 @@ __device__ __forceinline__ void calculateAttenuation(float4 &color, bool shadow_
 // RAY BUDGET DIVERGENCE HELPERS
 //=============================================================================
 
-/// Number of histogram bins for divergence distribution (maps [0,1] → 256 bins)
+/// Number of histogram bins for divergence distribution (maps [0,1] -------- 256 bins)
 constexpr int RAY_BUDGET_HISTOGRAM_BINS = 256;
 
 /**
@@ -175,10 +175,10 @@ void rayBudgetAssignSkip(int ray_idx, float divergence)
     maxSkip = min(maxSkip, launchParams.accumID / 4u);
 
     if (threshold <= 0.0f || divergence >= threshold) {
-        // Above threshold → render next frame
+        // Above threshold -------- render next frame
         launchParams.rayBudgetBuffer[ray_idx] = 0;
     } else {
-        // Below threshold → skip proportional to stability
+        // Below threshold -------- skip proportional to stability
         float ratio = 1.0f - (divergence / threshold);  // 0..1, higher = more stable
         unsigned int skip = (unsigned int)(ratio * maxSkip + 0.5f);
         skip = min(skip, maxSkip);
@@ -190,18 +190,18 @@ void rayBudgetAssignSkip(int ray_idx, float divergence)
 // STBN (SPATIOTEMPORAL BLUE NOISE) RAY BUDGET HELPERS
 //=============================================================================
 
-/// STBN texture spatial resolution (each texture is 128×128)
+/// STBN texture spatial resolution (each texture is 128-----128)
 constexpr int STBN_SPATIAL_RES = 128;
 
 /**
  * @brief Determine if a pixel should be rendered this frame using the STBN mask.
  *
- * We have 16 spatially-decorrelated blue-noise textures (128×128 each).
+ * We have 16 spatially-decorrelated blue-noise textures (128-----128 each).
  * Each frame, a pixel selects its texture via:
  *   tex_idx = (spatial_tile_hash + frameID) % 16
  * This ensures every pixel cycles through all 16 different noise patterns
  * over 16 consecutive frames.  With a well-distributed threshold, every
- * pixel will be selected in approximately fraction × 16 out of every 16 frames,
+ * pixel will be selected in approximately fraction ----- 16 out of every 16 frames,
  * guaranteeing full coverage.
  *
  * @param x       Pixel x coordinate
@@ -217,13 +217,13 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
 
     int numTex = launchParams.stbnTextureCount;  // 16
 
-    // Spatial tile hash: decorrelates adjacent 128×128 blocks
+    // Spatial tile hash: decorrelates adjacent 128-----128 blocks
     int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
 
     // Temporal cycling: rotate through the 16 textures each frame
     int tex_idx = (tile_hash + frameID) % numTex;
 
-    // Local coordinates within the 128×128 tile
+    // Local coordinates within the 128-----128 tile
     int local_x = x & 127;
     int local_y = y & 127;
 
@@ -385,7 +385,7 @@ float2 reprojProjectToScreen(float3 worldPos, const Camera& cam, int width, int 
     float px = (local.x * rgt.x + local.y * rgt.y + local.z * rgt.z) / (z * aspect);
     float py = (local.x * upv.x + local.y * upv.y + local.z * upv.z) / z;
 
-    // Map NDC [-1..1] → pixel coordinates
+    // Map NDC [-1..1] -------- pixel coordinates
     float u = (px + 1.0f) * 0.5f;          // [0, 1]
     float v = (1.0f - py) * 0.5f;          // [0, 1], y-inverted
     return make_float2(u * width, v * height);
@@ -455,7 +455,7 @@ float4 reprojGatherColor(int x, int y, int ray_idx, int width, int height)
         return stbnGetDisplayColor(ray_idx);
 
     float4 stored = launchParams.reprojWorldPos[ray_idx];
-    if (stored.w == 0.0f)                             // miss — no world pos
+    if (stored.w == 0.0f)                             // miss -------- no world pos
         return stbnGetDisplayColor(ray_idx);
 
     float3 worldPos = make_float3(stored.x, stored.y, stored.z);

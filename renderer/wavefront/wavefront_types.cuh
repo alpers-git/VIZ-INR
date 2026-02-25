@@ -10,7 +10,7 @@
 struct MacrocellGrid;
 
 /**
- * @file wavefrontTracker.cuh
+ * @file wavefront_types.cuh
  * @brief CUDA-specific definitions for wavefront tracking
  *
  * This header provides:
@@ -147,11 +147,11 @@ struct MultiWaveExtras {
     float best_hit_t;            // Closest collision t (fallback when MIS degenerates)
     float best_hit_value;        // Scalar at closest collision
 
-    float accumulated_tau;       // τ = ∫σ̂(s)ds along ray (persists across iterations)
-    float resolved_tau;          // Max τ fully resolved; clamps MIS weights (persists)
+    float accumulated_tau;       // -- = -------(s)ds along ray (persists across iterations)
+    float resolved_tau;          // Max -- fully resolved; clamps MIS weights (persists)
 
-    float mis_weight_sum;        // Σ w_i for normalization (persists)
-    float3 mis_weighted_color;   // Σ w_i * c_i in RGB space (persists)
+    float mis_weight_sum;        // -- w_i for normalization (persists)
+    float3 mis_weighted_color;   // -- w_i * c_i in RGB space (persists)
 
     __device__ __host__ MultiWaveExtras() :
         num_pending_samples(0),

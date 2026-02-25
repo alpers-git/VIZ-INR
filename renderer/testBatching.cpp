@@ -3,7 +3,7 @@
 #include <random>
 #include <chrono>
 #include <string>
-#include "INR/inr.h"
+#include "inr/inr.h"
 
 // Simple CLI: test_batching --inr <path> --num 100000 --seed 42
 int main(int argc, char** argv) {

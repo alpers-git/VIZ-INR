@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 # ---------------------------------------------------------------------------
-# CUDA compiler detection — must happen BEFORE project() so CMake's CUDA
+# CUDA compiler detection -------- must happen BEFORE project() so CMake's CUDA
 # language setup uses it.  On Linux the toolkit is often not on PATH; on
 # Windows the installer puts nvcc on PATH automatically.
 # Priority: user-supplied cache > PATH > common install locations.
@@ -45,9 +45,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-# CUDAToolkit: provides CUDA::cudart (→ cudart.lib on Windows, libcudart.so on Linux)
+# CUDAToolkit: provides CUDA::cudart (-------- cudart.lib on Windows, libcudart.so on Linux)
 find_package(CUDAToolkit REQUIRED)
-# OpenGL: provides OpenGL::GL (→ opengl32.lib on Windows, libGL.so on Linux)
+# OpenGL: provides OpenGL::GL (-------- opengl32.lib on Windows, libGL.so on Linux)
 find_package(OpenGL REQUIRED)
 
 #=============================================================================
@@ -72,13 +72,12 @@ if(MSVC)
     string(REPLACE "/Gm" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
 endif()
 
-# 4. Separable compilation ON — required so renderer.cu, renderer_tc.cu,
-#    renderer_sort.cu, renderer_wavefront.cu, renderer_multiwave.cu, and
-#    renderer_std.cu share the __constant__ LaunchParameters launchParams
-#    symbol via nvlink.
+# 4. Separable compilation ON - required so core/launch_params.cu and the
+#    split pipeline translation units share the __constant__ LaunchParameters
+#    launchParams symbol via nvlink.
 set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 
-# 5. -lineinfo only for Debug / RelWithDebInfo — adds symbol work in every build
+# 5. -lineinfo only for Debug / RelWithDebInfo -------- adds symbol work in every build
 if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR NOT CMAKE_BUILD_TYPE)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
 endif()
@@ -87,7 +86,7 @@ endif()
 #   CMAKE_CUDA_ARCHITECTURES "89-real" already emits -gencode arch=compute_89,code=sm_89.
 #   Having both caused ptxas to compile every kernel twice.
 
-# NOTE: -Xptxas -O3 was removed — ptxas defaults to -O3 already.
+# NOTE: -Xptxas -O3 was removed -------- ptxas defaults to -O3 already.
 
 # 6. Relaxed constexpr for templates
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
@@ -151,24 +150,25 @@ target_compile_definitions(imtfn PUBLIC
 add_executable(viewer
     glfwHandler.cpp
     transferFunction.cpp
-    INR/inr.cu
-    renderer.cpp
-    renderer.cu
-    renderer_tc.cu
-    renderer_sort.cu
-    renderer_wavefront.cu
-    renderer_multiwave.cu
-    renderer_std.cu
-    renderer_factory.cu
-    macrocellGrid.cu
-    wavefrontTracker.cu
+    inr/inr.cu
+    core/renderer.cpp
+    core/launch_params.cu
+    pipelines/wavefront/wavefront_inr_eval_tc.cu
+    pipelines/wavefront/wavefront_sort_kernels.cu
+    pipelines/wavefront/wavefront_kernels.cu
+    pipelines/wavefront/multiwave_kernels.cu
+    pipelines/standard/standard_kernels.cu
+    core/render_pipeline_factory.cu
+    accel/macrocell_grid.cu
+    wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 
 target_include_directories(viewer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
 )
-# CUDA::cudart → cudart.lib on Windows, libcudart.so on Linux (cross-platform)
-# OpenGL::GL  → opengl32.lib on Windows, libGL.so on Linux (cross-platform)
+# CUDA::cudart -------- cudart.lib on Windows, libcudart.so on Linux (cross-platform)
+# OpenGL::GL  -------- opengl32.lib on Windows, libGL.so on Linux (cross-platform)
 target_link_libraries(viewer PRIVATE
     CUDA::cudart
     glfw
@@ -198,27 +198,28 @@ if (OpenMP_CXX_FOUND)
 endif()
 
 #=============================================================================
-# OFFLINE VIEWER — same sources as viewer, compiled with OFFLINE_VIEWER=1.
+# OFFLINE VIEWER -------- same sources as viewer, compiled with OFFLINE_VIEWER=1.
 # Renders --num-frames frames headlessly and saves a PNG; no GLFW window or
 # ImGui UI.  Build with: cmake --build . --target offline_viewer
 #=============================================================================
 add_executable(offline_viewer
     glfwHandler.cpp
     transferFunction.cpp
-    INR/inr.cu
-    renderer.cpp
-    renderer.cu
-    renderer_tc.cu
-    renderer_sort.cu
-    renderer_wavefront.cu
-    renderer_multiwave.cu
-    renderer_std.cu
-    renderer_factory.cu
-    macrocellGrid.cu
-    wavefrontTracker.cu
+    inr/inr.cu
+    core/renderer.cpp
+    core/launch_params.cu
+    pipelines/wavefront/wavefront_inr_eval_tc.cu
+    pipelines/wavefront/wavefront_sort_kernels.cu
+    pipelines/wavefront/wavefront_kernels.cu
+    pipelines/wavefront/multiwave_kernels.cu
+    pipelines/standard/standard_kernels.cu
+    core/render_pipeline_factory.cu
+    accel/macrocell_grid.cu
+    wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 
 target_include_directories(offline_viewer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
 )
 target_link_libraries(offline_viewer PRIVATE
@@ -243,9 +244,9 @@ endif()
 
 # Test executable for batching correctness and performance
 # add_executable(test_batching
-#     INR/inr.h
-#     INR/inr.cu
-#     INR/fcnn_model.cuh
+#     inr/inr.h
+#     inr/inr.cu
+#     inr/fcnn_model.cuh
 #     mathHelpers.h
 #     testBatching.cpp)
 # target_include_directories(test_batching PRIVATE

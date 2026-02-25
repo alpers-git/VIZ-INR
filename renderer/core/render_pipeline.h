@@ -4,7 +4,7 @@
 #include "mathHelpers.h"
 
 /**
- * @file renderer_pipeline.h
+ * @file render_pipeline.h
  * @brief CRTP-based renderer pipeline hierarchy
  * 
  * ARCHITECTURE:

@@ -1,19 +1,20 @@
 /**
- * @file wavefrontTracker.cu
+ * @file wavefront_tracking_driver.cu
  * @brief Host-side implementation for wavefront tracking
  * 
  * This file contains host-side memory management and launch functions.
- * The actual CUDA kernels are in renderer.cu where they can access
- * the launchParams constant memory.
+ * The CUDA kernels are split across pipelines/wavefront/*.cu and share
+ * launchParams constant memory from core/launch_params.cu.
  */
 
 #include <cuda_runtime.h>
+#include "launch/wavefront_launch.h"
 #include <stdio.h>
 #include <nvtx3/nvToolsExt.h>
-#include "wavefrontTracker.h"
-#include "wavefrontTracker.cuh"
+#include "wavefront/wavefront_tracking_api.h"
+#include "wavefront/wavefront_types.cuh"
 
-// Lightweight NVTX helpers — push a named+colored range, pop on scope exit
+// Lightweight NVTX helpers ---------------------------------------------------------------------------------- push a named+colored range, pop on scope exit
 #define NVTX_PUSH(msg, rgb) /*do { \
     nvtxEventAttributes_t _a = {}; \
     _a.version = NVTX_VERSION; \
@@ -105,76 +106,16 @@ void WavefrontBuffers::syncCounters() {
 }
 
 void WavefrontBuffers::syncSampleCount() {
-    // Only copies h_sample_count — saves one D2H transfer per iteration.
+    // Only copies h_sample_count ---------------------------------------------------------------------------------- saves one D2H transfer per iteration.
     // h_active_ray_count is NOT needed to drive the render loop.
     cudaMemcpy(&h_sample_count, d_sample_count, sizeof(int), cudaMemcpyDeviceToHost);
 }
-
-// Forward declarations of kernel launch wrappers defined in renderer.cu
-extern "C" void launch_wavefront_init_rays(
-    TraversalState* ray_states,
-    int* active_ray_count,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_wavefront_traverse(
-    TraversalState* ray_states,
-    float4* sample_coords,
-    int* sample_ray_indices,
-    int* sample_count,
-    int wavefront_capacity,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_wavefront_inr_evaluate(
-    float4* sample_coords,
-    int* sample_ray_indices,
-    TraversalState* ray_states,
-    float* sample_values,
-    int sample_count,
-    int modelType,
-    int cacheStrategy
-);
-
-extern "C" void launch_wavefront_finalize(
-    unsigned char* framebuffer,
-    TraversalState* ray_states,
-    int width,
-    int height
-);
-
-// Shadow ray kernel launchers (defined in renderer.cu)
-extern "C" void launch_wavefront_shadow_init_single(
-    TraversalState* ray_states,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_wavefront_shadow_init_mis(
-    TraversalState* ray_states,
-    MultiWaveExtras* mw_extras,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_wavefront_shadow_finalize(
-    unsigned char* framebuffer,
-    TraversalState* ray_states,
-    int width,
-    int height
-);
 
 //=============================================================================
 // MAIN PIPELINE ORCHESTRATION
 //=============================================================================
 
-extern "C" void launch_wavefront_tracking(
+void renderer::launch::wavefront::launch_wavefront_tracking(
     unsigned char* framebuffer,
     int width,
     int height,
@@ -201,7 +142,7 @@ extern "C" void launch_wavefront_tracking(
         active_ray_count,
         width, height, grid
     );
-    // No sync needed — traverse is on the same stream and will naturally follow.
+    // No sync needed ---------------------------------------------------------------------------------- traverse is on the same stream and will naturally follow.
 
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
@@ -221,7 +162,7 @@ extern "C" void launch_wavefront_tracking(
             width, height, grid
         );
 
-        // D2H copy — this is the ONE necessary sync point per iteration.
+        // D2H copy ---------------------------------------------------------------------------------- this is the ONE necessary sync point per iteration.
         // cudaMemcpy(DeviceToHost) blocks until all prior stream-0 work completes,
         // so no explicit cudaDeviceSynchronize() is needed before or after traverse.
         wavefront_buffers->syncSampleCount();
@@ -242,7 +183,7 @@ extern "C" void launch_wavefront_tracking(
             modelType,
             cacheStrategy
         );
-        // No sync — next iteration's resetSampleCounter + traverse follow on same stream.
+        // No sync ---------------------------------------------------------------------------------- next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
     // Shadow ray phase (if point light enabled)
@@ -251,7 +192,7 @@ extern "C" void launch_wavefront_tracking(
         launch_wavefront_shadow_init_single(
             ray_states, width, height, grid
         );
-        // No sync — shadow traverse follows on same stream.
+        // No sync ---------------------------------------------------------------------------------- shadow traverse follows on same stream.
 
         // Shadow ray traverse loop - reuses single-sample wavefront traverse
         int shadow_iteration = 0;
@@ -269,7 +210,7 @@ extern "C" void launch_wavefront_tracking(
                 width, height, grid
             );
 
-            wavefront_buffers->syncSampleCount();  // D2H — only necessary sync
+            wavefront_buffers->syncSampleCount();  // D2H ---------------------------------------------------------------------------------- only necessary sync
             int shadow_sample_count = wavefront_buffers->h_sample_count;
 
             if (shadow_sample_count == 0)
@@ -285,7 +226,7 @@ extern "C" void launch_wavefront_tracking(
                 modelType,
                 cacheStrategy
             );
-            // No sync — next iteration follows on same stream.
+            // No sync ---------------------------------------------------------------------------------- next iteration follows on same stream.
         }
 
         // Final: Apply shadow shading and write to framebuffer
@@ -314,82 +255,7 @@ extern "C" void launch_wavefront_tracking(
 // MULTI-WAVEFRONT TRACKING
 //=============================================================================
 
-extern "C" void launch_init_mw_extras(MultiWaveExtras* mw_extras, int count);
-
-// Forward declarations for multi-wavefront kernels (defined in renderer_multiwave.cu / renderer_wavefront.cu)
-extern "C" void launch_multiwave_init_rays(
-    TraversalState* ray_states,
-    int* active_ray_count,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_multiwave_traverse(
-    TraversalState* ray_states,
-    MultiWaveExtras* mw_extras,
-    float4* sample_coords,
-    int* sample_ray_indices,
-    float* sample_t_values,
-    float* sample_collision_thresholds,
-    float* sample_tau,
-    float* sample_majorants,
-    int* sample_count,
-    int batch_capacity,
-    int num_waves,
-    int width,
-    int height,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_multiwave_process_samples(
-    TraversalState* ray_states,
-    MultiWaveExtras* mw_extras,
-    float4* sample_coords,
-    int* sample_ray_indices,
-    float* sample_t_values,
-    float* sample_collision_thresholds,
-    float* sample_tau,
-    float* sample_majorants,
-    float* sample_values,
-    int sample_count,
-    MacrocellGrid* grid
-);
-
-extern "C" void launch_multiwave_finalize(
-    unsigned char* framebuffer,
-    TraversalState* ray_states,
-    MultiWaveExtras* mw_extras,
-    int width,
-    int height
-);
-
-extern "C" void launch_multiwave_morton_sort(
-    float4* sample_coords,
-    int*    sample_ray_indices,
-    float*  sample_t_values,
-    float*  sample_collision_thresholds,
-    float*  sample_tau,
-    float*  sample_majorants,
-    int     sample_count
-);
-
-extern "C" void launch_multiwave_inr_evaluate(
-    float4* sample_coords,
-    float* sample_values,
-    int sample_count,
-    int modelType,
-    int cacheStrategy
-);
-
-extern "C" void launch_multiwave_update_resolved_front(
-    TraversalState* ray_states,
-    MultiWaveExtras* mw_extras,
-    int width,
-    int height
-);
-
-extern "C" void launch_multi_wavefront_tracking(
+void renderer::launch::wavefront::launch_multi_wavefront_tracking(
     unsigned char* framebuffer,
     int width,
     int height,
@@ -427,7 +293,7 @@ extern "C" void launch_multi_wavefront_tracking(
         active_ray_count,
         width, height, grid
     );
-    // No sync — traverse is on the same stream and will naturally follow.
+    // No sync ---------------------------------------------------------------------------------- traverse is on the same stream and will naturally follow.
 
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
@@ -452,14 +318,14 @@ extern "C" void launch_multi_wavefront_tracking(
             width, height, grid
         );
 
-        // D2H copy — only necessary sync point per iteration.
+        // D2H copy ---------------------------------------------------------------------------------- only necessary sync point per iteration.
         wavefront_buffers->syncSampleCount();
         int sample_count = wavefront_buffers->h_sample_count;
 
         if (sample_count == 0)
             break;
 
-#if 0  // DISABLED: multiwave Morton sort — measuring overhead vs benefit
+#if 0  // DISABLED: multiwave Morton sort ---------------------------------------------------------------------------------- measuring overhead vs benefit
         // Stage 2a: Morton-code sort for spatial coherence (same stream, no sync needed)
         launch_multiwave_morton_sort(
             sample_coords, sample_ray_indices,
@@ -497,7 +363,7 @@ extern "C" void launch_multi_wavefront_tracking(
             ray_states, mw_extras,
             width, height
         );
-        // No sync — next iteration's resetSampleCounter + traverse follow on same stream.
+        // No sync ---------------------------------------------------------------------------------- next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
     // Shadow ray phase (if point light enabled)
@@ -506,7 +372,7 @@ extern "C" void launch_multi_wavefront_tracking(
         launch_wavefront_shadow_init_mis(
             ray_states, mw_extras, width, height, grid
         );
-        // No sync — shadow traverse follows on same stream.
+        // No sync ---------------------------------------------------------------------------------- shadow traverse follows on same stream.
 
         int shadow_iteration = 0;
         while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
@@ -523,7 +389,7 @@ extern "C" void launch_multi_wavefront_tracking(
                 width, height, grid
             );
 
-            wavefront_buffers->syncSampleCount();  // D2H — only necessary sync
+            wavefront_buffers->syncSampleCount();  // D2H ---------------------------------------------------------------------------------- only necessary sync
             int shadow_sample_count = wavefront_buffers->h_sample_count;
 
             if (shadow_sample_count == 0)
@@ -539,7 +405,7 @@ extern "C" void launch_multi_wavefront_tracking(
                 modelType,
                 cacheStrategy
             );
-            // No sync — next iteration follows on same stream.
+            // No sync ---------------------------------------------------------------------------------- next iteration follows on same stream.
         }
 
         // Final: Apply shadow shading and write to framebuffer

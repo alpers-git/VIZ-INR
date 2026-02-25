@@ -39,7 +39,7 @@ struct ScalarEvalTag {};
  */
 struct BatchedEvalTag {};
 
-// NOTE: INRModelType enum is defined in launchParameters.h to avoid duplicate definitions
+// NOTE: INRModelType enum is defined in core/launch_parameters.h to avoid duplicate definitions
 
 //=============================================================================
 // CRTP BASE INTERFACE

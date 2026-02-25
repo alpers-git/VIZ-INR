@@ -1,22 +1,23 @@
 /**
- * @file renderer_sort.cu
+ * @file wavefront_sort_kernels.cu
  * @brief Spatial sorting by space-filling curve keys (CUB radix sort).
  *
- * Isolated from the WMMA-heavy renderer_tc.cu so CUB template
+ * Isolated from the WMMA-heavy wavefront_inr_eval_tc.cu so CUB template
  * instantiation compiles in parallel with tensor-core code.
  *
  * Uses Morton (Z-order) keys by default, or Hilbert curve keys when
  * built with -DUSE_HILBERT_SORT=ON.
  *
  * Contains:
- *   - spatial_sort_wavefront       (extern "C" — called from renderer_tc.cu)
- *   - launch_multiwave_morton_sort (extern "C" — called from wavefrontTracker.cu)
+ *   - spatial_sort_wavefront       (called from wavefront_inr_eval_tc.cu)
+ *   - launch_multiwave_morton_sort (called from wavefront tracking driver)
  *
  * Requires CUDA_SEPARABLE_COMPILATION ON (set in CMakeLists.txt).
  */
 
 #include <cuda_runtime.h>
-#include "launchParameters.h"
+#include "launch/wavefront_launch.h"
+#include "core/launch_parameters.h"
 
 // launchParams is defined in renderer.cu; access via extern + nvlink.
 extern __constant__ LaunchParameters launchParams;
@@ -25,7 +26,7 @@ extern __constant__ LaunchParameters launchParams;
 #include "spatial_sort.cuh"
 
 //=============================================================================
-// SORT WRAPPERS (extern "C" for cross-TU linkage)
+// SORT WRAPPERS
 //=============================================================================
 
 /**
@@ -34,7 +35,7 @@ extern __constant__ LaunchParameters launchParams;
  * Returns pointers to workspace-owned sorted buffers (valid until next call).
  * Original arrays are NOT modified.
  */
-extern "C" void spatial_sort_wavefront(
+void renderer::launch::wavefront::spatial_sort_wavefront(
     const float4* sample_coords,
     const int* sample_ray_indices,
     int sample_count,
@@ -49,7 +50,7 @@ extern "C" void spatial_sort_wavefront(
 /**
  * @brief Sort multi-wavefront samples + metadata by SFC key IN-PLACE.
  */
-extern "C" void launch_multiwave_morton_sort(
+void renderer::launch::wavefront::launch_multiwave_morton_sort(
     float4* sample_coords,
     int*    sample_ray_indices,
     float*  sample_t_values,

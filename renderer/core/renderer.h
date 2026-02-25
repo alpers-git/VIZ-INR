@@ -5,7 +5,7 @@
 #include <string>
 #include "camera.h"
 #include "mathHelpers.h"
-#include "INR/inr.h"
+#include "inr/inr.h"
 #include <vector_types.h>
 #include <vector_functions.h>
 

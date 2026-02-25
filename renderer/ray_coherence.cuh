@@ -2,7 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cub/device/device_radix_sort.cuh>
-#include "wavefrontTracker.cuh"
+#include "wavefront/wavefront_types.cuh"
 #include "morton_utils.cuh"  // spatial_sort::morton3D (device-only utility)
 
 /**
@@ -52,7 +52,7 @@ static __global__ void compute_ray_morton_keys_kernel(
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     int3 cell = ray_states[ray_indices[i]].dda.cell;
-    // Cell coords are already non-negative integers — reuse spatial_sort Morton
+    // Cell coords are already non-negative integers -------- reuse spatial_sort Morton
     keys[i] = spatial_sort::morton3D(
         (uint32_t)max(cell.x, 0),
         (uint32_t)max(cell.y, 0),
@@ -133,7 +133,7 @@ inline void compact_and_sort(
 
     constexpr int BLOCK = 256;
 
-    // Step 1: Compact active pixels → index list
+    // Step 1: Compact active pixels -------- index list
     int compact_grid = (total_rays + BLOCK - 1) / BLOCK;
     compact_active_rays_kernel<<<compact_grid, BLOCK>>>(
         ray_states,
@@ -141,7 +141,7 @@ inline void compact_and_sort(
         g_workspace.d_active_count,
         total_rays);
 
-    // Retrieve count — one sync, but unavoidable to size the sort kernel
+    // Retrieve count -------- one sync, but unavoidable to size the sort kernel
     int active_count = 0;
     cudaMemcpy(&active_count, g_workspace.d_active_count, sizeof(int), cudaMemcpyDeviceToHost);
 

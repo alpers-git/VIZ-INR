@@ -2,9 +2,9 @@
 
 #include <cuda_runtime.h>
 #include "sampler.cuh"
-#include "launchParameters.h"
-#include "INR/fcnn_model.cuh"
-#include "INR/fcnn_model_tc.cuh"
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model.cuh"
+#include "inr/fcnn_model_tc.cuh"
 
 /**
  * @file batched_sampler.cuh
@@ -391,7 +391,7 @@ __device__ __noinline__ static void do_evaluate_batch(
     model->evaluate_batch(coords, values, tc_smem, batch_size, lane);
 }
 
-/// Non-inlined wrapper for the scalar fallback path (same reasoning: 4 duplicates → 1).
+/// Non-inlined wrapper for the scalar fallback path (same reasoning: 4 duplicates -------- 1).
 __device__ __noinline__ static float do_evaluate_scalar(
     const FCNNModelDevice* __restrict__ model,
     float4 coord)
@@ -563,9 +563,9 @@ __device__ void sample_batch_scalar(
 /**
  * @brief Unified batched INR evaluation kernel
  *
- * Single kernel entry point — cache strategy is dispatched at runtime via
+ * Single kernel entry point -------- cache strategy is dispatched at runtime via
  * a switch on the uniform cache_strategy argument.  This reduces cicc/ptxas
- * work from 4 kernel instantiations to 1, cutting compile time ~3–4×.
+ * work from 4 kernel instantiations to 1, cutting compile time ~3--------4-----.
  *
  * TC vs scalar is also resolved at runtime by checking
  * launchParams.inrModelBatched (L1-cached constant memory, uniform read).
@@ -575,7 +575,7 @@ __device__ void sample_batch_scalar(
  */
 #ifndef BATCHED_SAMPLER_SKIP_KERNEL
 // __launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)
-// 64 threads = 2 warps/block.  minBlocks=2 tells ptxas to target ≤64 regs/thread
+// 64 threads = 2 warps/block.  minBlocks=2 tells ptxas to target -------64 regs/thread
 // so 2 blocks (4 warps) can co-reside on an SM.  This keeps register pressure
 // in check and avoids spills while maintaining the same occupancy.
 __global__ __launch_bounds__(64, 2)
@@ -585,7 +585,7 @@ void batched_inr_evaluate_kernel(
     int sample_count,
     int cache_strategy)
 {
-    // Runtime TC check — constant memory, uniform across warp
+    // Runtime TC check -------- constant memory, uniform across warp
     const bool use_tc = (launchParams.inrModelBatched != nullptr);
 
     // Runtime cache pointer selection (uniform across grid)
@@ -627,7 +627,7 @@ void batched_inr_evaluate_kernel(
         const FCNNModelDeviceBatched* model =
             reinterpret_cast<const FCNNModelDeviceBatched*>(launchParams.inrModelBatched);
 
-        // Runtime cache dispatch — cache_strategy is a kernel arg (uniform),
+        // Runtime cache dispatch -------- cache_strategy is a kernel arg (uniform),
         // so the switch causes zero warp divergence.
         switch (cache_strategy) {
             case 0:  sample_batch_warp<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
@@ -658,7 +658,7 @@ void batched_inr_evaluate_kernel(
 /**
  * @brief Unified launcher for batched INR evaluation
  *
- * Launches the single batched_inr_evaluate_kernel directly — no dispatch
+ * Launches the single batched_inr_evaluate_kernel directly -------- no dispatch
  * table or function-pointer indirection needed.
  *
  * @param sample_coords    Device pointer to coordinates
@@ -676,12 +676,12 @@ __host__ inline void launch_batched_inr_evaluate(
 {
     if (sample_count <= 0) return;
 
-    // 2 warps per block: each block handles 2 × TC_BATCH_SIZE = 32 samples.
+    // 2 warps per block: each block handles 2 ----- TC_BATCH_SIZE = 32 samples.
     // Each warp has its own independent BatchEvalWorkspace in shared memory.
-    // With 2 warps/block at ~45 KB smem, 2 blocks/SM can co-reside → 4 warps/SM
-    // on Ada (100 KB smem).  Compared to 1 warp/block × 4 blocks:
+    // With 2 warps/block at ~45 KB smem, 2 blocks/SM can co-reside -------- 4 warps/SM
+    // on Ada (100 KB smem).  Compared to 1 warp/block ----- 4 blocks:
     //   - Same warp-level parallelism (4 warps/SM)
-    //   - 2× fewer block launches → lower scheduler overhead
+    //   - 2----- fewer block launches -------- lower scheduler overhead
     //   - Better L1 data sharing between sibling warps in the same block
     constexpr int WARPS_PER_BLOCK = 2;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;  // 64

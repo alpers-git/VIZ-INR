@@ -12,7 +12,7 @@ namespace neural {
 // Forward declare MacrocellGrid (definition follows)
 struct MacrocellGrid;
 
-// Forward declaration of kernel (defined in macrocellGrid.cu)
+// Forward declaration of kernel (defined in accel/macrocell_grid.cu)
 template<typename INRModel>
 __global__ void computeMacrocellGridKernel(float2* d_output, uint3 dims, AABox<float3> bounds, 
                                             float3 cellSize, INRModel* model, float time);
@@ -144,7 +144,7 @@ struct MacrocellGrid {
     }
 
     //=========================================================================
-    // Host-side methods (defined in macrocellGrid.cu)
+    // Host-side methods (defined in accel/macrocell_grid.cu)
     //=========================================================================
     
     /**
@@ -201,15 +201,4 @@ struct MacrocellGrid {
     __host__ void cleanup();
 };
 
-//=============================================================================
-// C WRAPPER FUNCTION DECLARATIONS
-//=============================================================================
-
-extern "C" {
-    MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
-                                           unsigned int numGrids, float2 timeRange);
-    void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
-    void launch_reset_to_time(MacrocellGrid* d_grid, float time);
-    void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
-    void cleanup_macrocell_grid(MacrocellGrid* d_grid);
-}
+// Host-side launch declarations are centralized in launch/macrocell_launch.h.

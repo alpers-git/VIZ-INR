@@ -1,10 +1,15 @@
-#include "renderer.h"
-#include "renderer_pipeline.h"
-#include "launchParameters.h"
+#include "core/renderer.h"
+#include "core/render_pipeline.h"
+#include "core/launch_parameters.h"
 #include "transferFunction.h"
 #include "sampler.cuh"
-#include "INR/inr.h"
-#include "wavefrontTracker.h"
+#include "inr/inr.h"
+#include "wavefront/wavefront_tracking_api.h"
+#include "launch/core_launch.h"
+#include "launch/standard_launch.h"
+#include "launch/wavefront_launch.h"
+#include "launch/macrocell_launch.h"
+#include "launch/cache_launch.h"
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -19,35 +24,10 @@
 // stb_image for loading STBN textures (implementation linked from imtfn)
 #include "stb_image.h"
 
-// Forward declarations
-struct MacrocellGrid;
-struct TraversalState;
-
-// Factory function (defined in renderer_factory.cu)
+// Factory function (defined in core/render_pipeline_factory.cu)
 std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
     RenderStrategy strategy, INR::ModelType modelType);
 const char* renderStrategyToString(RenderStrategy strategy);
-
-// External C functions from macrocellGrid.cu
-extern "C" void cleanup_macrocell_grid(MacrocellGrid* d_grid);
-extern "C" MacrocellGrid* allocate_macrocell_grid(uint3 gridDims, float3 boundsMin, float3 boundsMax,
-                                                   unsigned int numGrids, float2 timeRange);
-extern "C" void launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time);
-extern "C" void launch_reset_to_time(MacrocellGrid* d_grid, float time);
-extern "C" void launch_update_majorants(MacrocellGrid* d_grid, TransferFunction* h_tf);
-
-// Lazy cache clear kernel (defined in renderer.cu)
-extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t surface, uint3 dims);
-
-// Temporal cache clear kernel (defined in renderer.cu)
-extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t surface, uint3 dims);
-
-// Accumulation cache clear kernel (defined in renderer.cu)
-extern "C" void launch_clear_accumulation_cache(
-    cudaSurfaceObject_t value_cache, cudaSurfaceObject_t counter_cache, uint3 dims);
-
-// Reservoir cache clear kernel (defined in renderer_wavefront.cu)
-extern "C" void launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 dims);
 
 // Macro for CUDA error checking
 #define CUDA_CHECK(call) \
@@ -59,27 +39,6 @@ extern "C" void launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 di
             throw std::runtime_error(cudaGetErrorString(error)); \
         } \
     } while(0)
-
-// Forward declaration of CUDA kernel
-extern "C" void launch_render_2D(unsigned char* framebuffer, int width, int height, int strategy, int modelType, int cacheStrategy, MacrocellGrid* macrocellGrid = nullptr);
-extern "C" void upload_launch_params(const LaunchParameters* params);
-extern "C" void launch_scale_framebuffer(unsigned char* src, unsigned char* dst, 
-                                         int src_width, int src_height, 
-                                         int dst_width, int dst_height);
-extern "C" void launch_visualize_macrocellGrid(unsigned char* framebuffer, int width, int height,
-                                               MacrocellGrid* grid);
-extern "C" void launch_multi_wavefront_tracking(
-    unsigned char* framebuffer,
-    int width, int height,
-    MacrocellGrid* grid,
-    WavefrontBuffers* wavefront_buffers,
-    int modelType,
-    int cacheStrategy,
-    bool enablePointLight);
-extern "C" void launch_multiwave_update_resolved_front(
-    TraversalState* ray_states,
-    int width,
-    int height);
 
 struct Renderer::Impl {
     // CRTP Pipeline (created via factory based on strategy/model type)
@@ -102,7 +61,7 @@ struct Renderer::Impl {
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     unsigned char* d_stbn_data;             // All STBN textures packed on device
     size_t stbn_data_size;                  // Total bytes allocated for STBN data
-    // (STBN reuses d_accumulation_buffer for pixel colors — no separate accum buffer)
+    // (STBN reuses d_accumulation_buffer for pixel colors ------------------ no separate accum buffer)
     int* d_stbn_sample_count;               // Per-pixel sample count (device)
     bool stbn_textures_loaded;              // Whether STBN textures have been loaded
 
@@ -151,7 +110,7 @@ struct Renderer::Impl {
     uint3 reservoir_cache_dims;                 // Grid dimensions of reservoir cache
     float reservoir_refresh_probability;        // WRS refresh probability (0=lazy, 1=always update)
     float reservoir_max_M;                      // M cap for temporal freshness (default 32)
-    float reservoir_time_epsilon;               // Max |Δt| before treating voxel as stale (default 1e-6f)
+    float reservoir_time_epsilon;               // Max |-----------t| before treating voxel as stale (default 1e-6f)
 
     int cache_size_mb;                  // Cache size in MB
     int cache_strategy;                 // 0 = none, 1 = lazy, 2 = temporal_lazy, 3 = accum, 4 = restir
@@ -442,7 +401,7 @@ struct Renderer::Impl {
         
         // Clean up macrocell grid if allocated
         if (launchParams.macrocellGrid) {
-            cleanup_macrocell_grid(launchParams.macrocellGrid);
+            renderer::launch::macrocell::cleanup_macrocell_grid(launchParams.macrocellGrid);
             launchParams.macrocellGrid = nullptr;
         }
         
@@ -627,13 +586,13 @@ struct Renderer::Impl {
         }
         
         // Allocate unified macrocell grid (handles both single and temporal modes)
-        launchParams.macrocellGrid = allocate_macrocell_grid(
+        launchParams.macrocellGrid = renderer::launch::macrocell::allocate_macrocell_grid(
             macrocellGridDims, h_bounds.min, h_bounds.max,
             numTemporalGrids, temporalRange
         );
         
         // Compute grids (temporal or single based on numTemporalGrids)
-        launch_compute_macrocells(launchParams.macrocellGrid, d_model, 0.0f);
+        renderer::launch::macrocell::launch_compute_macrocells(launchParams.macrocellGrid, d_model, 0.0f);
         
         lastTimeStep = temporalRange.x;
         
@@ -657,7 +616,7 @@ struct Renderer::Impl {
                              sizeof(TransferFunction), cudaMemcpyDeviceToHost));
         
         // Update majorants (unified call works for both single and temporal modes)
-        launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
+        renderer::launch::macrocell::launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
         
         majorants_need_update = false;
     }
@@ -759,7 +718,7 @@ struct Renderer::Impl {
         }
         
         // Use GPU kernel to clear cache (much faster than host copy)
-        launch_clear_lazy_cache(d_lazy_surface, lazy_cache_dims);
+        renderer::launch::cache::launch_clear_lazy_cache(d_lazy_surface, lazy_cache_dims);
     }
     
     void allocateTemporalCache(int sizeMB, float3 boundsMin, float3 boundsMax, float sensitivity) {
@@ -861,7 +820,7 @@ struct Renderer::Impl {
         }
         
         // Use GPU kernel to clear cache
-        launch_clear_temporal_cache(d_temporal_surface, temporal_cache_dims);
+        renderer::launch::cache::launch_clear_temporal_cache(d_temporal_surface, temporal_cache_dims);
     }
     
     void allocateAccumulationCache(int sizeMB, float3 boundsMin, float3 boundsMax, float accum_prob) {
@@ -999,7 +958,7 @@ struct Renderer::Impl {
         }
 
         // Reinitialize both surfaces to 0 using GPU kernels
-        launch_clear_accumulation_cache(d_accum_value_surface, d_accum_counter_surface, accum_cache_dims);
+        renderer::launch::cache::launch_clear_accumulation_cache(d_accum_value_surface, d_accum_counter_surface, accum_cache_dims);
     }
 
     void allocateReservoirCache(int sizeMB, float3 boundsMin, float3 boundsMax,
@@ -1036,7 +995,7 @@ struct Renderer::Impl {
         cudaExtent extent = make_cudaExtent(reservoir_cache_dims.x, reservoir_cache_dims.y, reservoir_cache_dims.z);
         CUDA_CHECK(cudaMalloc3DArray(&d_reservoir_array, &channelDesc, extent, cudaArraySurfaceLoadStore));
 
-        // Initialize to zero (M == 0 → empty reservoirs)
+        // Initialize to zero (M == 0 ------------------- empty reservoirs)
         const size_t totalVoxels = static_cast<size_t>(reservoir_cache_dims.x) *
                                     reservoir_cache_dims.y * reservoir_cache_dims.z;
         std::vector<float4> h_init(totalVoxels, make_float4(0.f, 0.f, 0.f, 0.f));
@@ -1085,7 +1044,7 @@ struct Renderer::Impl {
 
     void clearReservoirCache() {
         if (!d_reservoir_surface || reservoir_cache_dims.x == 0) return;
-        launch_clear_reservoir_cache(d_reservoir_surface, reservoir_cache_dims);
+        renderer::launch::cache::launch_clear_reservoir_cache(d_reservoir_surface, reservoir_cache_dims);
     }
 
     void checkTimeStepChange(float currentTimeStep) {
@@ -1096,7 +1055,7 @@ struct Renderer::Impl {
         // Check if time changed significantly
         if (std::abs(currentTimeStep - lastTimeStep) > 1e-6f) {
             // Reset current grid to interpolated state at new time
-            launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
+            renderer::launch::macrocell::launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
             lastTimeStep = currentTimeStep;
             majorants_need_update = true;
         }
@@ -1105,7 +1064,7 @@ struct Renderer::Impl {
     /**
      * @brief Load STBN textures from PNG files and upload to device memory.
      *
-     * Each PNG is a single 128×128 blue-noise texture (1 channel).
+     * Each PNG is a single 128------------128 blue-noise texture (1 channel).
      * The textures provide temporal variation: the kernel cycles through
      * them using (tile_hash + frameID) % NUM_TEXTURES so that every pixel sees all NUM_TEXTURES
      * patterns over NUM_TEXTURES consecutive frames.
@@ -1181,7 +1140,7 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
         case RenderStrategy::RAY_MARCHER: strategy_name = "RAY MARCHER"; break;
         case RenderStrategy::DELTA_TRACKER: strategy_name = "DELTA TRACKER"; break;
         case RenderStrategy::MAJORANT_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
-        case RenderStrategy::WAVEFRONT_TRACKER: strategy_name = "WAVEFRONT TRACKING"; break;
+        case RenderStrategy::WAVEFRONT_TRACKER: strategy_name = "WAVEFRONT D. TRACKING"; break;
     }
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
     
@@ -1230,7 +1189,7 @@ void Renderer::render() {
     pimpl_->checkTimeStepChange(timeStep);
     
     // Upload launch parameters to constant memory
-    upload_launch_params(&pimpl_->launchParams);
+    renderer::launch::core::upload_launch_params(&pimpl_->launchParams);
     
     auto start = std::chrono::high_resolution_clock::now();
     
@@ -1277,18 +1236,18 @@ void Renderer::render() {
                 pimpl_->wavefrontBuffers->resetForNewFrame();
             }
             if (strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
-                launch_multi_wavefront_tracking(
+                renderer::launch::wavefront::launch_multi_wavefront_tracking(
                     ctx.framebuffer, ctx.width, ctx.height,
                     ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
                     pimpl_->launchParams.enablePointLight);
             } else {
-                launch_wavefront_tracking(
+                renderer::launch::wavefront::launch_wavefront_tracking(
                     ctx.framebuffer, ctx.width, ctx.height,
                     ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
                     pimpl_->launchParams.enablePointLight);
             }
         } else {
-            launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+            renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
                              static_cast<int>(strategy_), modelType, 
                              static_cast<int>(pimpl_->cache_strategy), ctx.macrocellGrid);
         }
@@ -1309,7 +1268,7 @@ void Renderer::render() {
     if (frameResolution.x != viewPortResolution.x || 
         frameResolution.y != viewPortResolution.y) {
         // Scale the render framebuffer to the display framebuffer
-        launch_scale_framebuffer(pimpl_->d_render_framebuffer, pimpl_->d_display_framebuffer,
+        renderer::launch::standard::launch_scale_framebuffer(pimpl_->d_render_framebuffer, pimpl_->d_display_framebuffer,
                                 frameResolution.x, frameResolution.y,
                                 viewPortResolution.x, viewPortResolution.y);
     } else {
@@ -1327,7 +1286,7 @@ void Renderer::render() {
 
     // Post-render: compute divergence-based ray budget threshold for next frame.
     // The histogram was populated by the finalize kernel during this frame.
-    // Used by histogram mode (0) and hybrid mode (2) — both compute divergence.
+    // Used by histogram mode (0) and hybrid mode (2) ------------------ both compute divergence.
     if (pimpl_->launchParams.enableRayBudgeting &&
         (pimpl_->launchParams.rayBudgetMode == 0 || pimpl_->launchParams.rayBudgetMode == 2) &&
         pimpl_->d_ray_budget_histogram && pimpl_->launchParams.accumID > 0)

@@ -1,5 +1,5 @@
 /**
- * @file renderer_wavefront.cu
+ * @file wavefront_kernels.cu
  * @brief Wavefront traversal, finalize, shadow, and cache-clear kernels.
  *
  * Split from renderer.cu to enable parallel compilation.  These kernels do NOT
@@ -10,16 +10,18 @@
  */
 
 #include <cuda_runtime.h>
+#include "launch/wavefront_launch.h"
+#include "launch/cache_launch.h"
 #include "rt_utils.cuh"
 #include "mathHelpers.h"
 #include "transferFunction.h"
-#include "launchParameters.h"
-#include "INR/fcnn_model.cuh"
-#include "macrocellGrid.cuh"
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model.cuh"
+#include "accel/macrocell_grid.cuh"
 #include "dda.h"
-#include "wavefrontTracker.cuh"
+#include "wavefront/wavefront_types.cuh"
 
-// launchParams is DEFINED in renderer.cu — declare extern here.
+// launchParams is DEFINED in renderer.cu -------------------------------------- declare extern here.
 extern __constant__ LaunchParameters launchParams;
 
 // Include headers that require launchParams to be declared/defined first.
@@ -314,12 +316,12 @@ void wf_traverse_kernel(
                         float scalar = (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
                         if (randf(seed) < color.w * inv_majorant) {
-                            // Hit — store sample and terminate ray
+                            // Hit -------------------------------------- store sample and terminate ray
                             state.sample = scalar;
                             state.active = false;
                             return dda::TraverseAction::STOP;
                         }
-                        continue;  // Null collision — stay in delta tracking loop
+                        continue;  // Null collision -------------------------------------- stay in delta tracking loop
                     }
                 }
             }
@@ -546,7 +548,7 @@ template __global__ void unified_finalize_kernel<FinalizeMode::MIS_WEIGHTED>(uns
 // WAVEFRONT KERNEL LAUNCHERS
 //=============================================================================
 
-extern "C" void launch_wavefront_init_rays(
+void renderer::launch::wavefront::launch_wavefront_init_rays(
     TraversalState* ray_states,
     int* active_ray_count,
     int width,
@@ -562,7 +564,7 @@ extern "C" void launch_wavefront_init_rays(
     );
 }
 
-extern "C" void launch_wavefront_traverse(
+void renderer::launch::wavefront::launch_wavefront_traverse(
     TraversalState* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
@@ -572,7 +574,7 @@ extern "C" void launch_wavefront_traverse(
     int height,
     MacrocellGrid* grid)
 {
-#if 0  // DISABLED: ray-level Morton sort — measuring overhead vs benefit
+#if 0  // DISABLED: ray-level Morton sort -------------------------------------- measuring overhead vs benefit
     // Compact active rays and sort by macrocell Morton code.
     // This groups spatially nearby rays together so each TC batch
     // of 16 samples comes from the same 3D neighbourhood.
@@ -593,7 +595,7 @@ extern "C" void launch_wavefront_traverse(
         sorted_indices, active_count
     );
 #else
-    // Fallback: 2D pixel-grid launch — inactive rays early-exit in kernel.
+    // Fallback: 2D pixel-grid launch -------------------------------------- inactive rays early-exit in kernel.
     // Eliminates 4 kernel launches + 1 CPU sync per iteration.
     dim3 block_2d(16, 8);  // 128 threads
     dim3 grid_2d((width  + block_2d.x - 1) / block_2d.x,
@@ -602,12 +604,12 @@ extern "C" void launch_wavefront_traverse(
     wf_traverse_kernel<<<grid_2d, block_2d>>>(
         ray_states, sample_coords, sample_ray_indices, sample_count,
         batch_capacity, width, height, grid,
-        nullptr, 0  // null sorted_indices → kernel uses 2D pixel-grid mode
+        nullptr, 0  // null sorted_indices ----------------------------------------- kernel uses 2D pixel-grid mode
     );
 #endif
 }
 
-extern "C" void launch_wavefront_finalize(
+void renderer::launch::wavefront::launch_wavefront_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,
@@ -626,7 +628,7 @@ extern "C" void launch_wavefront_finalize(
 // MULTI-WAVEFRONT INIT / FINALIZE LAUNCHERS (shared kernels)
 //=============================================================================
 
-extern "C" void launch_multiwave_init_rays(
+void renderer::launch::wavefront::launch_multiwave_init_rays(
     TraversalState* ray_states,
     int* active_ray_count,
     int width,
@@ -642,7 +644,7 @@ extern "C" void launch_multiwave_init_rays(
     );
 }
 
-extern "C" void launch_multiwave_finalize(
+void renderer::launch::wavefront::launch_multiwave_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
@@ -954,7 +956,7 @@ __global__ void wf_shadow_finalize_kernel(
 // SHADOW KERNEL LAUNCHERS
 //=============================================================================
 
-extern "C" void launch_wavefront_shadow_init_single(
+void renderer::launch::wavefront::launch_wavefront_shadow_init_single(
     TraversalState* ray_states,
     int width,
     int height,
@@ -969,7 +971,7 @@ extern "C" void launch_wavefront_shadow_init_single(
     );
 }
 
-extern "C" void launch_wavefront_shadow_init_mis(
+void renderer::launch::wavefront::launch_wavefront_shadow_init_mis(
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
     int width,
@@ -985,7 +987,7 @@ extern "C" void launch_wavefront_shadow_init_mis(
     );
 }
 
-extern "C" void launch_wavefront_shadow_finalize(
+void renderer::launch::wavefront::launch_wavefront_shadow_finalize(
     unsigned char* framebuffer,
     TraversalState* ray_states,
     int width,
@@ -1018,7 +1020,7 @@ __global__ void clear_lazy_cache_kernel(cudaSurfaceObject_t cache, uint3 dims)
     surf3Dwrite(nan_val, cache, x * sizeof(float), y, z);
 }
 
-extern "C" void launch_clear_lazy_cache(cudaSurfaceObject_t cache, uint3 dims)
+void renderer::launch::cache::launch_clear_lazy_cache(cudaSurfaceObject_t cache, uint3 dims)
 {
     // Use 8x8x8 thread blocks for good occupancy on 3D grids
     dim3 block_size(8, 8, 8);
@@ -1050,7 +1052,7 @@ __global__ void clear_temporal_cache_kernel(cudaSurfaceObject_t cache, uint3 dim
     surf3Dwrite(init_val, cache, x * sizeof(float2), y, z);
 }
 
-extern "C" void launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dims)
+void renderer::launch::cache::launch_clear_temporal_cache(cudaSurfaceObject_t cache, uint3 dims)
 {
     // Use 8x8x8 thread blocks for good occupancy on 3D grids
     dim3 block_size(8, 8, 8);
@@ -1084,7 +1086,7 @@ __global__ void clear_accumulation_cache_kernel(
     surf3Dwrite(0u, counter_cache, x * sizeof(unsigned int), y, z);
 }
 
-extern "C" void launch_clear_accumulation_cache(
+void renderer::launch::cache::launch_clear_accumulation_cache(
     cudaSurfaceObject_t value_cache,
     cudaSurfaceObject_t counter_cache,
     uint3 dims)
@@ -1119,11 +1121,11 @@ __global__ void clear_reservoir_cache_kernel(cudaSurfaceObject_t cache, uint3 di
     if (x >= dims.x || y >= dims.y || z >= dims.z)
         return;
 
-    float4 empty = make_float4(0.0f, 0.0f, 0.0f, 0.0f);  // M (.w) = 0 → empty
+    float4 empty = make_float4(0.0f, 0.0f, 0.0f, 0.0f);  // M (.w) = 0 ----------------------------------------- empty
     surf3Dwrite(empty, cache, x * sizeof(float4), y, z);
 }
 
-extern "C" void launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 dims)
+void renderer::launch::cache::launch_clear_reservoir_cache(cudaSurfaceObject_t cache, uint3 dims)
 {
     dim3 block_size(8, 8, 8);
     dim3 grid_size(

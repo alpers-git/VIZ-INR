@@ -1,5 +1,5 @@
 /**
- * @file renderer_multiwave.cu
+ * @file multiwave_kernels.cu
  * @brief Multi-wavefront traversal and sample-processing kernels.
  *
  * Split from renderer.cu to enable parallel compilation.  These kernels do NOT
@@ -10,16 +10,17 @@
  */
 
 #include <cuda_runtime.h>
+#include "launch/wavefront_launch.h"
 #include "rt_utils.cuh"
 #include "mathHelpers.h"
 #include "transferFunction.h"
-#include "launchParameters.h"
-#include "INR/fcnn_model.cuh"
-#include "macrocellGrid.cuh"
+#include "core/launch_parameters.h"
+#include "inr/fcnn_model.cuh"
+#include "accel/macrocell_grid.cuh"
 #include "dda.h"
-#include "wavefrontTracker.cuh"
+#include "wavefront/wavefront_types.cuh"
 
-// launchParams is DEFINED in renderer.cu — declare extern here.
+// launchParams is DEFINED in renderer.cu -------------------------------------- declare extern here.
 extern __constant__ LaunchParameters launchParams;
 
 // Include headers that require launchParams to be declared/defined first.
@@ -47,7 +48,7 @@ __global__ void mwf_init_extras_kernel(MultiWaveExtras* mw_extras, int count)
     mw_extras[idx] = MultiWaveExtras();  // default ctor: NaN/1e20f/0 for all fields
 }
 
-extern "C" void launch_init_mw_extras(MultiWaveExtras* mw_extras, int count)
+void renderer::launch::wavefront::launch_init_mw_extras(MultiWaveExtras* mw_extras, int count)
 {
     if (count <= 0) return;
     dim3 block(256);
@@ -201,7 +202,7 @@ void mwf_traverse_kernel(
                         float scalar = (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
                         if (collision_threshold < color.w * inv_majorant) {
-                            // Hit — accumulate MIS weight inline
+                            // Hit -------------------------------------- accumulate MIS weight inline
                             float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
                             float w = expf(-eff_tau);
                             atomicAdd(&extras.mis_weight_sum, w);
@@ -213,7 +214,7 @@ void mwf_traverse_kernel(
                                 extras.best_hit_value = scalar;
                             }
                         }
-                        continue;  // Null or hit — continue collecting samples
+                        continue;  // Null or hit -------------------------------------- continue collecting samples
                     }
                 }
             }
@@ -389,7 +390,7 @@ __global__ void mwf_update_resolved_front_kernel(
 // MULTI-WAVEFRONT KERNEL LAUNCHERS
 //=============================================================================
 
-extern "C" void launch_multiwave_traverse(
+void renderer::launch::wavefront::launch_multiwave_traverse(
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
     float4* sample_coords,
@@ -426,7 +427,7 @@ extern "C" void launch_multiwave_traverse(
     );
 }
 
-extern "C" void launch_multiwave_process_samples(
+void renderer::launch::wavefront::launch_multiwave_process_samples(
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
     float4* sample_coords,
@@ -453,7 +454,7 @@ extern "C" void launch_multiwave_process_samples(
     );
 }
 
-extern "C" void launch_multiwave_update_resolved_front(
+void renderer::launch::wavefront::launch_multiwave_update_resolved_front(
     TraversalState* ray_states,
     MultiWaveExtras* mw_extras,
     int width,
