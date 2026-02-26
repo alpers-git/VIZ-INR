@@ -1,4 +1,4 @@
-// Transfer function widget - must be included first to avoid OpenGL conflicts
+﻿// Transfer function widget - must be included first to avoid OpenGL conflicts
 #include "transfer_function_widget.h"
 
 #include <argparse/argparse.hpp>
@@ -1123,6 +1123,18 @@ void Viewer::DrawGUI()
                                          transferFunction->GetRange().y));
     }
 
+    // Time Step slider - uses temporal range from command line
+    if (ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
+    {
+        renderer->forceFullFrameRender();
+        // Only clear LAZY cache when time changes - it has no temporal awareness
+        // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
+        if (renderer->getCacheStrategy() == 1)
+        { // LAZY only
+            renderer->clearCache();
+        }
+    }
+
     if (ImGui::CollapsingHeader("Renderer", ImGuiTreeNodeFlags_DefaultOpen))
     {
         // Display current rendering mode with color coding
@@ -1148,7 +1160,8 @@ void Viewer::DrawGUI()
         ImGui::Text("Frame Resolution: %u x %u",
                     renderer->getFrameResolution().x,
                     renderer->getFrameResolution().y);
-
+        
+        ImGui::SeparatorText("Framebuffer Management");
         if (ImGui::SliderFloat("Render Scale", &scalePercent, 1.0f, 100.0f, "%.1f%%"))
         {
             // Update the stored render scale
@@ -1161,16 +1174,56 @@ void Viewer::DrawGUI()
                 {static_cast<unsigned int>(viewPortResolution.x * currentRenderScale + 0.5f),
                  static_cast<unsigned int>(viewPortResolution.y * currentRenderScale + 0.5f)});
         }
+        static bool rayBudgets = renderer->isRayBudgetingEnabled();
+        rayBudgets = renderer->isRayBudgetingEnabled();
+        ImGui::SameLine();
         static bool enableAccum = true;
-        if (ImGui::Checkbox("Enable Accumulation", &enableAccum))
+        if (rayBudgets && !enableAccum)
+        {
+            enableAccum = true;
+        }
+        if (rayBudgets) ImGui::BeginDisabled();
+        if (ImGui::Checkbox("Accumulation", &enableAccum))
         {
             renderer->setEnableAccumulation(enableAccum);
         }
-        ImGui::SameLine();
-        static bool rayBudgets = renderer->isRayBudgetingEnabled();
+        if (rayBudgets)
+        {
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            {
+                ImGui::SetTooltip("Disable ray budgeting first to turn off accumulation.");
+            }
+            ImGui::EndDisabled();
+        }
+        // Background color picker (normalized 0-1 RGB)
+        float3 prev_bg = renderer->backgroundColor;
+        ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
+        if (prev_bg.x != renderer->backgroundColor.x ||
+            prev_bg.y != renderer->backgroundColor.y ||
+            prev_bg.z != renderer->backgroundColor.z)
+        {
+            renderer->forceFullFrameRender();
+        }
+
+        ImGui::SeparatorText("Optimization Parameters");
+         // Number of Waves control - only show for multi-wavefront tracker
+        if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+        {
+            ImGui::Separator();
+            int numWaves = renderer->getNumWaves();
+            if (ImGui::InputInt("Waves", &numWaves, 1))
+            {
+                renderer->setNumWaves(numWaves);
+                renderer->forceFullFrameRender();
+            }
+        }
         if(ImGui::Checkbox("Ray Budgeting", &rayBudgets))
         {
             renderer->setEnableRayBudgeting(rayBudgets);
+            if (rayBudgets && !enableAccum)
+            {
+                enableAccum = true;
+            }
         }
         if (rayBudgets)
         {
@@ -1240,7 +1293,23 @@ void Viewer::DrawGUI()
 
             ImGui::Unindent();
         }
-        // Implement a input float box for dt of the rays with buttons to increase/decrease by 10% and for resetting to default(0.5/box extend)
+
+        // Macrocell homogeneity culling - show for wavefront trackers
+        if (renderer->getStrategy() == RenderStrategy::WAVEFRONT_TRACKER ||
+            renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+        {
+            float hThresh = renderer->getMacrocellHomogeneityThreshold();
+            if (ImGui::SliderFloat("Homogeneity Cull", &hThresh, 0.0f, 0.1f, "%.7f")) {
+                renderer->setMacrocellHomogeneityThreshold(hThresh);
+                renderer->forceFullFrameRender();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Off##hcull")) {
+                renderer->setMacrocellHomogeneityThreshold(0.0f);
+                renderer->forceFullFrameRender();
+            }
+        }
+        ImGui::SeparatorText("General Settings");
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))
             renderer->forceFullFrameRender();
         ImGui::SameLine();
@@ -1263,129 +1332,83 @@ void Viewer::DrawGUI()
             renderer->dt *= 0.9f;
             renderer->forceFullFrameRender();
         }
-
-        // Background color picker (normalized 0-1 RGB)
-        float3 prev_bg = renderer->backgroundColor;
-        ImGui::ColorEdit3("Background Color", &renderer->backgroundColor.x);
-        if (prev_bg.x != renderer->backgroundColor.x ||
-            prev_bg.y != renderer->backgroundColor.y ||
-            prev_bg.z != renderer->backgroundColor.z)
-        {
-            renderer->forceFullFrameRender();
-        }
-
-        // Number of Waves control - only show for multi-wavefront tracker
-        if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
-        {
-            ImGui::Separator();
-            int numWaves = renderer->getNumWaves();
-            if (ImGui::InputInt("Waves", &numWaves, 1))
-            {
-                renderer->setNumWaves(numWaves);
-                renderer->forceFullFrameRender();
-            }
-        }
-        // Macrocell homogeneity culling - show for wavefront trackers
-        if (renderer->getStrategy() == RenderStrategy::WAVEFRONT_TRACKER ||
-            renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
-        {
-            float hThresh = renderer->getMacrocellHomogeneityThreshold();
-            if (ImGui::SliderFloat("Homogeneity Cull", &hThresh, 0.0f, 0.1f, "%.7f")) {
-                renderer->setMacrocellHomogeneityThreshold(hThresh);
-                renderer->forceFullFrameRender();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Off##hcull")) {
-                renderer->setMacrocellHomogeneityThreshold(0.0f);
-                renderer->forceFullFrameRender();
-            }
-        }
-
-        // Time Step slider - uses temporal range from command line
-        if (ImGui::SliderFloat("Time Step", &renderer->timeStep, temporalRange.x, temporalRange.y, "%.4f"))
-        {
-            renderer->forceFullFrameRender();
-            // Only clear LAZY cache when time changes - it has no temporal awareness
-            // TSS cache should NOT be cleared - stochastic refresh handles temporal changes
-            if (renderer->getCacheStrategy() == 1)
-            { // LAZY only
-                renderer->clearCache();
-            }
-        }
+        
         if(ImGui::Checkbox("Shadows", &enablePointLight))
         {
             renderer->forceFullFrameRender();
-        }   
+        }
+        ImGui::Indent();
+         // Point Light Controls
+        if (enablePointLight &&ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            // Calculate consistent width for sliders and inputs
+            float availWidth = ImGui::GetContentRegionAvail().x;
+            float itemWidth = availWidth * 0.35f; // Use 50% of available width
+            
+            // Light orbital controls
+            ImGui::BeginGroup();
+            ImGui::Text("Orbital Controls");
+
+            bool lightChanged = false;
+            
+            ImGui::PushItemWidth(itemWidth);
+            // Distance slider
+            lightChanged |= ImGui::SliderFloat("Distance", &lightDistance, 0.5f, 10.0f, "%.2f");
+
+            // Theta (azimuthal) and Phi (polar) angle sliders
+            float thetaDeg = lightTheta * 180.0f / 3.14159f;
+            float phiDeg = lightPhi * 180.0f / 3.14159f;
+
+            lightChanged |= ImGui::SliderFloat("Azimuth", &thetaDeg, -180.0f, 180.0f, "%.1f deg");
+            lightChanged |= ImGui::SliderFloat("Polar", &phiDeg, 0.0f, 180.0f, "%.1f deg");
+            ImGui::PopItemWidth();
+
+            ImGui::EndGroup();
+            
+            // Direct position editing
+            ImGui::SameLine();
+            ImGui::BeginGroup();
+            ImGui::Text("Direct Position");
+            
+            ImGui::PushItemWidth(itemWidth);
+            bool posChanged = ImGui::SliderFloat("X", &pointLightPosition.x, -10.0f, 10.0f);
+            posChanged |= ImGui::SliderFloat("Y", &pointLightPosition.y, -10.0f, 10.0f);
+            posChanged |= ImGui::SliderFloat("Z", &pointLightPosition.z, -10.0f, 10.0f);
+            ImGui::PopItemWidth();
+
+            if (posChanged)
+            {
+                // Update orbital parameters from position
+                lightDistance = sqrtf(pointLightPosition.x * pointLightPosition.x +
+                                        pointLightPosition.y * pointLightPosition.y +
+                                        pointLightPosition.z * pointLightPosition.z);
+                lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
+                lightPhi = acosf(pointLightPosition.z / lightDistance);
+                renderer->forceFullFrameRender();
+            }
+            ImGui::EndGroup();
+            
+            // Intensity slider on its own line, same width
+            ImGui::PushItemWidth(itemWidth);
+            lightChanged |= ImGui::SliderFloat("Intensity", &pointLightIntensity, 0.0f, 5.0f, "%.2f");
+            lightChanged |= ImGui::SliderFloat("Ambient", &ambientTerm, 0.0f, 1.0f, "%.3f");
+            ImGui::PopItemWidth();
+            if (lightChanged)
+            {
+                // Convert back to radians
+                lightTheta = thetaDeg * 3.14159f / 180.0f;
+                lightPhi = phiDeg * 3.14159f / 180.0f;
+
+                // Update position from orbital parameters
+                pointLightPosition.x = lightDistance * sinf(lightPhi) * cosf(lightTheta);
+                pointLightPosition.y = lightDistance * sinf(lightPhi) * sinf(lightTheta);
+                pointLightPosition.z = lightDistance * cosf(lightPhi);
+                renderer->forceFullFrameRender();
+            }
+        }
+        ImGui::Unindent();
     }
 
-    // Point Light Controls
-    if (enablePointLight &&ImGui::CollapsingHeader("Light", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        // Calculate consistent width for sliders and inputs
-        float availWidth = ImGui::GetContentRegionAvail().x;
-        float itemWidth = availWidth * 0.5f; // Use 50% of available width
-        
-        // Light orbital controls
-        ImGui::BeginGroup();
-        ImGui::Text("Orbital Controls");
-
-        bool lightChanged = false;
-        
-        ImGui::PushItemWidth(itemWidth);
-        // Distance slider
-        lightChanged |= ImGui::SliderFloat("Distance", &lightDistance, 0.5f, 10.0f, "%.2f");
-
-        // Theta (azimuthal) and Phi (polar) angle sliders
-        float thetaDeg = lightTheta * 180.0f / 3.14159f;
-        float phiDeg = lightPhi * 180.0f / 3.14159f;
-
-        lightChanged |= ImGui::SliderFloat("Azimuth", &thetaDeg, -180.0f, 180.0f, "%.1f deg");
-        lightChanged |= ImGui::SliderFloat("Polar", &phiDeg, 0.0f, 180.0f, "%.1f deg");
-        ImGui::PopItemWidth();
-
-        ImGui::EndGroup();
-        
-        // Direct position editing
-        ImGui::SameLine();
-        ImGui::BeginGroup();
-        ImGui::Text("Direct Position");
-        
-        ImGui::PushItemWidth(itemWidth);
-        bool posChanged = ImGui::SliderFloat("X", &pointLightPosition.x, -10.0f, 10.0f);
-        posChanged |= ImGui::SliderFloat("Y", &pointLightPosition.y, -10.0f, 10.0f);
-        posChanged |= ImGui::SliderFloat("Z", &pointLightPosition.z, -10.0f, 10.0f);
-        ImGui::PopItemWidth();
-
-        if (posChanged)
-        {
-            // Update orbital parameters from position
-            lightDistance = sqrtf(pointLightPosition.x * pointLightPosition.x +
-                                    pointLightPosition.y * pointLightPosition.y +
-                                    pointLightPosition.z * pointLightPosition.z);
-            lightTheta = atan2f(pointLightPosition.y, pointLightPosition.x);
-            lightPhi = acosf(pointLightPosition.z / lightDistance);
-            renderer->forceFullFrameRender();
-        }
-        ImGui::EndGroup();
-        
-        // Intensity slider on its own line, same width
-        ImGui::PushItemWidth(itemWidth);
-        lightChanged |= ImGui::SliderFloat("Intensity", &pointLightIntensity, 0.0f, 5.0f, "%.2f");
-        lightChanged |= ImGui::SliderFloat("Ambient", &ambientTerm, 0.0f, 1.0f, "%.3f");
-        ImGui::PopItemWidth();
-        if (lightChanged)
-        {
-            // Convert back to radians
-            lightTheta = thetaDeg * 3.14159f / 180.0f;
-            lightPhi = phiDeg * 3.14159f / 180.0f;
-
-            // Update position from orbital parameters
-            pointLightPosition.x = lightDistance * sinf(lightPhi) * cosf(lightTheta);
-            pointLightPosition.y = lightDistance * sinf(lightPhi) * sinf(lightTheta);
-            pointLightPosition.z = lightDistance * cosf(lightPhi);
-            renderer->forceFullFrameRender();
-        }
-    }
 
     // Cache Controls - only show if cache is enabled
     if (renderer->isCacheEnabled())

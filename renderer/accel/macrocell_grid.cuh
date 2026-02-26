@@ -163,9 +163,10 @@ struct MacrocellGrid {
      * 
      * @param output Device pointer to output buffer for this slice
      * @param model Device pointer to INR model (void* for type erasure, cast internally)
+     * @param useBatchedModel True when model points to FCNNModelDeviceBatched
      * @param time Time value for model evaluation
      */
-    __host__ void computeGridForTime(float2* output, void* model, float time=0.0f);
+    __host__ void computeGridForTime(float2* output, void* model, bool useBatchedModel, float time=0.0f);
     
     /**
      * @brief Compute all grids based on configuration
@@ -174,9 +175,9 @@ struct MacrocellGrid {
      * If numTemporalGrids <= 1: computes single grid at specified time
      * 
      * @param model Device pointer to INR model (void* for type erasure, cast internally)
-     * @param time Time value for single grid mode (ignored if numTemporalGrids > 1)
+     * @param useBatchedModel True when model points to FCNNModelDeviceBatched
      */
-    __host__ void computeGrids(void* model);
+    __host__ void computeGrids(void* model, bool useBatchedModel);
     
     /**
      * @brief Reset current grid to interpolated state at given time

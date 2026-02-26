@@ -571,7 +571,7 @@ struct Renderer::Impl {
         }
     }
     
-    void initializeMacrocellGrid(void* d_model) {
+    void initializeMacrocellGrid(void* d_model, bool useBatchedModel) {
         // Get bounds from device
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
@@ -592,7 +592,8 @@ struct Renderer::Impl {
         );
         
         // Compute grids (temporal or single based on numTemporalGrids)
-        renderer::launch::macrocell::launch_compute_macrocells(launchParams.macrocellGrid, d_model, 0.0f);
+        renderer::launch::macrocell::launch_compute_macrocells(
+            launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f);
         
         lastTimeStep = temporalRange.x;
         
@@ -1451,6 +1452,11 @@ void Renderer::SetTFRange(float2 range) {
 }
 
 void Renderer::setEnableAccumulation(bool enable) {
+    if (!enable && pimpl_->launchParams.enableRayBudgeting) {
+        std::cout << "Accumulation cannot be disabled while ray budgeting is enabled. Keeping accumulation ON." << std::endl;
+        pimpl_->launchParams.enableAccumulation = true;
+        return;
+    }
     pimpl_->launchParams.enableAccumulation = enable;
     pimpl_->resetAccumulation();
 }
@@ -1576,8 +1582,12 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
         std::cout << "Batched (tensor core) INR model also available" << std::endl;
     }
     
+    // Prefer the batched/tensor-core model for macrocell construction when available.
+    void* d_model_for_macrocell = d_model_batched ? d_model_batched : d_model;
+    bool use_batched_macrocell_model = (d_model_batched != nullptr);
+
     // Initialize macrocell grid with the loaded model
-    pimpl_->initializeMacrocellGrid(d_model);
+    pimpl_->initializeMacrocellGrid(d_model_for_macrocell, use_batched_macrocell_model);
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {
@@ -1751,6 +1761,11 @@ float Renderer::getReservoirMaxM() const {
 }
 
 void Renderer::setEnableRayBudgeting(bool enable) {
+    if (enable && !pimpl_->launchParams.enableAccumulation) {
+        std::cout << "Ray budgeting requires accumulation. Enabling accumulation automatically." << std::endl;
+        pimpl_->launchParams.enableAccumulation = true;
+        pimpl_->resetAccumulation();
+    }
     pimpl_->launchParams.enableRayBudgeting = enable;
     if (!enable && pimpl_->current_render_resolution.x > 0 && pimpl_->current_render_resolution.y > 0) {
         // Clear all ray budget buffers when disabling so re-enable starts fresh

@@ -289,7 +289,7 @@ public:
 
 private:
     void resizeFramebuffers();
-    void initializeMacrocellGrid(void* d_model);
+    void initializeMacrocellGrid(void* d_model, bool useBatchedModel);
     
     RenderStrategy strategy_;
     uint2 viewPortResolution;

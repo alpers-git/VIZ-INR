@@ -180,11 +180,14 @@ target_link_libraries(viewer PRIVATE
 
 # Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
 option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spatial sorting" OFF)
+# Macrocell builder: OFF = legacy (8 corners + center), ON = half-step lattice + reduction.
+option(LATTICE_REDUCTION_MC "Enable half-step lattice + reduction macrocell min/max builder" OFF)
 
 target_compile_definitions(viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
+    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
+    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>)
 
 # Set CUDA-specific compile options for viewer
 set_target_properties(viewer PROPERTIES
@@ -234,7 +237,8 @@ target_compile_definitions(offline_viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
     -DOFFLINE_VIEWER=1
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>)
+    $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
+    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>)
 set_target_properties(offline_viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )

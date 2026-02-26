@@ -2,10 +2,12 @@
 #include "launch/macrocell_launch.h"
 #include <iostream>
 #include <cmath>
+#include <cfloat>
 #include <vector>
 #include "accel/macrocell_grid.cuh"
 #include "transferFunction.h"
 #include "inr/fcnn_model.cuh"
+#include "inr/fcnn_model_tc.cuh"
 
 // Static storage for the single majorants array used by the texture
 static cudaArray* s_majorants_array = nullptr;
@@ -17,7 +19,7 @@ static void printMinMaxStats(const float2* d_minmax, size_t count, float time) {
     size_t eq = 0;
     for (size_t i = 0; i < count; ++i)
         if (h[i].y - h[i].x < STATS_THRESHOLD) ++eq;
-    printf("  [Macrocell stats t=%.4f] min-max < %.2e: %zu / %zu cells (%.1f%%)\n",
+    printf("\t[Macrocell stats t=%.4f] max-min < %.2e: %zu / %zu cells (%.1f%%)\n",
            time, STATS_THRESHOLD, eq, count, 100.0f * eq / count);
 }
 
@@ -40,9 +42,48 @@ static void printMinMaxStats(const float2* d_minmax, size_t count, float time) {
 /**
  * @brief Optimized shared-memory kernel for computing macrocell grid slice
  * 
- * Each block processes a 4x4x4 region of macrocells (64 cells) and evaluates
- * a 5x5x5 grid of vertices (125 points total).
+ * Each block processes a 4x4x4 region of macrocells (64 cells).
+ * - Default mode: evaluates 5x5x5 shared vertices + 64 centers.
+ * - LATTICE_REDUCTION_MC mode: evaluates a shared 9x9x9 half-step lattice
+ *   and reduces each cell from a 3x3x3 local neighborhood.
  */
+template<typename INRModel>
+__device__ inline void evaluateSampleListShared(
+    const INRModel* model,
+    const float4* sample_coords,
+    float* sample_values,
+    int sample_count)
+{
+    constexpr int WARP_SIZE = 32;
+    const int tid = threadIdx.z * (blockDim.x * blockDim.y) +
+                    threadIdx.y * blockDim.x +
+                    threadIdx.x;
+    const int lane = tid & (WARP_SIZE - 1);
+    const int warp_id = tid / WARP_SIZE;
+    const int warps_per_block = (blockDim.x * blockDim.y * blockDim.z) / WARP_SIZE;
+
+    for (int base = warp_id * neural::TC_BATCH_SIZE;
+         base < sample_count;
+         base += warps_per_block * neural::TC_BATCH_SIZE) {
+        const int batch_size = min(neural::TC_BATCH_SIZE, sample_count - base);
+
+        if constexpr (neural::supports_batched_eval_v<INRModel>) {
+            extern __shared__ unsigned char s_dynamic[];
+            neural::TCSharedMemory* tc_smem =
+                reinterpret_cast<neural::TCSharedMemory*>(s_dynamic);
+            model->evaluate_batch(sample_coords + base, sample_values + base,
+                                  tc_smem[warp_id], batch_size, lane);
+        } else {
+            if (lane < batch_size) {
+                sample_values[base + lane] = model->evaluate(sample_coords[base + lane]);
+            }
+            __syncwarp();
+        }
+    }
+
+    __syncthreads();
+}
+
 template<typename INRModel>
 __global__ void computeMacrocellGridKernel(
     float2* d_output,
@@ -53,88 +94,152 @@ __global__ void computeMacrocellGridKernel(
     float time)
 {
     constexpr int BLOCK_CELLS = 4;
-    constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;
-    
-    __shared__ float vertex_values[5][5][5];
-    
+    constexpr int BLOCK_THREADS = BLOCK_CELLS * BLOCK_CELLS * BLOCK_CELLS;
+
     int block_cx = blockIdx.x * BLOCK_CELLS;
     int block_cy = blockIdx.y * BLOCK_CELLS;
     int block_cz = blockIdx.z * BLOCK_CELLS;
-    
-    int tid = threadIdx.z * (BLOCK_CELLS * BLOCK_CELLS) + 
-              threadIdx.y * BLOCK_CELLS + 
+    int tid = threadIdx.z * (BLOCK_CELLS * BLOCK_CELLS) +
+              threadIdx.y * BLOCK_CELLS +
               threadIdx.x;
-    int num_threads = BLOCK_CELLS * BLOCK_CELLS * BLOCK_CELLS;
-    int num_verts = BLOCK_VERTS * BLOCK_VERTS * BLOCK_VERTS;
-    
-    // Distribute vertex evaluations across threads
-    for (int v = tid; v < num_verts; v += num_threads) {
-        int vz = v / (BLOCK_VERTS * BLOCK_VERTS);
-        int vy = (v / BLOCK_VERTS) % BLOCK_VERTS;
-        int vx = v % BLOCK_VERTS;
-        
+    int local_cx = threadIdx.x;
+    int local_cy = threadIdx.y;
+    int local_cz = threadIdx.z;
+    int global_cx = block_cx + local_cx;
+    int global_cy = block_cy + local_cy;
+    int global_cz = block_cz + local_cz;
+
+#ifdef LATTICE_REDUCTION_MC
+    constexpr int HALF_STEP = 2;
+    constexpr int BLOCK_LATTICE = BLOCK_CELLS * HALF_STEP + 1;
+    constexpr int NUM_SAMPLES = BLOCK_LATTICE * BLOCK_LATTICE * BLOCK_LATTICE;
+    constexpr int BLOCK_LATTICE_SLICE = BLOCK_LATTICE * BLOCK_LATTICE;
+
+    __shared__ float4 sample_coords[NUM_SAMPLES];
+    __shared__ float sample_values[NUM_SAMPLES];
+
+    for (int s = tid; s < NUM_SAMPLES; s += BLOCK_THREADS) {
+        int lz = s / BLOCK_LATTICE_SLICE;
+        int ly = (s / BLOCK_LATTICE) % BLOCK_LATTICE;
+        int lx = s % BLOCK_LATTICE;
+
+        float3 pos = bounds.min + make_float3(
+            (block_cx + 0.5f * lx) * cellSize.x,
+            (block_cy + 0.5f * ly) * cellSize.y,
+            (block_cz + 0.5f * lz) * cellSize.z
+        );
+        pos.x = fminf(pos.x, bounds.max.x);
+        pos.y = fminf(pos.y, bounds.max.y);
+        pos.z = fminf(pos.z, bounds.max.z);
+        sample_coords[s] = make_float4(pos.x, pos.y, pos.z, time);
+    }
+
+    __syncthreads();
+    evaluateSampleListShared(model, sample_coords, sample_values, NUM_SAMPLES);
+
+    if (global_cx >= dims.x || global_cy >= dims.y || global_cz >= dims.z) return;
+
+    int lattice_x0 = local_cx * HALF_STEP;
+    int lattice_y0 = local_cy * HALF_STEP;
+    int lattice_z0 = local_cz * HALF_STEP;
+
+    float min_val = FLT_MAX;
+    float max_val = -FLT_MAX;
+    for (int dz = 0; dz < 3; ++dz) {
+        for (int dy = 0; dy < 3; ++dy) {
+            for (int dx = 0; dx < 3; ++dx) {
+                int sample_idx = (lattice_z0 + dz) * BLOCK_LATTICE_SLICE +
+                                 (lattice_y0 + dy) * BLOCK_LATTICE +
+                                 (lattice_x0 + dx);
+                float v = sample_values[sample_idx];
+                min_val = fminf(min_val, v);
+                max_val = fmaxf(max_val, v);
+            }
+        }
+    }
+
+    int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
+    d_output[idx] = make_float2(min_val, max_val);
+#else
+    constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;
+    constexpr int NUM_VERTS = BLOCK_VERTS * BLOCK_VERTS * BLOCK_VERTS;
+    constexpr int NUM_CENTERS = BLOCK_CELLS * BLOCK_CELLS * BLOCK_CELLS;
+    constexpr int NUM_SAMPLES = NUM_VERTS + NUM_CENTERS;
+    constexpr int BLOCK_VERT_SLICE = BLOCK_VERTS * BLOCK_VERTS;
+
+    __shared__ float4 sample_coords[NUM_SAMPLES];
+    __shared__ float sample_values[NUM_SAMPLES];
+
+    for (int s = tid; s < NUM_VERTS; s += BLOCK_THREADS) {
+        int vz = s / BLOCK_VERT_SLICE;
+        int vy = (s / BLOCK_VERTS) % BLOCK_VERTS;
+        int vx = s % BLOCK_VERTS;
+
         float3 pos = bounds.min + make_float3(
             (block_cx + vx) * cellSize.x,
             (block_cy + vy) * cellSize.y,
             (block_cz + vz) * cellSize.z
         );
-        
         pos.x = fminf(pos.x, bounds.max.x);
         pos.y = fminf(pos.y, bounds.max.y);
         pos.z = fminf(pos.z, bounds.max.z);
-        
-        vertex_values[vz][vy][vx] = model->evaluate(make_float4(pos.x, pos.y, pos.z, time));
+        sample_coords[s] = make_float4(pos.x, pos.y, pos.z, time);
     }
-    
+
+    for (int s = tid; s < NUM_CENTERS; s += BLOCK_THREADS) {
+        int cz = s / (BLOCK_CELLS * BLOCK_CELLS);
+        int cy = (s / BLOCK_CELLS) % BLOCK_CELLS;
+        int cx = s % BLOCK_CELLS;
+
+        float3 center = bounds.min + make_float3(
+            (block_cx + cx + 0.5f) * cellSize.x,
+            (block_cy + cy + 0.5f) * cellSize.y,
+            (block_cz + cz + 0.5f) * cellSize.z
+        );
+        center.x = fminf(center.x, bounds.max.x);
+        center.y = fminf(center.y, bounds.max.y);
+        center.z = fminf(center.z, bounds.max.z);
+        sample_coords[NUM_VERTS + s] = make_float4(center.x, center.y, center.z, time);
+    }
+
     __syncthreads();
-    
-    int local_cx = threadIdx.x;
-    int local_cy = threadIdx.y;
-    int local_cz = threadIdx.z;
-    
-    int global_cx = block_cx + local_cx;
-    int global_cy = block_cy + local_cy;
-    int global_cz = block_cz + local_cz;
-    
-    if (global_cx >= dims.x || global_cy >= dims.y || global_cz >= dims.z)
-        return;
-    
-    // Get 8 corner values from shared memory
-    float corners[8];
-    corners[0] = vertex_values[local_cz    ][local_cy    ][local_cx    ];
-    corners[1] = vertex_values[local_cz    ][local_cy    ][local_cx + 1];
-    corners[2] = vertex_values[local_cz    ][local_cy + 1][local_cx    ];
-    corners[3] = vertex_values[local_cz    ][local_cy + 1][local_cx + 1];
-    corners[4] = vertex_values[local_cz + 1][local_cy    ][local_cx    ];
-    corners[5] = vertex_values[local_cz + 1][local_cy    ][local_cx + 1];
-    corners[6] = vertex_values[local_cz + 1][local_cy + 1][local_cx    ];
-    corners[7] = vertex_values[local_cz + 1][local_cy + 1][local_cx + 1];
-    
-    // Evaluate center point
-    float3 cell_min = bounds.min + make_float3(
-        global_cx * cellSize.x,
-        global_cy * cellSize.y,
-        global_cz * cellSize.z
-    );
-    float3 center = cell_min + cellSize * 0.5f;
-    float center_val = model->evaluate(make_float4(center.x, center.y, center.z, time));
-    
-    // Compute min/max
-    float min_val = corners[0];
-    float max_val = corners[0];
-    
-#pragma unroll 8
-    for (int i = 1; i < 8; ++i) {
-        min_val = fminf(min_val, corners[i]);
-        max_val = fmaxf(max_val, corners[i]);
-    }
-    
-    min_val = fminf(min_val, center_val);
-    max_val = fmaxf(max_val, center_val);
-    
-    // Store result
+    evaluateSampleListShared(model, sample_coords, sample_values, NUM_SAMPLES);
+
+    if (global_cx >= dims.x || global_cy >= dims.y || global_cz >= dims.z) return;
+
+    int v000 = (local_cz) * BLOCK_VERT_SLICE + (local_cy) * BLOCK_VERTS + (local_cx);
+    int v001 = (local_cz) * BLOCK_VERT_SLICE + (local_cy) * BLOCK_VERTS + (local_cx + 1);
+    int v010 = (local_cz) * BLOCK_VERT_SLICE + (local_cy + 1) * BLOCK_VERTS + (local_cx);
+    int v011 = (local_cz) * BLOCK_VERT_SLICE + (local_cy + 1) * BLOCK_VERTS + (local_cx + 1);
+    int v100 = (local_cz + 1) * BLOCK_VERT_SLICE + (local_cy) * BLOCK_VERTS + (local_cx);
+    int v101 = (local_cz + 1) * BLOCK_VERT_SLICE + (local_cy) * BLOCK_VERTS + (local_cx + 1);
+    int v110 = (local_cz + 1) * BLOCK_VERT_SLICE + (local_cy + 1) * BLOCK_VERTS + (local_cx);
+    int v111 = (local_cz + 1) * BLOCK_VERT_SLICE + (local_cy + 1) * BLOCK_VERTS + (local_cx + 1);
+    int center_idx = NUM_VERTS + local_cz * (BLOCK_CELLS * BLOCK_CELLS) + local_cy * BLOCK_CELLS + local_cx;
+
+    float min_val = sample_values[v000];
+    float max_val = sample_values[v000];
+    min_val = fminf(min_val, sample_values[v001]);
+    min_val = fminf(min_val, sample_values[v010]);
+    min_val = fminf(min_val, sample_values[v011]);
+    min_val = fminf(min_val, sample_values[v100]);
+    min_val = fminf(min_val, sample_values[v101]);
+    min_val = fminf(min_val, sample_values[v110]);
+    min_val = fminf(min_val, sample_values[v111]);
+    min_val = fminf(min_val, sample_values[center_idx]);
+
+    max_val = fmaxf(max_val, sample_values[v001]);
+    max_val = fmaxf(max_val, sample_values[v010]);
+    max_val = fmaxf(max_val, sample_values[v011]);
+    max_val = fmaxf(max_val, sample_values[v100]);
+    max_val = fmaxf(max_val, sample_values[v101]);
+    max_val = fmaxf(max_val, sample_values[v110]);
+    max_val = fmaxf(max_val, sample_values[v111]);
+    max_val = fmaxf(max_val, sample_values[center_idx]);
+
     int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
     d_output[idx] = make_float2(min_val, max_val);
+#endif
 }
 
 //=============================================================================
@@ -225,7 +330,7 @@ __global__ void UpdateMajorants(
         majorant = 0.0f;
     }
     else if (min_val == max_val) {
-        majorant = min_val;
+        majorant = tf.map(min_val).w;
     }
     else {
         // Map value range to transfer function normalized space [0, 1]
@@ -337,7 +442,7 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
 /**
  * @brief Compute a single grid slice at the specified time
  */
-void MacrocellGrid::computeGridForTime(float2* output, void* model, float time) {
+void MacrocellGrid::computeGridForTime(float2* output, void* model, bool useBatchedModel, float time) {
     if (!output || !model) {
         printf("ERROR: Output buffer or model is null\n");
         return;
@@ -349,13 +454,31 @@ void MacrocellGrid::computeGridForTime(float2* output, void* model, float time) 
         (dims.y + 3) / 4,
         (dims.z + 3) / 4
     );
-    
-    // Template instantiation for FCNNModelDevice
-    // When adding new model types, add dispatch here based on model type
-    computeMacrocellGridKernel<<<grid_size, block_size>>>(
-        output, dims, bounds, cellSize, 
-        reinterpret_cast<neural::FCNNModelDevice*>(model), time
-    );
+
+    size_t dynamic_shared_bytes = 0u;
+    if (useBatchedModel) {
+        constexpr int WARPS_PER_BLOCK = (4 * 4 * 4) / 32;
+        dynamic_shared_bytes = WARPS_PER_BLOCK * sizeof(neural::TCSharedMemory);
+
+        static bool smem_configured = false;
+        if (!smem_configured) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                computeMacrocellGridKernel<neural::FCNNModelDeviceBatched>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(dynamic_shared_bytes)));
+            smem_configured = true;
+        }
+
+        computeMacrocellGridKernel<<<grid_size, block_size, dynamic_shared_bytes>>>(
+            output, dims, bounds, cellSize,
+            reinterpret_cast<neural::FCNNModelDeviceBatched*>(model), time
+        );
+    } else {
+        computeMacrocellGridKernel<<<grid_size, block_size>>>(
+            output, dims, bounds, cellSize,
+            reinterpret_cast<neural::FCNNModelDevice*>(model), time
+        );
+    }
     
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
@@ -368,7 +491,7 @@ void MacrocellGrid::computeGridForTime(float2* output, void* model, float time) 
 /**
  * @brief Compute all grids based on configuration
  */
-void MacrocellGrid::computeGrids(void* model) {
+void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
     if (!d_minmax || !model) {
         printf("ERROR: Grid not allocated or model is null\n");
         return;
@@ -392,7 +515,7 @@ void MacrocellGrid::computeGrids(void* model) {
             
             float2* d_slice = d_temporal_minmax + t * spatialCells;
             
-            computeGridForTime(d_slice, model, timestamp);
+            computeGridForTime(d_slice, model, useBatchedModel, timestamp);
             
             printf("  Grid %u/%u at t=%.4f complete\n", t + 1, numTemporalGrids, timestamp);
         }
@@ -405,7 +528,7 @@ void MacrocellGrid::computeGrids(void* model) {
         // SINGLE GRID MODE: Compute just the one grid
         printf("Computing macrocell grid at t=%.4f...\n", 0.0f);
         
-        computeGridForTime(d_minmax, model, 0.0f);
+        computeGridForTime(d_minmax, model, useBatchedModel, 0.0f);
         
         printf("Macrocell grid computation complete!\n");
     }
@@ -449,14 +572,15 @@ void MacrocellGrid::resetToTime(float time) {
     float t = gridIndexFloat - floorf(gridIndexFloat);
     if (lowerIdx == upperIdx) t = 0.0f;
     
-    // Debug print showing which timesteps contribute
-    printf("[MacrocellGrid] Time slider changed to t=%.4f\n", time);
+    // Debug print showing which timesteps contribute (single-line in-place update).
     if (lowerIdx == upperIdx) {
-        printf("  -> Using grid %d (t=%.4f) with 100%% contribution\n", lowerIdx, lowerTime);
+        printf("\r[MacrocellGrid] t=%.4f | grid %d (t=%.4f): 100%% contribution                               ",
+               time, lowerIdx, lowerTime);
     } else {
-        printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", lowerIdx, lowerTime, (1.0f - t) * 100.0f);
-        printf("  -> Grid %d (t=%.4f): %.1f%% contribution\n", upperIdx, upperTime, t * 100.0f);
+        printf("\r[MacrocellGrid] t=%.4f | grid %d (t=%.4f): %.1f%%, grid %d (t=%.4f): %.1f%% contribution    ",
+               time, lowerIdx, lowerTime, (1.0f - t) * 100.0f, upperIdx, upperTime, t * 100.0f);
     }
+    fflush(stdout);
     
     // Launch interpolation kernel
     dim3 block_size(8, 8, 2);
@@ -562,15 +686,20 @@ MacrocellGrid* renderer::launch::macrocell::allocate_macrocell_grid(uint3 gridDi
     return d_grid;
 }
 
-void renderer::launch::macrocell::launch_compute_macrocells(MacrocellGrid* d_grid, void* d_model, float time) {
+void renderer::launch::macrocell::launch_compute_macrocells(
+    MacrocellGrid* d_grid,
+    void* d_model,
+    bool use_batched_model,
+    float time) {
     if (!d_grid) return;
+    (void)time;
     
     // Copy grid from device to host
     MacrocellGrid h_grid;
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
     
     // Compute grids (time parameter is used internally based on temporal config)
-    h_grid.computeGrids(reinterpret_cast<neural::FCNNModelDevice*>(d_model));
+    h_grid.computeGrids(d_model, use_batched_model);
     
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
