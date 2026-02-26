@@ -114,6 +114,8 @@ __device__ __forceinline__ void calculateAttenuation(float4 &color, bool shadow_
 
 /// Number of histogram bins for divergence distribution (maps [0,1] -------- 256 bins)
 constexpr int RAY_BUDGET_HISTOGRAM_BINS = 256;
+/// Quantile-STBN: update divergence histogram every N frames to reduce overhead.
+constexpr unsigned int QUANTILE_STBN_HIST_UPDATE_PERIOD = 4u;
 
 /**
  * @brief Compute color divergence and contribute to histogram.
@@ -130,7 +132,6 @@ float rayBudgetComputeDivergence(const float4& finalColor, int ray_idx)
 {
     if (!launchParams.enableRayBudgeting ||
         !launchParams.rayBudgetDivergenceBuffer ||
-        !launchParams.rayBudgetHistogram ||
         !launchParams.accumBuffer ||
         launchParams.accumID == 0)
         return 0.0f;
@@ -144,9 +145,13 @@ float rayBudgetComputeDivergence(const float4& finalColor, int ray_idx)
     // Store per-pixel divergence
     launchParams.rayBudgetDivergenceBuffer[ray_idx] = diff;
 
-    // Contribute to histogram
-    int bin = min(__float2int_rd(diff * RAY_BUDGET_HISTOGRAM_BINS), RAY_BUDGET_HISTOGRAM_BINS - 1);
-    atomicAdd(&launchParams.rayBudgetHistogram[bin], 1u);
+    // Contribute to histogram when needed.
+    bool needsHistogram = (launchParams.rayBudgetMode != 3) ||
+        ((launchParams.frameID & (QUANTILE_STBN_HIST_UPDATE_PERIOD - 1u)) == 0u);
+    if (needsHistogram && launchParams.rayBudgetHistogram) {
+        int bin = min(__float2int_rd(diff * RAY_BUDGET_HISTOGRAM_BINS), RAY_BUDGET_HISTOGRAM_BINS - 1);
+        atomicAdd(&launchParams.rayBudgetHistogram[bin], 1u);
+    }
 
     return diff;
 }
@@ -242,7 +247,7 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
 }
 
 /**
- * @brief Hybrid mode: divergence-weighted STBN selection.
+ * @brief Variance-weighted STBN selection (mode 2).
  *
  * Same blue-noise pattern as stbnShouldRender, but the per-pixel threshold
  * is modulated by the divergence from the previous frame.  High-divergence
@@ -255,15 +260,9 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
  *
  * A small floor (2/256) guarantees every pixel has some render chance per
  * frame so no pixel is permanently starved.
- *
- * @param x         Pixel x coordinate
- * @param y         Pixel y coordinate
- * @param frameID   Current frame counter
- * @param ray_idx   Linear pixel index (for divergence buffer lookup)
- * @return true if this pixel should trace a ray this frame
  */
 __device__ __forceinline__
-bool stbnShouldRenderHybrid(int x, int y, unsigned int frameID, int ray_idx)
+bool stbnShouldRenderWeighted(int x, int y, unsigned int frameID, int ray_idx)
 {
     if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
         return true;
@@ -296,6 +295,68 @@ bool stbnShouldRenderHybrid(int x, int y, unsigned int frameID, int ray_idx)
 
     int threshold = (int)(effective * 256.0f);
     return (int)noise < threshold;
+}
+
+/**
+ * @brief Variance-Quantile STBN selection (mode 3).
+ *
+ * Classifies pixels into HIGH or LOW divergence using the percentile threshold
+ * (already computed on the host from the histogram), then applies a constant
+ * STBN threshold per class.  This preserves blue-noise structure perfectly
+ * within each class (no per-pixel continuous threshold modulation) while
+ * keeping the total render budget budget-neutral:
+ *
+ *   E[M] = q * p_H + (1 - q) * p_L = f
+ *
+ * where q = high-divergence fraction, f = base render fraction.
+ * p_H and p_L are precomputed on the host each histogram update frame.
+ *
+ * Band optimization: only pixels with noise in [p_L, p_H) are ambiguous and
+ * need to read the divergence buffer.  Pixels outside this band have their
+ * outcome determined by the noise value alone, skipping the global memory
+ * read entirely.  The mask output is bit-for-bit identical to the full
+ * two-rate evaluation.
+ */
+__device__ __forceinline__
+bool stbnShouldRenderQuantile(int x, int y, unsigned int frameID, int ray_idx)
+{
+    if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
+        return true;
+
+    int numTex = launchParams.stbnTextureCount;
+    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
+    int tex_idx = (tile_hash + frameID) % numTex;
+    int local_x = x & 127;
+    int local_y = y & 127;
+    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
+            + local_y *  STBN_SPATIAL_RES
+            + local_x;
+
+    unsigned char noise = launchParams.stbnData[idx];
+    float u = (float)noise * (1.0f / 256.0f);
+
+    // Fall back to plain STBN when adaptivity is off or divergence unavailable.
+    if (launchParams.stbnAdaptivity <= 1e-6f ||
+        !launchParams.rayBudgetDivergenceBuffer ||
+        launchParams.accumID < 2) {
+        return u < launchParams.stbnRenderFraction;
+    }
+
+    float rL = launchParams.stbnRateLow;
+    float rH = launchParams.stbnRateHigh;
+
+    // Fast path: noise below the low rate → renders under BOTH classes.
+    // No divergence read needed.
+    if (u < rL) return true;
+
+    // Fast path: noise at or above the high rate → skips under BOTH classes.
+    // No divergence read needed.
+    if (u >= rH) return false;
+
+    // Ambiguous band [rL, rH): outcome depends on divergence class.
+    // High-divergence → render (u < rH), low-divergence → skip (u >= rL).
+    float divergence = launchParams.rayBudgetDivergenceBuffer[ray_idx];
+    return (divergence >= launchParams.rayBudgetDivergenceThreshold);
 }
 
 /**
@@ -355,7 +416,7 @@ float4 stbnGetDisplayColor(int ray_idx)
 }
 
 //=============================================================================
-// Temporal Reprojection Helpers (STBN / Hybrid modes)
+// Temporal Reprojection Helpers (STBN-based modes)
 //=============================================================================
 
 /**
@@ -437,7 +498,7 @@ float4 bilinearSampleF4(const float4* buffer, float cx, float cy, int width, int
 }
 
 /**
- * @brief Gather a reprojected color for a skipped pixel (STBN / Hybrid modes).
+ * @brief Gather a reprojected color for a skipped pixel (STBN-based modes).
  *
  * Uses the stored world-space hit position to compute a motion vector
  * (where the old content moved on screen) and fetches from the

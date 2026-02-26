@@ -298,7 +298,7 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     if (launchParams.enableRayBudgeting && !launchParams.forceFullFrame)
     {
         if (launchParams.rayBudgetMode == 1) {
-            // STBN mode: active from frame 0 (no baseline needed)
+            // STBN Thresholding: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
                 // Display reprojected or last known color from shared accumBuffer
                 if (launchParams.accumBuffer) {
@@ -310,8 +310,19 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 return;
             }
         } else if (launchParams.rayBudgetMode == 2) {
-            // Hybrid mode: divergence-weighted STBN, active from frame 0
-            if (!stbnShouldRenderHybrid(x, y, launchParams.frameID, pixel_idx)) {
+            // Variance-weighted STBN: active from frame 0
+            if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, pixel_idx)) {
+                if (launchParams.accumBuffer) {
+                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                        : stbnGetDisplayColor(pixel_idx);
+                    set_pixel(framebuffer, x, y, width, display);
+                }
+                return;
+            }
+        } else if (launchParams.rayBudgetMode == 3) {
+            // Variance-Quantile STBN: active from frame 0
+            if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, pixel_idx)) {
                 if (launchParams.accumBuffer) {
                     float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
                         ? reprojGatherColor(x, y, pixel_idx, width, height)
@@ -321,7 +332,7 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 return;
             }
         } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
-            // Histogram/percentile mode: needs baseline frame (accumID > 0)
+            // Variance Thresholding mode: needs baseline frame (accumID > 0)
             unsigned char skip = launchParams.rayBudgetBuffer[pixel_idx];
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[pixel_idx] = skip - 1;
@@ -428,15 +439,23 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
         && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // STBN mode: accumulate into shared accumBuffer and display running mean
+        // STBN Thresholding: accumulate into shared accumBuffer and display running mean
         stbnAccumulate(pixel_idx, finalColor);
         finalColor = stbnGetDisplayColor(pixel_idx);
     }
-    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+    else if (launchParams.enableRayBudgeting &&
+             (launchParams.rayBudgetMode == 2 || launchParams.rayBudgetMode == 3)
              && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // Hybrid mode: compute divergence for next frame, then STBN-style accumulation
-        rayBudgetComputeDivergence(finalColor, pixel_idx);
+        // Weighted/Quantile STBN: compute divergence for next frame, then STBN-style accumulation.
+        // Quantile mode updates divergence sparsely and reuses it between update frames.
+        bool updateDivergence =
+            (launchParams.rayBudgetMode != 3) ||
+            (launchParams.stbnAdaptivity > 1e-6f &&
+             ((launchParams.frameID & (QUANTILE_STBN_HIST_UPDATE_PERIOD - 1u)) == 0u));
+        if (updateDivergence) {
+            rayBudgetComputeDivergence(finalColor, pixel_idx);
+        }
         stbnAccumulate(pixel_idx, finalColor);
         finalColor = stbnGetDisplayColor(pixel_idx);
     }

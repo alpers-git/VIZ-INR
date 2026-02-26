@@ -223,20 +223,23 @@ void Viewer::AddArguments()
         .nargs(argparse::nargs_pattern::any)
         .default_value(std::vector<std::string>{})
         .help("Enable ray budgeting. Usage:\n"
-              "  -rbgt                            histogram mode, defaults (percentile=0.2, max_skip=5)\n"
-              "  -rbgt histogram [p] [s]          histogram mode, optional percentile & max_skip\n"
-              "  -rbgt stbn [fraction]             STBN blue-noise mode, optional render fraction (default 0.5)\n"
-              "  -rbgt hybrid [frac] [adaptivity]  divergence-weighted STBN (default frac=0.5, adapt=0.5)\n"
-              "  -rbgt [p] [s]                    legacy: histogram mode with percentile & max_skip");
+              "  -rbgt                            var-thre mode, defaults (percentile=0.2, max_skip=5)\n"
+              "  -rbgt var-thre [p] [s]           variance thresholding, optional percentile & max_skip\n"
+              "  -rbgt stbn-thre [fraction]       STBN thresholding, optional render fraction (default 0.5)\n"
+              "  -rbgt var-stbn [frac] [adapt]    variance-weighted STBN (default frac=0.5, adapt=0.5)\n"
+              "  -rbgt quant-stbn [f] [a]         variance-quantile STBN (default f=0.5,a=0.5)\n"
+              "  -rbgt [p] [s]                    legacy: var-thre mode with percentile & max_skip");
     program->add_argument("--no-reproj")
         .default_value(false)
         .implicit_value(true)
-        .help("Disable temporal reprojection for STBN/hybrid modes");
+        .help("Disable temporal reprojection for STBN-based modes");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
         .scan<'u', unsigned int>()
         .help("Number of frames to render (offline mode only)");
+    program->add_argument("--snapshot")
+        .help("Path to save a snapshot of the first rendered frame (offline mode only)");
 #endif
 }
 
@@ -560,29 +563,30 @@ void Viewer::Run()
 
         // Detect mode keyword in first token (if present)
         std::string firstToken = rayBudgetArgs.size() > 0 ? rayBudgetArgs[0] : "";
-        bool isSTBN = (firstToken == "stbn");
-        bool isHybrid = (firstToken == "hybrid");
-        bool isHistogramKeyword = (firstToken == "histogram");
-        int paramOffset = (isSTBN || isHybrid || isHistogramKeyword) ? 1 : 0;  // skip keyword
+        bool isSTBN = (firstToken == "stbn-thre");
+        bool isHybrid = (firstToken == "var-stbn");
+        bool isHybridR = (firstToken == "quant-stbn");
+        bool isHistogramKeyword = (firstToken == "var-thre");
+        int paramOffset = (isSTBN || isHybrid || isHybridR || isHistogramKeyword) ? 1 : 0;  // skip keyword
 
-        if (isSTBN || isHybrid) {
-            int mode = isHybrid ? 2 : 1;
+        if (isSTBN || isHybrid || isHybridR) {
+            int mode = isHybridR ? 3 : (isHybrid ? 2 : 1);
             renderer->setRayBudgetMode(mode);
             float stbnFrac = (rayBudgetArgs.size() > (size_t)paramOffset)
                 ? std::stof(rayBudgetArgs[paramOffset]) : 0.5f;
             renderer->setSTBNRenderFraction(stbnFrac);
-            if (isHybrid) {
+            if (isHybrid || isHybridR) {
                 float adapt = (rayBudgetArgs.size() > (size_t)(paramOffset + 1))
                     ? std::stof(rayBudgetArgs[paramOffset + 1]) : 0.5f;
                 renderer->setSTBNAdaptivity(adapt);
             }
             if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
-                std::cerr << "Warning: failed to load STBN textures, falling back to histogram mode" << std::endl;
+                std::cerr << "Warning: failed to load STBN textures, falling back to var-thre mode" << std::endl;
                 renderer->setRayBudgetMode(0);
             } else {
-                const char* modeName = isHybrid ? "hybrid" : "STBN";
+                const char* modeName = isHybridR ? "quant-stbn" : (isHybrid ? "var-stbn" : "stbn-thre");
                 std::cout << "Ray budgeting enabled: " << modeName << " mode, fraction = " << stbnFrac;
-                if (isHybrid) std::cout << ", adaptivity = " << renderer->getSTBNAdaptivity();
+                if (isHybrid || isHybridR) std::cout << ", adaptivity = " << renderer->getSTBNAdaptivity();
                 std::cout << std::endl;
             }
         } else {
@@ -594,12 +598,12 @@ void Viewer::Run()
                 ? (unsigned int)std::stoi(rayBudgetArgs[paramOffset + 1]) : 5u;
             renderer->setRayBudgetDivergencePercentile(rbPercentile);
             renderer->setRayBudgetMaxSkipFrames(rbMaxSkip);
-            std::cout << "Ray budgeting enabled: histogram mode, percentile = " << rbPercentile
+            std::cout << "Ray budgeting enabled: var-thre mode, percentile = " << rbPercentile
                       << ", max skip = " << rbMaxSkip << std::endl;
         }
     }
 
-    // Temporal reprojection toggle (applies to STBN/hybrid modes)
+    // Temporal reprojection toggle (applies to STBN-based modes)
     if (program->get<bool>("--no-reproj")) {
         renderer->setEnableReprojection(false);
         std::cout << "Temporal reprojection disabled" << std::endl;
@@ -622,34 +626,30 @@ void Viewer::Run()
     
     // Warm-up render (first frame often slower due to initialization)
     renderer->render();
+    renderer->resetAccumulation(); // Clear any cached data to ensure fair timing
     std::cout << "Warm-up frame complete." << std::endl;
     
-    // Timing for frame rate calculation
-    auto startTime = std::chrono::high_resolution_clock::now();
     
     for (unsigned int frame = 0; frame < numFrames; ++frame)
     {
         renderer->render();
         if ((frame + 1) % 10 == 0 || frame == 0)
         {
-            printf("Rendered frame %u / %u\n", frame + 1, numFrames);
+            printf("\rRendered frame %u / %u\n", frame + 1, numFrames);
         }
     }
-    
-    auto endTime = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-    float avgFrameTime = duration.count() / (float)numFrames;
-    float avgFPS = 1000.0f / avgFrameTime;
-    
+    const float avgFrameTime = renderer->getAvgFrameTime();
+    const float avgFPS = 1000.0f / avgFrameTime;
     std::cout << "\n=== Offline Rendering Complete ===" << std::endl;
     std::cout << "Total frames: " << numFrames << std::endl;
-    std::cout << "Total time: " << duration.count() << " ms" << std::endl;
     std::cout << "Average frame time: " << avgFrameTime << " ms" << std::endl;
     std::cout << "Average FPS: " << avgFPS << std::endl;
     std::cout << "===================================" << std::endl;
     
-    TakeSnapshot("frame.png");
-    std::cout << "Final frame saved to frame.png" << std::endl;
+    std::string snapshotPath = program->get<std::string>("--snapshot");
+    if (!snapshotPath.empty()) {
+        TakeSnapshot(snapshotPath);
+    }
 #else
     while (!glfw->windowShouldClose())
     {
@@ -1229,12 +1229,17 @@ void Viewer::DrawGUI()
         {
             ImGui::Indent();
 
-            // Mode selection: Histogram (0), STBN (1), or Hybrid (2)
+            // Mode selection: Variance Thresholding (0), STBN Thresholding (1), Variance-weighted STBN (2), Variance-Quantile STBN (3)
             static int rbMode = renderer->getRayBudgetMode();
-            const char* modeLabels[] = { "Histogram-percentile", "STBN (Blue Noise)", "Hybrid (Div-weighted STBN)" };
-            if (ImGui::Combo("Budget Mode", &rbMode, modeLabels, 3))
+            const char* modeLabels[] = {
+                "Variance Thresholding",
+                "STBN Thresholding",
+                "Variance-weighted STBN",
+                "Variance-Quantile STBN"
+            };
+            if (ImGui::Combo("Budget Mode", &rbMode, modeLabels, 4))
             {
-                if ((rbMode == 1 || rbMode == 2) && !renderer->areSTBNTexturesLoaded()) {
+                if ((rbMode == 1 || rbMode == 2 || rbMode == 3) && !renderer->areSTBNTexturesLoaded()) {
                     // Auto-load STBN textures on first switch
                     if (!renderer->loadSTBNTextures(std::string(RENDERER_SOURCE_DIR) + "/assets/stbn_tex")) {
                         rbMode = 0;  // fallback
@@ -1265,23 +1270,37 @@ void Viewer::DrawGUI()
                     renderer->setSTBNRenderFraction(stbnFraction);
                 }
                 ImGui::SetItemTooltip("Fraction of pixels rendered per frame via blue-noise scheduling");
-            } else {
-                // Hybrid mode controls
+            } else if (rbMode == 2) {
+                // Variance-weighted STBN controls
                 static float stbnFraction = renderer->getSTBNRenderFraction();
                 if (ImGui::SliderFloat("Base Fraction", &stbnFraction, 0.01f, 1.0f, "%.2f"))
                 {
                     renderer->setSTBNRenderFraction(stbnFraction);
                 }
-                ImGui::SetItemTooltip("Base render fraction (modulated by divergence)");
+                ImGui::SetItemTooltip("Base render fraction (modulated continuously by divergence)");
                 static float adaptivity = renderer->getSTBNAdaptivity();
                 if (ImGui::SliderFloat("Adaptivity", &adaptivity, 0.0f, 1.0f, "%.2f"))
                 {
                     renderer->setSTBNAdaptivity(adaptivity);
                 }
                 ImGui::SetItemTooltip("0 = pure STBN (uniform), 1 = fully divergence-weighted");
+            } else {
+                // Variance-Quantile STBN controls
+                static float stbnFractionQ = renderer->getSTBNRenderFraction();
+                if (ImGui::SliderFloat("Base Fraction", &stbnFractionQ, 0.01f, 1.0f, "%.2f"))
+                {
+                    renderer->setSTBNRenderFraction(stbnFractionQ);
+                }
+                ImGui::SetItemTooltip("Base render fraction; two-rate quantile gating keeps budget neutral");
+                static float adaptivityQ = renderer->getSTBNAdaptivity();
+                if (ImGui::SliderFloat("Adaptivity", &adaptivityQ, 0.0f, 1.0f, "%.2f"))
+                {
+                    renderer->setSTBNAdaptivity(adaptivityQ);
+                }
+                ImGui::SetItemTooltip("0 = pure STBN, 1 = stronger quantile-gated budget adaptation");
             }
 
-            // Temporal reprojection checkbox (only relevant for STBN/Hybrid modes)
+            // Temporal reprojection checkbox (only relevant for STBN-based modes)
             if (rbMode >= 1) {
                 static bool reproj = renderer->isReprojectionEnabled();
                 if (ImGui::Checkbox("Temporal Reprojection", &reproj))

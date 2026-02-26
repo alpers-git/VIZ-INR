@@ -68,9 +68,10 @@ struct LaunchParameters {
     unsigned char* rayBudgetBuffer;     // Per-pixel skip countdown (0 = render this frame, >0 = skip)
     bool enableRayBudgeting;            // Master toggle for ray budgeting
     bool forceFullFrame;                // Force ALL pixels to render next frame (scene change, not camera)
-    int rayBudgetMode;                  // 0 = histogram/percentile, 1 = STBN (spatiotemporal blue noise)
+    int rayBudgetMode;                  // 0 = var-thre, 1 = stbn-thre, 2 = var-stbn, 3 = quant-stbn
     float* rayBudgetDivergenceBuffer;   // Per-pixel color divergence from accum buffer
     unsigned int* rayBudgetHistogram;   // 256-bin divergence histogram (device)
+    float* rayBudgetDivergenceCDF;      // 256-bin divergence CDF (device, [0,1] rank lookup)
     float rayBudgetDivergenceThreshold; // Percentile threshold (computed by CPU from histogram)
     float rayBudgetDivergencePercentile;// Fraction of pixels to re-render (0-1, e.g. 0.2 = top 20% divergent)
     unsigned int rayBudgetMaxSkipFrames;// Maximum frames a pixel can be skipped (UI-adjustable)
@@ -82,10 +83,12 @@ struct LaunchParameters {
     int stbnTextureCount;               // Number of temporal textures (16)
     int* stbnSampleCount;               // Per-pixel sample count (device)
     float stbnRenderFraction;           // Fraction of pixels to render per frame (0-1, e.g. 0.5)
-    float stbnAdaptivity;               // Hybrid mode: 0 = pure STBN, 1 = fully divergence-weighted
+    float stbnAdaptivity;               // Adaptivity strength (used by var-stbn and quant-stbn modes)
+    float stbnRateHigh;                 // Two-rate STBN: render probability for high-divergence pixels (precomputed)
+    float stbnRateLow;                  // Two-rate STBN: render probability for low-divergence pixels (precomputed)
     // NOTE: STBN reuses accumBuffer for pixel color storage (no separate buffer).
 
-    // Temporal reprojection (reduces ghosting when camera moves in STBN/hybrid modes)
+    // Temporal reprojection (reduces ghosting when camera moves in STBN-based modes)
     float4* reprojWorldPos;              // Per-pixel world-space hit position (xyz=pos, w=1 valid/0 miss)
     Camera* prevCamera;                  // Previous frame's camera (device pointer)
     bool enableReprojection;             // Toggle temporal reprojection

@@ -55,7 +55,7 @@ __global__ void wf_init_rays_kernel(
     if (launchParams.enableRayBudgeting && !launchParams.forceFullFrame)
     {
         if (launchParams.rayBudgetMode == 1) {
-            // STBN mode: active from frame 0 (no baseline needed)
+            // STBN Thresholding: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
                 TraversalState state;
                 state.budget_skipped = true;
@@ -63,15 +63,23 @@ __global__ void wf_init_rays_kernel(
                 return;
             }
         } else if (launchParams.rayBudgetMode == 2) {
-            // Hybrid mode: divergence-weighted STBN, active from frame 0
-            if (!stbnShouldRenderHybrid(x, y, launchParams.frameID, ray_idx)) {
+            // Variance-weighted STBN: active from frame 0
+            if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx)) {
+                TraversalState state;
+                state.budget_skipped = true;
+                ray_states[ray_idx] = state;
+                return;
+            }
+        } else if (launchParams.rayBudgetMode == 3) {
+            // Variance-Quantile STBN: active from frame 0
+            if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx)) {
                 TraversalState state;
                 state.budget_skipped = true;
                 ray_states[ray_idx] = state;
                 return;
             }
         } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
-            // Histogram/percentile mode: needs baseline frame (accumID > 0)
+            // Variance Thresholding mode: needs baseline frame (accumID > 0)
             unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
@@ -405,7 +413,7 @@ __global__ void unified_finalize_kernel(
     if (state.budget_skipped) {
         if (launchParams.accumBuffer) {
             if (launchParams.rayBudgetMode >= 1) {
-                // STBN / Hybrid mode: use reprojection if enabled, else display running average
+                // STBN-based mode: use reprojection if enabled, else display running average
                 float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
                     ? reprojGatherColor(x, y, ray_idx, width, height)
                     : stbnGetDisplayColor(ray_idx);
@@ -495,16 +503,22 @@ __global__ void unified_finalize_kernel(
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1
         && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // STBN mode: accumulate into shared accumBuffer and display running mean
+        // STBN Thresholding: accumulate into shared accumBuffer and display running mean
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
-    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+    else if (launchParams.enableRayBudgeting &&
+             (launchParams.rayBudgetMode == 2 || launchParams.rayBudgetMode == 3)
              && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // Hybrid mode: compute divergence (for next frame's adaptive selection)
-        // then do STBN-style accumulation
-        rayBudgetComputeDivergence(finalColor, ray_idx);
+        // Weighted/Quantile STBN: divergence for next frame + STBN-style accumulation
+        bool updateDivergence =
+            (launchParams.rayBudgetMode != 3) ||
+            (launchParams.stbnAdaptivity > 1e-6f &&
+             ((launchParams.frameID & (QUANTILE_STBN_HIST_UPDATE_PERIOD - 1u)) == 0u));
+        if (updateDivergence) {
+            rayBudgetComputeDivergence(finalColor, ray_idx);
+        }
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
@@ -912,11 +926,18 @@ __global__ void wf_shadow_finalize_kernel(
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
-    else if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 2
+    else if (launchParams.enableRayBudgeting &&
+             (launchParams.rayBudgetMode == 2 || launchParams.rayBudgetMode == 3)
              && launchParams.accumBuffer && launchParams.stbnSampleCount)
     {
-        // Hybrid mode: divergence + STBN accumulation
-        rayBudgetComputeDivergence(finalColor, ray_idx);
+        // Weighted/Quantile STBN: divergence + STBN accumulation
+        bool updateDivergence =
+            (launchParams.rayBudgetMode != 3) ||
+            (launchParams.stbnAdaptivity > 1e-6f &&
+             ((launchParams.frameID & (QUANTILE_STBN_HIST_UPDATE_PERIOD - 1u)) == 0u));
+        if (updateDivergence) {
+            rayBudgetComputeDivergence(finalColor, ray_idx);
+        }
         stbnAccumulate(ray_idx, finalColor);
         finalColor = stbnGetDisplayColor(ray_idx);
     }
