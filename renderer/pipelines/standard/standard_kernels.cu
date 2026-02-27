@@ -181,6 +181,11 @@ __device__ void delta_tracking_impl(
                 fminf(current_minmax.x, scalar),
                 fmaxf(current_minmax.y, scalar)
             );
+            if (grid.d_ev) {
+                constexpr float EV_ALPHA = 0.1f;
+                float old_ev = grid.d_ev[cell_linear_idx];
+                grid.d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+            }
 
             const float4 sample_color = applyTransferFunction(scalar);
             const float collision_test = randf(seed);
@@ -258,12 +263,28 @@ __device__ void visualize_macrocells(const Ray &ray, float dt, float2 range,
     const int dims_y = (int)dims.y;
     const int dims_z = (int)dims.z;
 
+    const float hThresh = launchParams.macrocellHomogeneityThreshold;
+    const float falloff = launchParams.homogeneityStochasticFalloff;
+
     auto process_cell = [&](int3 cellIdx, float, float) -> bool {
         if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
             cellIdx.y < 0 || cellIdx.y >= dims_y ||
             cellIdx.z < 0 || cellIdx.z >= dims_z)
             return true;
-        float4 c = make_float4(1.0f, 1.0f, 1.0f, grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z));
+        float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
+        float4 c;
+        if (hThresh > 0.0f) {
+            float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
+            float range = mm.y - mm.x;
+            if (range < hThresh)
+                c = make_float4(1.0f, 0.0f, 0.0f, majorant);       // hard skip: red
+            else if (falloff > 0.0f && range < hThresh + falloff)
+                c = make_float4(1.0f, 0.5f, 0.0f, majorant);       // stochastic zone: orange
+            else
+                c = make_float4(1.0f, 1.0f, 1.0f, majorant);       // full INR: white
+        } else {
+            c = make_float4(1.0f, 1.0f, 1.0f, majorant);
+        }
         payload.color = over(payload.color, c);
         payload.hit   = true;
         return true;

@@ -14,7 +14,8 @@ struct MacrocellGrid;
 
 // Forward declaration of kernel (defined in accel/macrocell_grid.cu)
 template<typename INRModel>
-__global__ void computeMacrocellGridKernel(float2* d_output, uint3 dims, AABox<float3> bounds, 
+__global__ void computeMacrocellGridKernel(float2* d_output, float* d_ev_output,
+                                            uint3 dims, AABox<float3> bounds,
                                             float3 cellSize, INRModel* model, float time);
 
 /**
@@ -32,11 +33,12 @@ struct MacrocellGrid {
     // CORE GRID DATA (always used)
     //=========================================================================
     float2* d_minmax;                    // Current working grid [dims.x * dims.y * dims.z]
+    float*  d_ev;                        // Per-cell expected value [dims.x * dims.y * dims.z], refined at runtime
     cudaTextureObject_t d_majorants_texture; // 3D texture for majorant lookups
     uint3 dims;                          // Spatial grid dimensions (X, Y, Z)
     AABox<float3> bounds;                // World-space bounding box
     float3 cellSize;                     // Size of each macrocell in world space
-    
+
     //=========================================================================
     // TEMPORAL GRID DATA (only used when numTemporalGrids > 1)
     //=========================================================================
@@ -45,10 +47,11 @@ struct MacrocellGrid {
     float2 temporalRange;                // Time range [min, max] for temporal grids
     float currentTime;                   // Current time the working grid is set to
     
-    MacrocellGrid() 
-        : d_minmax(nullptr), 
+    MacrocellGrid()
+        : d_minmax(nullptr),
+          d_ev(nullptr),
           d_majorants_texture(0),
-          dims({0, 0, 0}), 
+          dims({0, 0, 0}),
           bounds({make_float3(0,0,0), make_float3(0,0,0)}),
           cellSize(make_float3(0,0,0)),
           d_temporal_minmax(nullptr),
@@ -91,7 +94,26 @@ struct MacrocellGrid {
         
         return d_minmax[getIndex(x, y, z)];
     }
-    
+
+    /**
+     * @brief Get expected value for a macrocell (precomputed, refined at runtime via EMA).
+     *
+     * Falls back to (min+max)/2 if d_ev is not available.
+     */
+    __device__ inline float getExpectedValue(int x, int y, int z) const {
+        if (d_ev == nullptr) {
+            float2 mm = getMinMax(x, y, z);
+            return (mm.x + mm.y) * 0.5f;
+        }
+        if (x < 0 || x >= (int)dims.x ||
+            y < 0 || y >= (int)dims.y ||
+            z < 0 || z >= (int)dims.z) {
+            return 0.0f;
+        }
+        return d_ev[getIndex(x, y, z)];
+    }
+
+
     /**
      * @brief Get cell containing a world-space point
      */
@@ -166,7 +188,7 @@ struct MacrocellGrid {
      * @param useBatchedModel True when model points to FCNNModelDeviceBatched
      * @param time Time value for model evaluation
      */
-    __host__ void computeGridForTime(float2* output, void* model, bool useBatchedModel, float time=0.0f);
+    __host__ void computeGridForTime(float2* output, float* evOutput, void* model, bool useBatchedModel, float time=0.0f);
     
     /**
      * @brief Compute all grids based on configuration

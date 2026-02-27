@@ -234,7 +234,7 @@ void wf_traverse_kernel(
     if (!isnan(state.sample)) {
         float scalar = state.sample;
 
-        // Update macrocell min/max statistics
+        // Update macrocell min/max statistics and expected value
         if (grid_ptr->d_minmax) {
             int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
             float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
@@ -242,6 +242,11 @@ void wf_traverse_kernel(
                 fminf(current_minmax.x, scalar),
                 fmaxf(current_minmax.y, scalar)
             );
+            if (grid_ptr->d_ev) {
+                constexpr float EV_ALPHA = 0.1f;
+                float old_ev = grid_ptr->d_ev[cell_linear_idx];
+                grid_ptr->d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+            }
         }
 
         // Apply transfer function for collision test
@@ -320,16 +325,24 @@ void wf_traverse_kernel(
                 float hThresh = launchParams.macrocellHomogeneityThreshold;
                 if (hThresh > 0.0f) {
                     float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
-                    if (mm.y - mm.x < hThresh) {
-                        float scalar = (mm.x + mm.y) * 0.5f;
+                    float range = mm.y - mm.x;
+                    float falloff = launchParams.homogeneityStochasticFalloff;
+                    bool skip = (range < hThresh);
+                    if (!skip && falloff > 0.0f && range < hThresh + falloff) {
+                        float p = (range - hThresh) / falloff;  // 0..1, higher = wider range
+                        skip = (randf(seed) > p);               // skip with decreasing probability
+                    }
+                    if (skip) {
+                        float scalar = launchParams.useExpectedValue
+                            ? grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z)
+                            : (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
                         if (randf(seed) < color.w * inv_majorant) {
-                            // Hit -------------------------------------- store sample and terminate ray
                             state.sample = scalar;
                             state.active = false;
                             return dda::TraverseAction::STOP;
                         }
-                        continue;  // Null collision -------------------------------------- stay in delta tracking loop
+                        continue;
                     }
                 }
             }

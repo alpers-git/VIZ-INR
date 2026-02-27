@@ -1315,7 +1315,8 @@ void Viewer::DrawGUI()
 
         // Macrocell homogeneity culling - show for wavefront trackers
         if (renderer->getStrategy() == RenderStrategy::WAVEFRONT_TRACKER ||
-            renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER)
+            renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+            renderer->getStrategy() == RenderStrategy::MAJORANT_VISUALIZER)
         {
             float hThresh = renderer->getMacrocellHomogeneityThreshold();
             if (ImGui::SliderFloat("Homogeneity Cull", &hThresh, 0.0f, 0.1f, "%.7f")) {
@@ -1327,6 +1328,20 @@ void Viewer::DrawGUI()
                 renderer->setMacrocellHomogeneityThreshold(0.0f);
                 renderer->forceFullFrameRender();
             }
+            bool useEV = renderer->getUseExpectedValue();
+            if (ImGui::Checkbox("Expected Value", &useEV)) {
+                renderer->setUseExpectedValue(useEV);
+                renderer->forceFullFrameRender();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Use E[scalar] (precomputed + runtime-refined) instead of (min+max)/2");
+            float falloff = renderer->getHomogeneityStochasticFalloff();
+            if (ImGui::SliderFloat("Stochastic Falloff", &falloff, 0.0f, 0.5f, "%.4f")) {
+                renderer->setHomogeneityStochasticFalloff(falloff);
+                renderer->forceFullFrameRender();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Soft falloff beyond threshold: probabilistically skip INR for cells in [thresh, thresh+falloff]");
         }
         ImGui::SeparatorText("General Settings");
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))
@@ -1536,33 +1551,38 @@ void Viewer::DrawGUI()
                     ImGui::Separator();
 
                     unsigned int T = stats.numTemporalGrids > 0 ? stats.numTemporalGrids : 1;
-                    ImGui::Text("Grid Size: %u x %u x %u x %u",
+                    ImGui::Text("Grid: %u x %u x %u x %u",
                                 stats.macrocellDims.x, stats.macrocellDims.y,
                                 stats.macrocellDims.z, T);
 
-                    size_t gridCells = (size_t)stats.macrocellDims.x * stats.macrocellDims.y * stats.macrocellDims.z;
-
-                    ImGui::Text("Majorants: %u x %u x %u x %zu = %s",
-                                stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
-                                sizeof(float), formatBytes(stats.macrocellMajorantBytes).c_str());
+                    ImGui::Text("MinMax (working): %s", formatBytes(stats.macrocellMinMaxBytes).c_str());
+                    ImGui::Text("Expected Value:   %s", formatBytes(stats.macrocellEvBytes).c_str());
+                    ImGui::Text("Majorants (3D tex): %s", formatBytes(stats.macrocellMajorantBytes).c_str());
 
                     if (stats.numTemporalGrids > 1)
                     {
-                        ImGui::Text("Macrocells: %u x %u x %u x %u x %zu = %s",
-                                    stats.macrocellDims.x, stats.macrocellDims.y,
-                                    stats.macrocellDims.z, stats.numTemporalGrids,
-                                    sizeof(float2), formatBytes(stats.macrocellTemporalBytes).c_str());
-                    }
-                    else
-                    {
-                        ImGui::Text("Macrocells: %u x %u x %u x %zu = %s",
-                                    stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
-                                    sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
+                        ImGui::Text("Temporal (%u slices): %s",
+                                    stats.numTemporalGrids,
+                                    formatBytes(stats.macrocellTemporalBytes).c_str());
                     }
 
-                    ImGui::Text("Interp. Macrocell Grid: %u x %u x %u x %zu = %s",
-                                stats.macrocellDims.x, stats.macrocellDims.y, stats.macrocellDims.z,
-                                sizeof(float2), formatBytes(stats.macrocellMinMaxBytes).c_str());
+                    ImGui::EndTabItem();
+                }
+            }
+
+            // Voxel Cache Tab
+            if (stats.cacheStrategy > 0 && stats.cacheBytes > 0)
+            {
+                if (ImGui::BeginTabItem("Voxel Cache"))
+                {
+                    ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Total: %s",
+                                       formatBytes(stats.cacheBytes).c_str());
+                    ImGui::Separator();
+
+                    const char* cacheNames[] = {"None", "Lazy", "Temporal", "Accumulation", "ReSTIR"};
+                    int idx = stats.cacheStrategy < 5 ? stats.cacheStrategy : 0;
+                    ImGui::Text("Strategy: %s", cacheNames[idx]);
+                    ImGui::Text("Dims: %u x %u x %u", stats.cacheDims.x, stats.cacheDims.y, stats.cacheDims.z);
 
                     ImGui::EndTabItem();
                 }

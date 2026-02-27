@@ -28,38 +28,43 @@ struct MemoryStats {
     int inrHiddenLayerCount = 0;       // Number of hidden layers
     int inrHiddenLayerSize = 0;        // Hidden layer dimension
     size_t inrModelBytes = 0;          // Total INR model memory (weights, biases, etc.)
-    
+
     // Macrocell Grid
     uint3 macrocellDims = {0, 0, 0};   // Grid dimensions
     unsigned int numTemporalGrids = 0; // Number of temporal grids
-    size_t macrocellMinMaxBytes = 0;   // Current working grid memory (interpolated)
-    size_t macrocellTemporalBytes = 0; // All temporal grids memory
+    size_t macrocellMinMaxBytes = 0;   // Current working grid memory (float2 per cell)
+    size_t macrocellEvBytes = 0;       // Expected value grid (float per cell)
+    size_t macrocellTemporalBytes = 0; // All temporal grids memory (float2 * numGrids)
     size_t macrocellMajorantBytes = 0; // 3D texture for majorants
-    
+
+    // Voxel Cache
+    int cacheStrategy = 0;             // 0=none, 1=lazy, 2=temporal, 3=accum, 4=restir
+    uint3 cacheDims = {0, 0, 0};       // Cache grid dimensions
+    size_t cacheBytes = 0;             // Total cache memory (array + struct)
+
     // Framebuffers
     size_t renderFramebufferBytes = 0;   // Internal render framebuffer
     size_t displayFramebufferBytes = 0;  // Display framebuffer
     size_t accumulationBufferBytes = 0;  // Monte Carlo accumulation buffer
-    
+
     // Wavefront Buffers (for wavefront tracking)
     size_t wavefrontBuffersBytes = 0;
-    
+
     // Totals by category
     size_t getINRTotalBytes() const { return inrModelBytes; }
-    size_t getMacrocellTotalBytes() const { 
-        return macrocellMinMaxBytes + macrocellTemporalBytes + macrocellMajorantBytes; 
+    size_t getMacrocellTotalBytes() const {
+        return macrocellMinMaxBytes + macrocellEvBytes + macrocellTemporalBytes + macrocellMajorantBytes;
     }
-    size_t getFramebufferTotalBytes() const { 
-        return renderFramebufferBytes + displayFramebufferBytes + accumulationBufferBytes + wavefrontBuffersBytes; 
+    size_t getFramebufferTotalBytes() const {
+        return renderFramebufferBytes + displayFramebufferBytes + accumulationBufferBytes + wavefrontBuffersBytes;
     }
-    
+
     // Total
     size_t getTotalBytes() const {
-        return inrModelBytes + macrocellMinMaxBytes + macrocellTemporalBytes + 
-               macrocellMajorantBytes + renderFramebufferBytes + 
-               displayFramebufferBytes + accumulationBufferBytes + wavefrontBuffersBytes;
+        return getINRTotalBytes() + getMacrocellTotalBytes() + cacheBytes +
+               getFramebufferTotalBytes();
     }
-    
+
     float getTotalMB() const { return getTotalBytes() / (1024.0f * 1024.0f); }
 };
 
@@ -266,6 +271,10 @@ public:
     // Macrocell homogeneity culling (0 = disabled, skip INR when cell range < threshold)
     void setMacrocellHomogeneityThreshold(float threshold);
     float getMacrocellHomogeneityThreshold() const;
+    void setUseExpectedValue(bool enabled);
+    bool getUseExpectedValue() const;
+    void setHomogeneityStochasticFalloff(float falloff);
+    float getHomogeneityStochasticFalloff() const;
 
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)

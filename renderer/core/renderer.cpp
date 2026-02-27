@@ -246,6 +246,8 @@ struct Renderer::Impl {
         launchParams.reservoirRefreshProbability = 0.1f;
         launchParams.reservoirMaxM = 32.0f;
         launchParams.macrocellHomogeneityThreshold = 0.0f;  // Disabled by default
+        launchParams.useExpectedValue = false;
+        launchParams.homogeneityStochasticFalloff = 0.0f;
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
         
         // Initialize point light parameters
@@ -1611,20 +1613,54 @@ MemoryStats Renderer::getMemoryStats() const {
     // Macrocell Grid
     stats.macrocellDims = pimpl_->macrocellGridDims;
     stats.numTemporalGrids = pimpl_->numTemporalGrids;
-    
-    size_t gridCells = static_cast<size_t>(pimpl_->macrocellGridDims.x) * 
+
+    size_t gridCells = static_cast<size_t>(pimpl_->macrocellGridDims.x) *
                        pimpl_->macrocellGridDims.y * pimpl_->macrocellGridDims.z;
-    
+
     // Working grid: float2 per cell (min/max)
     stats.macrocellMinMaxBytes = gridCells * sizeof(float2);
-    
-    // Temporal grids (if multiple)
+
+    // Expected value grid: float per cell (on current grid only)
+    stats.macrocellEvBytes = gridCells * sizeof(float);
+
+    // Temporal grids: float2 per cell per temporal slice (no EV per slice)
     if (pimpl_->numTemporalGrids > 1) {
         stats.macrocellTemporalBytes = gridCells * sizeof(float2) * pimpl_->numTemporalGrids;
     }
-    
+
     // Majorant 3D texture (float per cell)
     stats.macrocellMajorantBytes = gridCells * sizeof(float);
+
+    // Voxel Cache
+    stats.cacheStrategy = pimpl_->cache_strategy;
+    switch (pimpl_->cache_strategy) {
+        case 1: { // Lazy cache (float per voxel)
+            stats.cacheDims = pimpl_->lazy_cache_dims;
+            size_t voxels = (size_t)pimpl_->lazy_cache_dims.x * pimpl_->lazy_cache_dims.y * pimpl_->lazy_cache_dims.z;
+            stats.cacheBytes = voxels * sizeof(float);
+            break;
+        }
+        case 2: { // Temporal cache (float2 per voxel: value + time)
+            stats.cacheDims = pimpl_->temporal_cache_dims;
+            size_t voxels = (size_t)pimpl_->temporal_cache_dims.x * pimpl_->temporal_cache_dims.y * pimpl_->temporal_cache_dims.z;
+            stats.cacheBytes = voxels * sizeof(float2);
+            break;
+        }
+        case 3: { // Accumulation cache (float + uint per voxel)
+            stats.cacheDims = pimpl_->accum_cache_dims;
+            size_t voxels = (size_t)pimpl_->accum_cache_dims.x * pimpl_->accum_cache_dims.y * pimpl_->accum_cache_dims.z;
+            stats.cacheBytes = voxels * (sizeof(float) + sizeof(unsigned int));
+            break;
+        }
+        case 4: { // ReSTIR reservoir cache (float4 per voxel)
+            stats.cacheDims = pimpl_->reservoir_cache_dims;
+            size_t voxels = (size_t)pimpl_->reservoir_cache_dims.x * pimpl_->reservoir_cache_dims.y * pimpl_->reservoir_cache_dims.z;
+            stats.cacheBytes = voxels * sizeof(float4);
+            break;
+        }
+        default:
+            break;
+    }
     
     // Framebuffers
     stats.renderFramebufferBytes = pimpl_->render_framebuffer_size;
@@ -2020,6 +2056,22 @@ void Renderer::setMacrocellHomogeneityThreshold(float threshold) {
 
 float Renderer::getMacrocellHomogeneityThreshold() const {
     return pimpl_->launchParams.macrocellHomogeneityThreshold;
+}
+
+void Renderer::setUseExpectedValue(bool enabled) {
+    pimpl_->launchParams.useExpectedValue = enabled;
+}
+
+bool Renderer::getUseExpectedValue() const {
+    return pimpl_->launchParams.useExpectedValue;
+}
+
+void Renderer::setHomogeneityStochasticFalloff(float falloff) {
+    pimpl_->launchParams.homogeneityStochasticFalloff = fmaxf(0.0f, fminf(0.5f, falloff));
+}
+
+float Renderer::getHomogeneityStochasticFalloff() const {
+    return pimpl_->launchParams.homogeneityStochasticFalloff;
 }
 
 int Renderer::getCacheSizeMB() const {

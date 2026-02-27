@@ -97,7 +97,9 @@ struct LaunchParameters {
     int numWaves;                       // Number of look-ahead waves for multi-wavefront tracking (default: 4)
     
     // Macrocell homogeneity culling (0 = disabled)
-    float macrocellHomogeneityThreshold; // Skip INR if cell (max-min) < threshold, use average scalar instead
+    float macrocellHomogeneityThreshold; // Skip INR if cell range < threshold
+    bool  useExpectedValue;              // Use expected value E[scalar] instead of (min+max)/2
+    float homogeneityStochasticFalloff;  // Soft falloff width beyond threshold for stochastic skip (0 = hard cutoff)
 
     // Point light parameters
     bool enablePointLight;              // Whether point light is enabled

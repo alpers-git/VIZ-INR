@@ -87,6 +87,7 @@ __device__ inline void evaluateSampleListShared(
 template<typename INRModel>
 __global__ void computeMacrocellGridKernel(
     float2* d_output,
+    float* d_ev_output,
     uint3 dims,
     AABox<float3> bounds,
     float3 cellSize,
@@ -145,6 +146,7 @@ __global__ void computeMacrocellGridKernel(
 
     float min_val = FLT_MAX;
     float max_val = -FLT_MAX;
+    float sum_val = 0.0f;
     for (int dz = 0; dz < 3; ++dz) {
         for (int dy = 0; dy < 3; ++dy) {
             for (int dx = 0; dx < 3; ++dx) {
@@ -154,12 +156,14 @@ __global__ void computeMacrocellGridKernel(
                 float v = sample_values[sample_idx];
                 min_val = fminf(min_val, v);
                 max_val = fmaxf(max_val, v);
+                sum_val += v;
             }
         }
     }
 
     int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
     d_output[idx] = make_float2(min_val, max_val);
+    if (d_ev_output) d_ev_output[idx] = sum_val * (1.0f / 27.0f);
 #else
     constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;
     constexpr int NUM_VERTS = BLOCK_VERTS * BLOCK_VERTS * BLOCK_VERTS;
@@ -239,6 +243,12 @@ __global__ void computeMacrocellGridKernel(
 
     int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
     d_output[idx] = make_float2(min_val, max_val);
+    if (d_ev_output) {
+        float sum = sample_values[v000] + sample_values[v001] + sample_values[v010] + sample_values[v011]
+                  + sample_values[v100] + sample_values[v101] + sample_values[v110] + sample_values[v111]
+                  + sample_values[center_idx];
+        d_ev_output[idx] = sum * (1.0f / 9.0f);
+    }
 #endif
 }
 
@@ -254,6 +264,7 @@ __global__ void computeMacrocellGridKernel(
  */
 __global__ void interpolateTemporalGrids(
     float2* d_minmax,                    // Output: current working grid
+    float*  d_ev,                        // Output: current expected value grid (may be nullptr)
     const float2* d_temporal_minmax,     // Input: all temporal grids
     uint3 dims,                          // Spatial dimensions
     unsigned int numGrids,               // Number of temporal grids
@@ -263,40 +274,42 @@ __global__ void interpolateTemporalGrids(
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     int z = blockIdx.z * blockDim.z + threadIdx.z;
-    
+
     if (x >= dims.x || y >= dims.y || z >= dims.z)
         return;
-    
+
     size_t spatialSize = (size_t)dims.x * dims.y * dims.z;
     int spatialIdx = z * dims.x * dims.y + y * dims.x + x;
-    
+
     // Find the two closest temporal grids
     float normalizedTime = (targetTime - temporalRange.x) / (temporalRange.y - temporalRange.x);
     normalizedTime = fmaxf(0.0f, fminf(1.0f, normalizedTime));
-    
+
     // Map to grid indices
     float gridIndexFloat = normalizedTime * (numGrids - 1);
     int lowerIdx = (int)floorf(gridIndexFloat);
     int upperIdx = (int)ceilf(gridIndexFloat);
-    
+
     // Clamp indices
     lowerIdx = max(0, min(lowerIdx, (int)numGrids - 1));
     upperIdx = max(0, min(upperIdx, (int)numGrids - 1));
-    
-    // Get min/max from both grids
-    float2 lower = d_temporal_minmax[lowerIdx * spatialSize + spatialIdx];
-    float2 upper = d_temporal_minmax[upperIdx * spatialSize + spatialIdx];
-    
+
     // Compute interpolation weight
     float t = gridIndexFloat - floorf(gridIndexFloat);
     if (lowerIdx == upperIdx) t = 0.0f;
-    
-    // Linear interpolation between the two grids
+
+    // Interpolate min/max
+    float2 lower = d_temporal_minmax[lowerIdx * spatialSize + spatialIdx];
+    float2 upper = d_temporal_minmax[upperIdx * spatialSize + spatialIdx];
     float2 result;
-    result.x = lower.x * (1.0f - t) + upper.x * t;  // Lerp min
-    result.y = lower.y * (1.0f - t) + upper.y * t;  // Lerp max
-    
+    result.x = lower.x * (1.0f - t) + upper.x * t;
+    result.y = lower.y * (1.0f - t) + upper.y * t;
     d_minmax[spatialIdx] = result;
+
+    // Initialize expected value from midpoint of interpolated min/max
+    if (d_ev) {
+        d_ev[spatialIdx] = (result.x + result.y) * 0.5f;
+    }
 }
 
 //=============================================================================
@@ -397,18 +410,19 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
     
     // Allocate current working grid
     CUDA_CHECK(cudaMalloc(&d_minmax, spatialCells * sizeof(float2)));
-    
+    CUDA_CHECK(cudaMalloc(&d_ev, spatialCells * sizeof(float)));
+
     // If using temporal grids, allocate the temporal storage
     if (numTemporalGrids > 1) {
         size_t temporalSize = spatialCells * numTemporalGrids;
         CUDA_CHECK(cudaMalloc(&d_temporal_minmax, temporalSize * sizeof(float2)));
-        
+
         printf("Macrocell grid allocated (temporal mode):\n");
         printf("  Spatial dims: %u x %u x %u (%zu cells)\n", dims.x, dims.y, dims.z, spatialCells);
-        printf("  Temporal grids: %u over range [%.3f, %.3f]\n", 
+        printf("  Temporal grids: %u over range [%.3f, %.3f]\n",
                numTemporalGrids, temporalRange.x, temporalRange.y);
-        printf("  Total memory: %.2f MB\n", 
-               (temporalSize * sizeof(float2) + spatialCells * sizeof(float2)) / (1024.0f * 1024.0f));
+        printf("  Total memory: %.2f MB\n",
+               (temporalSize * sizeof(float2) + spatialCells * (sizeof(float2) + sizeof(float))) / (1024.0f * 1024.0f));
     } else {
         d_temporal_minmax = nullptr;
         printf("Macrocell grid allocated (single grid mode):\n");
@@ -442,12 +456,12 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
 /**
  * @brief Compute a single grid slice at the specified time
  */
-void MacrocellGrid::computeGridForTime(float2* output, void* model, bool useBatchedModel, float time) {
+void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* model, bool useBatchedModel, float time) {
     if (!output || !model) {
         printf("ERROR: Output buffer or model is null\n");
         return;
     }
-    
+
     dim3 block_size(4, 4, 4);
     dim3 grid_size(
         (dims.x + 3) / 4,
@@ -470,12 +484,12 @@ void MacrocellGrid::computeGridForTime(float2* output, void* model, bool useBatc
         }
 
         computeMacrocellGridKernel<<<grid_size, block_size, dynamic_shared_bytes>>>(
-            output, dims, bounds, cellSize,
+            output, meanOutput, dims, bounds, cellSize,
             reinterpret_cast<neural::FCNNModelDeviceBatched*>(model), time
         );
     } else {
         computeMacrocellGridKernel<<<grid_size, block_size>>>(
-            output, dims, bounds, cellSize,
+            output, meanOutput, dims, bounds, cellSize,
             reinterpret_cast<neural::FCNNModelDevice*>(model), time
         );
     }
@@ -503,33 +517,33 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
             printf("ERROR: Temporal storage not allocated\n");
             return;
         }
-        
+
         size_t spatialCells = (size_t)dims.x * dims.y * dims.z;
-        
+
         printf("Computing %u temporal macrocell grids...\n", numTemporalGrids);
-        
+
         for (unsigned int t = 0; t < numTemporalGrids; ++t) {
-            float timestamp = temporalRange.x + 
-                (float)t / (float)(numTemporalGrids - 1) * 
+            float timestamp = temporalRange.x +
+                (float)t / (float)(numTemporalGrids - 1) *
                 (temporalRange.y - temporalRange.x);
-            
+
             float2* d_slice = d_temporal_minmax + t * spatialCells;
-            
-            computeGridForTime(d_slice, model, useBatchedModel, timestamp);
-            
+
+            computeGridForTime(d_slice, nullptr, model, useBatchedModel, timestamp);
+
             printf("  Grid %u/%u at t=%.4f complete\n", t + 1, numTemporalGrids, timestamp);
         }
-        
+
         printf("All temporal grids computed successfully!\n");
-        
+
         // Initialize current grid to first timestamp
         resetToTime(temporalRange.x);
     } else {
         // SINGLE GRID MODE: Compute just the one grid
         printf("Computing macrocell grid at t=%.4f...\n", 0.0f);
-        
-        computeGridForTime(d_minmax, model, useBatchedModel, 0.0f);
-        
+
+        computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f);
+
         printf("Macrocell grid computation complete!\n");
     }
 }
@@ -592,6 +606,7 @@ void MacrocellGrid::resetToTime(float time) {
     
     interpolateTemporalGrids<<<grid_size, block_size>>>(
         d_minmax,
+        d_ev,
         d_temporal_minmax,
         dims,
         numTemporalGrids,
@@ -647,6 +662,10 @@ void MacrocellGrid::cleanup() {
     if (d_temporal_minmax) {
         CUDA_CHECK(cudaFree(d_temporal_minmax));
         d_temporal_minmax = nullptr;
+    }
+    if (d_ev) {
+        CUDA_CHECK(cudaFree(d_ev));
+        d_ev = nullptr;
     }
     if (d_minmax) {
         CUDA_CHECK(cudaFree(d_minmax));

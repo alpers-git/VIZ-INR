@@ -198,8 +198,17 @@ void mwf_traverse_kernel(
                 float hThresh = launchParams.macrocellHomogeneityThreshold;
                 if (hThresh > 0.0f) {
                     float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
-                    if (mm.y - mm.x < hThresh) {
-                        float scalar = (mm.x + mm.y) * 0.5f;
+                    float range = mm.y - mm.x;
+                    float falloff = launchParams.homogeneityStochasticFalloff;
+                    bool skip = (range < hThresh);
+                    if (!skip && falloff > 0.0f && range < hThresh + falloff) {
+                        float p = (range - hThresh) / falloff;
+                        skip = (randf(seed) > p);
+                    }
+                    if (skip) {
+                        float scalar = launchParams.useExpectedValue
+                            ? grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z)
+                            : (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
                         if (collision_threshold < color.w * inv_majorant) {
                             // Hit -------------------------------------- accumulate MIS weight inline
@@ -327,6 +336,11 @@ __global__ void mwf_process_samples_kernel(
             fminf(current_minmax.x, scalar),
             fmaxf(current_minmax.y, scalar)
         );
+        if (grid.d_ev) {
+            constexpr float EV_ALPHA = 0.1f;
+            float old_ev = grid.d_ev[cell_linear_idx];
+            grid.d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+        }
     }
 
     float4 sample_color = applyTransferFunction(scalar);
