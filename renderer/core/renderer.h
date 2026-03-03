@@ -77,7 +77,8 @@ enum class RenderStrategy : int {
     DELTA_TRACKER = 1,
     MAJORANT_VISUALIZER = 2,
     WAVEFRONT_TRACKER = 3,
-    MULTI_WAVEFRONT_TRACKER = 4
+    MULTI_WAVEFRONT_TRACKER = 4,
+    RT_WAVEFRONT_TRACKER = 5       // OptiX RT-core accelerated wavefront tracker
 };
 
 //=============================================================================

@@ -327,6 +327,12 @@ void Viewer::Run()
     {
         strategy = RenderStrategy::MAJORANT_VISUALIZER;
     }
+#ifdef ENABLE_OPTIX
+    else if (strategyStr == "rt_wavefront")
+    {
+        strategy = RenderStrategy::RT_WAVEFRONT_TRACKER;
+    }
+#endif
     else
     {
         std::cerr << "Warning: Unknown strategy '" << strategyStr
@@ -1023,6 +1029,8 @@ std::pair<const char *, ImVec4> GetRenderStrategyDisplayInfo(RenderStrategy stra
         return {"Multi-Wavefront Tracker", ImVec4(0.6f, 0.3f, 0.9f, 1.0f)}; // Purple tint
     case RenderStrategy::MAJORANT_VISUALIZER:
         return {"Majorant Visualizer", ImVec4(0.4f, 0.9f, 0.4f, 1.0f)}; // Green
+    case RenderStrategy::RT_WAVEFRONT_TRACKER:
+        return {"RT Wavefront Tracker", ImVec4(0.2f, 0.9f, 0.9f, 1.0f)}; // Cyan
     default:
         return {"Unknown", ImVec4(1.0f, 1.0f, 1.0f, 1.0f)};
     }
@@ -1316,6 +1324,7 @@ void Viewer::DrawGUI()
         // Macrocell homogeneity culling - show for wavefront trackers
         if (renderer->getStrategy() == RenderStrategy::WAVEFRONT_TRACKER ||
             renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+            renderer->getStrategy() == RenderStrategy::RT_WAVEFRONT_TRACKER ||
             renderer->getStrategy() == RenderStrategy::MAJORANT_VISUALIZER)
         {
             float hThresh = renderer->getMacrocellHomogeneityThreshold();
@@ -1509,6 +1518,7 @@ void Viewer::DrawGUI()
         RenderStrategy currentStrategy = renderer->getStrategy();
         bool isTrackerMode = (currentStrategy == RenderStrategy::DELTA_TRACKER ||
                               currentStrategy == RenderStrategy::WAVEFRONT_TRACKER ||
+                              currentStrategy == RenderStrategy::RT_WAVEFRONT_TRACKER ||
                               currentStrategy == RenderStrategy::MAJORANT_VISUALIZER);
 
         auto formatBytes = [](size_t bytes) -> std::string

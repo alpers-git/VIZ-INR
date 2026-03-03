@@ -72,12 +72,33 @@ void MultiWavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::Rende
         ctx.enablePointLight);
 }
 
+#ifdef ENABLE_OPTIX
+#include "optix/optix_rt_tracker.h"
+
+template<typename INRModel>
+void RTWavefrontTrackerPipeline<INRModel>::execute_impl(const pipeline::RenderContext& ctx)
+{
+    if (ctx.wfBuffers) {
+        ctx.wfBuffers->resetForNewFrame();
+    }
+    if (ctx.rtTracker && ctx.launchParams) {
+        renderer::launch::wavefront::launch_rt_wavefront_tracking(
+            ctx.framebuffer, ctx.width, ctx.height,
+            ctx.macrocellGrid, ctx.wfBuffers, ctx.modelType, ctx.cacheStrategy,
+            ctx.enablePointLight, ctx.rtTracker, *ctx.launchParams);
+    }
+}
+#endif
+
 // Explicit template instantiations for FCNN model
 template class RayMarchPipeline<neural::FCNNModelDevice>;
 template class DeltaTrackingPipeline<neural::FCNNModelDevice>;
 template class MajorantVisPipeline<neural::FCNNModelDevice>;
 template class WavefrontTrackerPipeline<neural::FCNNModelDevice>;
 template class MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>;
+#ifdef ENABLE_OPTIX
+template class RTWavefrontTrackerPipeline<neural::FCNNModelDevice>;
+#endif
 
 } // namespace renderer
 
@@ -118,6 +139,13 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
             break;
+
+#ifdef ENABLE_OPTIX
+        case RenderStrategy::RT_WAVEFRONT_TRACKER:
+            if (modelType == INR::ModelType::FCNN)
+                return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
+            break;
+#endif
     }
 
     std::cerr << "Error: Unsupported strategy/model combination" << std::endl;
@@ -135,6 +163,7 @@ const char* renderStrategyToString(RenderStrategy strategy)
         case RenderStrategy::MAJORANT_VISUALIZER: return "Majorant Visualizer";
         case RenderStrategy::WAVEFRONT_TRACKER: return "Wavefront Tracker";
         case RenderStrategy::MULTI_WAVEFRONT_TRACKER: return "Multi-Wavefront Tracker";
+        case RenderStrategy::RT_WAVEFRONT_TRACKER: return "RT Wavefront Tracker";
         default: return "Unknown";
     }
 }

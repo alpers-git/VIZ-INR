@@ -6,6 +6,8 @@ struct MacrocellGrid;
 struct WavefrontBuffers;
 struct TraversalState;
 struct MultiWaveExtras;
+struct LaunchParameters;
+class OptiXRTTracker;
 
 namespace renderer::launch::wavefront {
 
@@ -153,5 +155,17 @@ void spatial_sort_wavefront(
     int sample_count,
     float4** out_sorted_coords,
     int** out_sorted_ray_indices);
+
+void launch_rt_wavefront_tracking(
+    unsigned char* framebuffer,
+    int width,
+    int height,
+    MacrocellGrid* grid,
+    WavefrontBuffers* wavefront_buffers,
+    int modelType,
+    int cacheStrategy,
+    bool enablePointLight,
+    OptiXRTTracker* rt_tracker,
+    const LaunchParameters& lp);
 
 } // namespace renderer::launch::wavefront

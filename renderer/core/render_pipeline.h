@@ -29,6 +29,8 @@
 // Forward declarations
 struct MacrocellGrid;
 struct WavefrontBuffers;
+struct LaunchParameters;
+class OptiXRTTracker;
 
 namespace renderer::pipeline {
 
@@ -45,6 +47,8 @@ struct RenderContext {
     MacrocellGrid* macrocellGrid;    // Acceleration structure (can be null)
     WavefrontBuffers* wfBuffers;     // Wavefront buffers (only for wavefront pipeline)
     bool enablePointLight;           // Whether point light shadow rays are enabled
+    OptiXRTTracker* rtTracker;       // OptiX RT tracker (only for RT wavefront pipeline)
+    const LaunchParameters* launchParams; // Current launch params (for RT pipeline)
 };
 
 /**
@@ -152,5 +156,20 @@ public:
     static constexpr int strategy_id = 4;  // RenderStrategy::MULTI_WAVEFRONT_TRACKER
     void execute_impl(const pipeline::RenderContext& ctx);
 };
+
+#ifdef ENABLE_OPTIX
+/**
+ * @brief RT Wavefront Tracking pipeline - OptiX RT-core accelerated traversal
+ *
+ * Uses RT cores for BVH traversal over macrocell AABBs, freeing SM registers
+ * for higher occupancy during INR evaluation. Same wavefront batching pattern.
+ */
+template<typename INRModel>
+class RTWavefrontTrackerPipeline : public pipeline::WavefrontRenderPipeline<RTWavefrontTrackerPipeline<INRModel>> {
+public:
+    static constexpr int strategy_id = 5;  // RenderStrategy::RT_WAVEFRONT_TRACKER
+    void execute_impl(const pipeline::RenderContext& ctx);
+};
+#endif
 
 } // namespace renderer

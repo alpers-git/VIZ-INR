@@ -10,6 +10,9 @@
 #include "launch/wavefront_launch.h"
 #include "launch/macrocell_launch.h"
 #include "launch/cache_launch.h"
+#ifdef ENABLE_OPTIX
+#include "optix/optix_rt_tracker.h"
+#endif
 #include <cuda_runtime.h>
 #include <iostream>
 #include <algorithm>
@@ -144,7 +147,12 @@ struct Renderer::Impl {
     
     // Track time changes for grid reset
     float lastTimeStep = 0.0f;
-    
+
+#ifdef ENABLE_OPTIX
+    // OptiX RT-core tracker (for RT_WAVEFRONT_TRACKER strategy)
+    std::unique_ptr<OptiXRTTracker> optixTracker;
+#endif
+
     Impl() : d_render_framebuffer(nullptr),
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
@@ -1175,8 +1183,17 @@ Renderer::Renderer(RenderStrategy strategy, uint2 viewPortResolution, float rend
         case RenderStrategy::DELTA_TRACKER: strategy_name = "DELTA TRACKER"; break;
         case RenderStrategy::MAJORANT_VISUALIZER: strategy_name = "MACROCELL VISUALIZER"; break;
         case RenderStrategy::WAVEFRONT_TRACKER: strategy_name = "WAVEFRONT D. TRACKING"; break;
+        case RenderStrategy::MULTI_WAVEFRONT_TRACKER: strategy_name = "MULTI-WAVEFRONT D. TRACKING"; break;
+        case RenderStrategy::RT_WAVEFRONT_TRACKER: strategy_name = "RT WAVEFRONT TRACKER"; break;
     }
     std::cout << "Renderer initialized with " << strategy_name << " strategy" << std::endl;
+
+#ifdef ENABLE_OPTIX
+    if (strategy == RenderStrategy::RT_WAVEFRONT_TRACKER) {
+        pimpl_->optixTracker = std::make_unique<OptiXRTTracker>();
+        pimpl_->optixTracker->initialize();
+    }
+#endif
     
     // Copy initial camera to device
     CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
@@ -1228,11 +1245,20 @@ void Renderer::render() {
     auto start = std::chrono::high_resolution_clock::now();
     
     // Update majorants if transfer function changed (for strategies that use macrocells)
-    if ((strategy_ == RenderStrategy::DELTA_TRACKER || 
+    if ((strategy_ == RenderStrategy::DELTA_TRACKER ||
          strategy_ == RenderStrategy::MAJORANT_VISUALIZER ||
          strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
-         strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
+         strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+         strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
         pimpl_->updateMacrocellMajorants();
+#ifdef ENABLE_OPTIX
+        // Rebuild OptiX BVH when majorants change
+        if (strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER && pimpl_->optixTracker) {
+            if (!pimpl_->optixTracker->isReady() || pimpl_->majorants_need_update) {
+                pimpl_->optixTracker->buildAccelStructure(pimpl_->launchParams.macrocellGrid);
+            }
+        }
+#endif
     }
     
     // Create pipeline on first render (after INR model is loaded)
@@ -1258,14 +1284,21 @@ void Renderer::render() {
     ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
     ctx.wfBuffers = pimpl_->wavefrontBuffers;
     ctx.enablePointLight = pimpl_->launchParams.enablePointLight;
+    ctx.launchParams = &pimpl_->launchParams;
+#ifdef ENABLE_OPTIX
+    ctx.rtTracker = pimpl_->optixTracker.get();
+#else
+    ctx.rtTracker = nullptr;
+#endif
     
     // Execute via CRTP pipeline (or fallback to direct dispatch)
     if (pimpl_->pipeline) {
         pimpl_->pipeline->execute(ctx);
     } else {
         // Fallback: direct dispatch for when pipeline not yet created
-        if ((strategy_ == RenderStrategy::WAVEFRONT_TRACKER || 
-             strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) && ctx.macrocellGrid) {
+        if ((strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
+             strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+             strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER) && ctx.macrocellGrid) {
             if (pimpl_->wavefrontBuffers) {
                 pimpl_->wavefrontBuffers->resetForNewFrame();
             }

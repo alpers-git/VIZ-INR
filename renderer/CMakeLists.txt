@@ -91,6 +91,56 @@ endif()
 # 6. Relaxed constexpr for templates
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 
+#=============================================================================
+# OptiX SDK (header-only, loaded at runtime via stubs)
+#=============================================================================
+find_path(OptiX_INCLUDE_DIR
+    NAMES optix.h
+    HINTS
+        "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0/include"
+        "C:/ProgramData/NVIDIA Corporation/OptiX SDK 8.0.0/include"
+        "C:/ProgramData/NVIDIA Corporation/OptiX SDK 7.5.0/include"
+        /usr/local/include
+        /opt/optix/include
+    DOC "OptiX SDK include directory"
+)
+if(OptiX_INCLUDE_DIR)
+    message(STATUS "Found OptiX: ${OptiX_INCLUDE_DIR}")
+    set(ENABLE_OPTIX ON)
+else()
+    message(WARNING "OptiX SDK not found — RT wavefront tracker will be disabled")
+    set(ENABLE_OPTIX OFF)
+endif()
+
+#=============================================================================
+# OptiX PTX compilation (device programs compiled to PTX, loaded at runtime)
+#=============================================================================
+if(ENABLE_OPTIX)
+    # Compile optix_rt_programs.cu → PTX using nvcc
+    # OptiX device programs must be compiled to PTX (not object code)
+    set(OPTIX_PTX_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/optix/optix_rt_programs.cu")
+    set(OPTIX_PTX_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/optix_rt_programs.ptx")
+
+    add_custom_command(
+        OUTPUT ${OPTIX_PTX_OUTPUT}
+        COMMAND ${CMAKE_CUDA_COMPILER}
+            -ptx
+            -std=c++17
+            --expt-relaxed-constexpr
+            -I${CMAKE_CURRENT_SOURCE_DIR}
+            -I${OptiX_INCLUDE_DIR}
+            -I${CUDAToolkit_INCLUDE_DIRS}
+            --gpu-architecture=compute_89
+            -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            -o ${OPTIX_PTX_OUTPUT}
+            ${OPTIX_PTX_SOURCE}
+        DEPENDS ${OPTIX_PTX_SOURCE}
+        COMMENT "Compiling OptiX PTX: optix_rt_programs.cu"
+        VERBATIM
+    )
+    add_custom_target(optix_ptx ALL DEPENDS ${OPTIX_PTX_OUTPUT})
+endif()
+
 # Add argparse header-only library
 add_subdirectory(submodules/argparse)
 
@@ -147,7 +197,7 @@ target_compile_definitions(imtfn PUBLIC
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM)
 #----------------------------------------------#
 
-add_executable(viewer
+set(VIEWER_SOURCES
     glfwHandler.cpp
     transferFunction.cpp
     inr/inr.cu
@@ -163,12 +213,22 @@ add_executable(viewer
     wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 
+if(ENABLE_OPTIX)
+    list(APPEND VIEWER_SOURCES
+        optix/optix_rt_tracker.cu
+        optix/optix_rt_driver.cu)
+endif()
+
+add_executable(viewer ${VIEWER_SOURCES})
+
 target_include_directories(viewer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
+    $<$<BOOL:${ENABLE_OPTIX}>:${OptiX_INCLUDE_DIR}>
 )
 # CUDA::cudart -------- cudart.lib on Windows, libcudart.so on Linux (cross-platform)
 # OpenGL::GL  -------- opengl32.lib on Windows, libGL.so on Linux (cross-platform)
+# CUDA::cuda_driver -- required by OptiX (cuCtxGetCurrent, optixInit)
 target_link_libraries(viewer PRIVATE
     CUDA::cudart
     glfw
@@ -176,7 +236,13 @@ target_link_libraries(viewer PRIVATE
     imtfn
     argparse
     OpenGL::GL
+    $<$<BOOL:${ENABLE_OPTIX}>:CUDA::cuda_driver>
 )
+
+if(ENABLE_OPTIX)
+    target_compile_definitions(viewer PRIVATE ENABLE_OPTIX=1)
+    add_dependencies(viewer optix_ptx)
+endif()
 
 # Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
 option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spatial sorting" OFF)
@@ -205,7 +271,7 @@ endif()
 # Renders --num-frames frames headlessly and saves a PNG; no GLFW window or
 # ImGui UI.  Build with: cmake --build . --target offline_viewer
 #=============================================================================
-add_executable(offline_viewer
+set(OFFLINE_SOURCES
     glfwHandler.cpp
     transferFunction.cpp
     inr/inr.cu
@@ -221,9 +287,18 @@ add_executable(offline_viewer
     wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 
+if(ENABLE_OPTIX)
+    list(APPEND OFFLINE_SOURCES
+        optix/optix_rt_tracker.cu
+        optix/optix_rt_driver.cu)
+endif()
+
+add_executable(offline_viewer ${OFFLINE_SOURCES})
+
 target_include_directories(offline_viewer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CUDAToolkit_INCLUDE_DIRS}
+    $<$<BOOL:${ENABLE_OPTIX}>:${OptiX_INCLUDE_DIR}>
 )
 target_link_libraries(offline_viewer PRIVATE
     CUDA::cudart
@@ -232,16 +307,21 @@ target_link_libraries(offline_viewer PRIVATE
     imtfn
     argparse
     OpenGL::GL
+    $<$<BOOL:${ENABLE_OPTIX}>:CUDA::cuda_driver>
 )
 target_compile_definitions(offline_viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
     -DOFFLINE_VIEWER=1
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
-    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>)
+    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>
+    $<$<BOOL:${ENABLE_OPTIX}>:ENABLE_OPTIX=1>)
 set_target_properties(offline_viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
+if(ENABLE_OPTIX)
+    add_dependencies(offline_viewer optix_ptx)
+endif()
 if (OpenMP_CXX_FOUND)
     target_link_libraries(offline_viewer PRIVATE OpenMP::OpenMP_CXX)
 endif()
