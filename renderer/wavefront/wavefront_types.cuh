@@ -77,6 +77,9 @@ struct TraversalState {
     // Ray budgeting support (skip unchanged pixels across frames)
     bool budget_skipped;
 
+    // Center-weight for EV update (trilinear falloff: 1 at cell center, 0 at edges)
+    float sample_center_weight;
+
     // Default constructor
     __device__ __host__ TraversalState() :
         ray(),
@@ -91,7 +94,8 @@ struct TraversalState {
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
         light_hit(false),
-        budget_skipped(false) {}
+        budget_skipped(false),
+        sample_center_weight(0.0f) {}
 
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -107,7 +111,8 @@ struct TraversalState {
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
         light_hit(false),
-        budget_skipped(false) {}
+        budget_skipped(false),
+        sample_center_weight(0.0f) {}
 
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -123,7 +128,8 @@ struct TraversalState {
         primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
         primary_hitT(0.0f),
         light_hit(false),
-        budget_skipped(false) {}
+        budget_skipped(false),
+        sample_center_weight(0.0f) {}
 };
 
 //=============================================================================

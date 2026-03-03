@@ -244,8 +244,9 @@ void wf_traverse_kernel(
             );
             if (grid_ptr->d_ev) {
                 constexpr float EV_ALPHA = 0.1f;
+                float alpha = EV_ALPHA * fmaxf(state.sample_center_weight, 0.01f);
                 float old_ev = grid_ptr->d_ev[cell_linear_idx];
-                grid_ptr->d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+                grid_ptr->d_ev[cell_linear_idx] = old_ev + alpha * (scalar - old_ev);
             }
         }
 
@@ -356,6 +357,18 @@ void wf_traverse_kernel(
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
                 state.sample_majorant = majorant;
+
+                // Compute center weight for EV update (trilinear: 1 at center, 0 at edges)
+                {
+                    float3 wbs = grid.bounds.max - grid.bounds.min;
+                    float fx = (sample_world_pos.x - grid.bounds.min.x) / wbs.x * grid.dims.x - cellIdx.x;
+                    float fy = (sample_world_pos.y - grid.bounds.min.y) / wbs.y * grid.dims.y - cellIdx.y;
+                    float fz = (sample_world_pos.z - grid.bounds.min.z) / wbs.z * grid.dims.z - cellIdx.z;
+                    state.sample_center_weight = (1.0f - 2.0f * fabsf(fx - 0.5f))
+                                               * (1.0f - 2.0f * fabsf(fy - 0.5f))
+                                               * (1.0f - 2.0f * fabsf(fz - 0.5f));
+                }
+
                 need_sample = true;
                 return dda::TraverseAction::PAUSE;
             }

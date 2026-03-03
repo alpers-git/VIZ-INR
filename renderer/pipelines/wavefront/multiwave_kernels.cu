@@ -338,8 +338,16 @@ __global__ void mwf_process_samples_kernel(
         );
         if (grid.d_ev) {
             constexpr float EV_ALPHA = 0.1f;
+            // Center-weighted EMA: samples near cell center have more influence
+            float fx = normalized.x * grid.dims.x - cellX;
+            float fy = normalized.y * grid.dims.y - cellY;
+            float fz = normalized.z * grid.dims.z - cellZ;
+            float center_w = (1.0f - 2.0f * fabsf(fx - 0.5f))
+                           * (1.0f - 2.0f * fabsf(fy - 0.5f))
+                           * (1.0f - 2.0f * fabsf(fz - 0.5f));
+            float alpha = EV_ALPHA * fmaxf(center_w, 0.01f);
             float old_ev = grid.d_ev[cell_linear_idx];
-            grid.d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+            grid.d_ev[cell_linear_idx] = old_ev + alpha * (scalar - old_ev);
         }
     }
 

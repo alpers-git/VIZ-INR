@@ -183,8 +183,17 @@ __device__ void delta_tracking_impl(
             );
             if (grid.d_ev) {
                 constexpr float EV_ALPHA = 0.1f;
+                // Center-weighted EMA: samples near cell center have more influence
+                float3 wbs = grid.bounds.max - grid.bounds.min;
+                float fx = (world_pos.x - grid.bounds.min.x) / wbs.x * grid.dims.x - cellIdx.x;
+                float fy = (world_pos.y - grid.bounds.min.y) / wbs.y * grid.dims.y - cellIdx.y;
+                float fz = (world_pos.z - grid.bounds.min.z) / wbs.z * grid.dims.z - cellIdx.z;
+                float center_w = (1.0f - 2.0f * fabsf(fx - 0.5f))
+                               * (1.0f - 2.0f * fabsf(fy - 0.5f))
+                               * (1.0f - 2.0f * fabsf(fz - 0.5f));
+                float alpha = EV_ALPHA * fmaxf(center_w, 0.01f);
                 float old_ev = grid.d_ev[cell_linear_idx];
-                grid.d_ev[cell_linear_idx] = old_ev + EV_ALPHA * (scalar - old_ev);
+                grid.d_ev[cell_linear_idx] = old_ev + alpha * (scalar - old_ev);
             }
 
             const float4 sample_color = applyTransferFunction(scalar);
