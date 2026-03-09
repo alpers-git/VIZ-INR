@@ -36,7 +36,7 @@ static __global__ void compact_active_rays_kernel(
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total_rays) return;
-    if (ray_states[i].active) {
+    if (ray_states[i].is_active()) {
         int slot = atomicAdd(out_count, 1);
         out_indices[slot] = i;
     }

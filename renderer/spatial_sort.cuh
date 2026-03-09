@@ -78,32 +78,29 @@ __global__ void gather_sorted_kernel(
     out_ray_indices[i] = in_ray_indices[src];
 }
 
-/// Gather coords + ray_indices + 4 float metadata arrays by permutation (multi-wavefront)
+/// Gather coords + ray_indices + 3 float metadata arrays by permutation (multi-wavefront)
 __global__ void gather_multiwave_kernel(
     float4* __restrict__ out_coords,
     int*    __restrict__ out_ray_indices,
     float*  __restrict__ out_t_values,
-    float*  __restrict__ out_collision_thresholds,
+    float*  __restrict__ out_collision_products,
     float*  __restrict__ out_tau,
-    float*  __restrict__ out_majorants,
     const float4* __restrict__ in_coords,
     const int*    __restrict__ in_ray_indices,
     const float*  __restrict__ in_t_values,
-    const float*  __restrict__ in_collision_thresholds,
+    const float*  __restrict__ in_collision_products,
     const float*  __restrict__ in_tau,
-    const float*  __restrict__ in_majorants,
     const int*    __restrict__ permutation,
     int count)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     int src = permutation[i];
-    out_coords[i]                 = in_coords[src];
-    out_ray_indices[i]            = in_ray_indices[src];
-    out_t_values[i]               = in_t_values[src];
-    out_collision_thresholds[i]   = in_collision_thresholds[src];
-    out_tau[i]                    = in_tau[src];
-    out_majorants[i]              = in_majorants[src];
+    out_coords[i]              = in_coords[src];
+    out_ray_indices[i]         = in_ray_indices[src];
+    out_t_values[i]            = in_t_values[src];
+    out_collision_products[i]  = in_collision_products[src];
+    out_tau[i]                 = in_tau[src];
 }
 
 //=============================================================================
@@ -117,9 +114,8 @@ struct Workspace {
     int*      d_sorted_ray_indices = nullptr;
     // Multi-wavefront metadata scratch buffers
     float*    d_sorted_t_values              = nullptr;
-    float*    d_sorted_collision_thresholds  = nullptr;
+    float*    d_sorted_collision_products    = nullptr;
     float*    d_sorted_tau                   = nullptr;
-    float*    d_sorted_majorants             = nullptr;
     void*     d_cub_temp           = nullptr;
     size_t    cub_temp_bytes       = 0;
     int       capacity             = 0;
@@ -152,9 +148,8 @@ struct Workspace {
         ensure(needed);
         if (multiwave_allocated) return;
         cudaMalloc(&d_sorted_t_values,             capacity * sizeof(float));
-        cudaMalloc(&d_sorted_collision_thresholds, capacity * sizeof(float));
+        cudaMalloc(&d_sorted_collision_products,   capacity * sizeof(float));
         cudaMalloc(&d_sorted_tau,                  capacity * sizeof(float));
-        cudaMalloc(&d_sorted_majorants,            capacity * sizeof(float));
         multiwave_allocated = true;
     }
 
@@ -165,10 +160,9 @@ struct Workspace {
         }
         if (d_sorted_coords)                 { cudaFree(d_sorted_coords);                 d_sorted_coords = nullptr; }
         if (d_sorted_ray_indices)            { cudaFree(d_sorted_ray_indices);            d_sorted_ray_indices = nullptr; }
-        if (d_sorted_t_values)               { cudaFree(d_sorted_t_values);               d_sorted_t_values = nullptr; }
-        if (d_sorted_collision_thresholds)   { cudaFree(d_sorted_collision_thresholds);   d_sorted_collision_thresholds = nullptr; }
-        if (d_sorted_tau)                    { cudaFree(d_sorted_tau);                    d_sorted_tau = nullptr; }
-        if (d_sorted_majorants)              { cudaFree(d_sorted_majorants);              d_sorted_majorants = nullptr; }
+        if (d_sorted_t_values)             { cudaFree(d_sorted_t_values);             d_sorted_t_values = nullptr; }
+        if (d_sorted_collision_products)   { cudaFree(d_sorted_collision_products);   d_sorted_collision_products = nullptr; }
+        if (d_sorted_tau)                  { cudaFree(d_sorted_tau);                  d_sorted_tau = nullptr; }
         if (d_cub_temp)                      { cudaFree(d_cub_temp);                      d_cub_temp = nullptr; }
         cub_temp_bytes = 0;
         capacity = 0;
@@ -245,9 +239,8 @@ inline void sort_samples_multiwave(
     float4* sample_coords,
     int*    sample_ray_indices,
     float*  sample_t_values,
-    float*  sample_collision_thresholds,
+    float*  sample_collision_products,
     float*  sample_tau,
-    float*  sample_majorants,
     int     sample_count)
 {
     g_workspace.ensure_multiwave(sample_count);
@@ -276,25 +269,22 @@ inline void sort_samples_multiwave(
         g_workspace.d_sorted_coords,
         g_workspace.d_sorted_ray_indices,
         g_workspace.d_sorted_t_values,
-        g_workspace.d_sorted_collision_thresholds,
+        g_workspace.d_sorted_collision_products,
         g_workspace.d_sorted_tau,
-        g_workspace.d_sorted_majorants,
         sample_coords,
         sample_ray_indices,
         sample_t_values,
-        sample_collision_thresholds,
+        sample_collision_products,
         sample_tau,
-        sample_majorants,
         db_vals.Current(),
         sample_count);
 
     // Step 4: Copy sorted data back to original arrays (all async on default stream)
-    cudaMemcpyAsync(sample_coords,                g_workspace.d_sorted_coords,                 sample_count * sizeof(float4), cudaMemcpyDeviceToDevice);
-    cudaMemcpyAsync(sample_ray_indices,           g_workspace.d_sorted_ray_indices,            sample_count * sizeof(int),    cudaMemcpyDeviceToDevice);
-    cudaMemcpyAsync(sample_t_values,              g_workspace.d_sorted_t_values,               sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
-    cudaMemcpyAsync(sample_collision_thresholds,  g_workspace.d_sorted_collision_thresholds,   sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
-    cudaMemcpyAsync(sample_tau,                   g_workspace.d_sorted_tau,                    sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
-    cudaMemcpyAsync(sample_majorants,             g_workspace.d_sorted_majorants,              sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(sample_coords,              g_workspace.d_sorted_coords,              sample_count * sizeof(float4), cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(sample_ray_indices,         g_workspace.d_sorted_ray_indices,         sample_count * sizeof(int),    cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(sample_t_values,            g_workspace.d_sorted_t_values,            sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(sample_collision_products,  g_workspace.d_sorted_collision_products,   sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
+    cudaMemcpyAsync(sample_tau,                 g_workspace.d_sorted_tau,                  sample_count * sizeof(float),  cudaMemcpyDeviceToDevice);
 }
 
 inline void cleanup() { g_workspace.release(); }

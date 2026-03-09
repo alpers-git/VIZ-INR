@@ -97,9 +97,8 @@ void launch_multiwave_traverse(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int num_waves,
@@ -113,9 +112,8 @@ void launch_multiwave_process_samples(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid);
@@ -131,9 +129,8 @@ void launch_multiwave_morton_sort(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     int sample_count);
 
 void launch_multiwave_inr_evaluate(

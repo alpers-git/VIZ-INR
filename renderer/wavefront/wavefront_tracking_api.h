@@ -19,9 +19,8 @@ struct WavefrontBuffers {
 
     void* d_mw_extras;
     void* d_sample_t_values;
-    void* d_sample_collision_thresholds;
+    void* d_sample_collision_products;
     void* d_sample_tau;
-    void* d_sample_majorants;
 
     int wavefront_capacity;
     int num_pixels;

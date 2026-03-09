@@ -108,8 +108,7 @@ static __forceinline__ __device__ float centerWeight(float3 pos, int3 cell)
 // Payload layout (4 uint registers):
 //   0: seed
 //   1: flags  — bit0 = found_sample, bit1 = homog_hit
-//   2: sample_majorant (float as uint)
-//   3: collision_threshold (float as uint)
+//   2: collision_product (float as uint) = rand * majorant
 // Attributes (2 registers, intersection → closest-hit):
 //   0: center_weight (float as uint)
 //   1: scalar (float as uint, used only for homog hits)
@@ -131,7 +130,7 @@ extern "C" __global__ void __raygen__rt_traverse()
     TraversalState* ray_states = reinterpret_cast<TraversalState*>(params.ray_states);
     TraversalState& state = ray_states[ray_idx];
 
-    if (!state.active) return;
+    if (!state.is_active()) return;
 
     constexpr int MAX_INNER = 8;
 
@@ -152,32 +151,31 @@ extern "C" __global__ void __raygen__rt_traverse()
                     fminf(mm.x, scalar), fmaxf(mm.y, scalar));
             }
             if (params.d_ev) {
-                float a = 0.1f * fmaxf(state.sample_center_weight, 0.01f);
+                // Recompute center weight from sample position
+                float cw = centerWeight(sp, cell);
+                float a = 0.1f * fmaxf(cw, 0.01f);
                 float old = params.d_ev[ci];
                 params.d_ev[ci] = old + a * (scalar - old);
             }
 
             // Transfer function lookup + collision test
             float4 sc = params.transferFunction->map(scalar);
-            float inv_maj = (state.sample_majorant > 1e-6f)
-                ? (1.0f / state.sample_majorant) : 0.0f;
 
-            if (state.collision_threshold < sc.w * inv_maj) {
+            // collision_product = rand * majorant, test product < alpha
+            if (state.collision_product < sc.w) {
                 // Real hit — done
-                state.active = false;
+                state.set_active(false);
                 return;
             }
             // Null collision — clear and advance
             state.sample = nanf("");
-            state.sample_majorant = 0.0f;
             state.ray.range.x += 1e-5f;
         }
 
         // ── Trace BVH to find next sample ──
-        unsigned int p_seed   = state.seed;
-        unsigned int p_flags  = 0;
-        unsigned int p_maj    = 0;
-        unsigned int p_thresh = 0;
+        unsigned int p_seed    = state.seed;
+        unsigned int p_flags   = 0;
+        unsigned int p_product = 0;
 
         optixTrace(
             (OptixTraversableHandle)params.traversable,
@@ -188,19 +186,18 @@ extern "C" __global__ void __raygen__rt_traverse()
             0.0f, 255,                  // rayTime, visibilityMask
             OPTIX_RAY_FLAG_DISABLE_ANYHIT,
             0, 1, 0,                    // SBT offset, stride, miss index
-            p_seed, p_flags, p_maj, p_thresh
+            p_seed, p_flags, p_product
         );
 
         state.seed = p_seed;
 
         if (!(p_flags & 1u)) {
             // Miss — ray exited volume
-            state.active = false;
+            state.set_active(false);
             return;
         }
 
-        state.sample_majorant     = __uint_as_float(p_maj);
-        state.collision_threshold = __uint_as_float(p_thresh);
+        state.collision_product = __uint_as_float(p_product);
 
         if (p_flags & 2u) {
             // Homog hit — scalar already stored by closest-hit.
@@ -283,30 +280,22 @@ extern "C" __global__ void __intersection__delta_track()
                     ? params.d_ev[cell_linear]
                     : (mm.x + mm.y) * 0.5f;
                 // Report homog sample — raygen loop handles collision test.
-                // No TF lookup here → fewer registers in intersection program.
-                float coll_thresh = randf_local(seed);
+                float coll_product = randf_local(seed) * majorant;
                 optixSetPayload_0(seed);
                 optixSetPayload_1(1u | 2u);   // found + homog
-                optixSetPayload_2(__float_as_uint(majorant));
-                optixSetPayload_3(__float_as_uint(coll_thresh));
-                float3 sp = origin + t * direction;
-                float cw = centerWeight(sp, cell);
-                optixReportIntersection(t, 0,
-                    __float_as_uint(cw), __float_as_uint(scalar));
+                optixSetPayload_2(__float_as_uint(coll_product));
+                optixReportIntersection(t, 0, __float_as_uint(scalar));
                 return;
             }
         }
 
         // ── Full INR sample path ──
-        float coll_thresh = randf_local(seed);
+        float coll_product = randf_local(seed) * majorant;
         optixSetPayload_0(seed);
         optixSetPayload_1(1u);                     // found, not homog
-        optixSetPayload_2(__float_as_uint(majorant));
-        optixSetPayload_3(__float_as_uint(coll_thresh));
+        optixSetPayload_2(__float_as_uint(coll_product));
 
-        float3 sp = origin + t * direction;
-        float cw = centerWeight(sp, cell);
-        optixReportIntersection(t, 0, __float_as_uint(cw), 0u);
+        optixReportIntersection(t, 0);
         return;
     }
 
@@ -326,19 +315,16 @@ extern "C" __global__ void __closesthit__store_sample()
     TraversalState* ray_states = reinterpret_cast<TraversalState*>(params.ray_states);
     TraversalState& state = ray_states[ray_idx];
 
-    const float cw  = __uint_as_float(optixGetAttribute_0());
     const unsigned int flags = optixGetPayload_1();
     const bool is_homog = (flags & 2u) != 0;
 
     if (is_homog) {
         // Homog sample — store scalar, let raygen loop handle collision test.
         // Do NOT deactivate ray — raygen may null-reject and re-trace.
-        float scalar = __uint_as_float(optixGetAttribute_1());
-        state.sample               = scalar;
-        state.sample_center_weight = cw;
-        state.sample_majorant      = __uint_as_float(optixGetPayload_2());
-        state.collision_threshold  = __uint_as_float(optixGetPayload_3());
-        state.ray.range.x          = hit_t;
+        float scalar = __uint_as_float(optixGetAttribute_0());
+        state.sample              = scalar;
+        state.collision_product   = __uint_as_float(optixGetPayload_2());
+        state.ray.range.x         = hit_t;
         return;
     }
 
@@ -351,10 +337,8 @@ extern "C" __global__ void __closesthit__store_sample()
         params.sample_coords[si]      = make_float4(sp.x, sp.y, sp.z, params.timeStep);
         params.sample_ray_indices[si]  = ray_idx;
 
-        state.sample_majorant      = __uint_as_float(optixGetPayload_2());
-        state.collision_threshold  = __uint_as_float(optixGetPayload_3());
-        state.sample_center_weight = cw;
-        state.ray.range.x          = hit_t;   // advance tmin for next iteration
+        state.collision_product   = __uint_as_float(optixGetPayload_2());
+        state.ray.range.x         = hit_t;   // advance tmin for next iteration
     } else {
         atomicSub(params.sample_count, 1);
     }
@@ -365,5 +349,5 @@ extern "C" __global__ void __closesthit__store_sample()
 // ═══════════════════════════════════════════════════════════════════════════════
 extern "C" __global__ void __miss__exit_volume()
 {
-    // Payload flags remain 0 → raygen sets state.active = false.
+    // Payload flags remain 0 → raygen sets state.set_active(false).
 }

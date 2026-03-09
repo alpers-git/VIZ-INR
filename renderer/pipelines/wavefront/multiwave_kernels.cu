@@ -81,9 +81,8 @@ void mwf_traverse_kernel(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int width,
@@ -106,7 +105,7 @@ void mwf_traverse_kernel(
     TraversalState& state = ray_states[ray_idx];
 
     // Only process active rays
-    if (!state.active)
+    if (!state.is_active())
         return;
 
     if (!grid_ptr)
@@ -150,7 +149,7 @@ void mwf_traverse_kernel(
     // Lambda for multi-wave delta tracking
     auto process_cell = [&seed, &state, &extras, &steps, &samples_collected, &grid,
                          sample_coords, sample_ray_indices, sample_t_values,
-                         sample_collision_thresholds, sample_tau, sample_majorants, sample_count,
+                         sample_collision_products, sample_tau, sample_count,
                          dt, grid_dir_length, inv_grid_dir_length,
                          range_x, range_y, ray_origin, ray_direction,
                          timeStep, ray_idx, batch_capacity, numWaves]
@@ -191,7 +190,7 @@ void mwf_traverse_kernel(
             }
 
             float3 sample_world_pos = ray_origin + t_world * ray_direction;
-            float collision_threshold = randf(seed);
+            float collision_product = randf(seed) * majorant;
 
             // Homogeneity culling: inline collision test without INR
             {
@@ -210,7 +209,7 @@ void mwf_traverse_kernel(
                             ? grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z)
                             : (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
-                        if (collision_threshold < color.w * inv_majorant) {
+                        if (collision_product < color.w) {
                             // Hit -------------------------------------- accumulate MIS weight inline
                             float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
                             float w = expf(-eff_tau);
@@ -234,9 +233,8 @@ void mwf_traverse_kernel(
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
                 sample_t_values[sample_idx] = t_world;
-                sample_collision_thresholds[sample_idx] = collision_threshold;
+                sample_collision_products[sample_idx] = collision_product;
                 sample_tau[sample_idx] = extras.accumulated_tau;
-                sample_majorants[sample_idx] = majorant;
 
                 samples_collected++;
                 extras.num_pending_samples++;
@@ -262,7 +260,7 @@ void mwf_traverse_kernel(
     );
 
     if (result == dda::TraverseAction::STOP && samples_collected == 0) {
-        state.active = false;  // Ray exited grid without any samples
+        state.set_active(false);  // Ray exited grid without any samples
     }
 }
 
@@ -292,9 +290,8 @@ __global__ void mwf_process_samples_kernel(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid_ptr)
@@ -308,9 +305,8 @@ __global__ void mwf_process_samples_kernel(
 
     float scalar = sample_values[idx];
     float t_world = sample_t_values[idx];
-    float collision_threshold = sample_collision_thresholds[idx];
+    float collision_product = sample_collision_products[idx];
     float tau = sample_tau[idx];
-    float majorant = sample_majorants[idx];
 
     if (!grid_ptr) return;
 
@@ -353,10 +349,8 @@ __global__ void mwf_process_samples_kernel(
 
     float4 sample_color = applyTransferFunction(scalar);
 
-    const float inv_majorant = (majorant > 1e-6f) ? (1.0f / majorant) : 0.0f;
-
-    // Collision test
-    if (collision_threshold < sample_color.w * inv_majorant) {
+    // Collision test: collision_product = rand * majorant, test product < alpha
+    if (collision_product < sample_color.w) {
         // Hit! Compute MIS weight using resolved-front clamping
         float effective_tau = fmaxf(tau, extras.resolved_tau);
         float mis_weight = expf(-effective_tau);
@@ -401,7 +395,7 @@ __global__ void mwf_update_resolved_front_kernel(
         return;
 
     int ray_idx = y * width + x;
-    if (!ray_states[ray_idx].active)
+    if (!ray_states[ray_idx].is_active())
         return;
 
     MultiWaveExtras& extras = mw_extras[ray_idx];
@@ -418,9 +412,8 @@ void renderer::launch::wavefront::launch_multiwave_traverse(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     int* sample_count,
     int batch_capacity,
     int num_waves,
@@ -442,8 +435,8 @@ void renderer::launch::wavefront::launch_multiwave_traverse(
     mwf_traverse_kernel<<<grid_1d, block_1d>>>(
         ray_states, mw_extras,
         sample_coords, sample_ray_indices,
-        sample_t_values, sample_collision_thresholds,
-        sample_tau, sample_majorants, sample_count,
+        sample_t_values, sample_collision_products,
+        sample_tau, sample_count,
         batch_capacity, width, height, grid,
         sorted_indices, active_count
     );
@@ -455,9 +448,8 @@ void renderer::launch::wavefront::launch_multiwave_process_samples(
     float4* sample_coords,
     int* sample_ray_indices,
     float* sample_t_values,
-    float* sample_collision_thresholds,
+    float* sample_collision_products,
     float* sample_tau,
-    float* sample_majorants,
     float* sample_values,
     int sample_count,
     MacrocellGrid* grid)
@@ -470,8 +462,8 @@ void renderer::launch::wavefront::launch_multiwave_process_samples(
     mwf_process_samples_kernel<<<grid_size, block_size>>>(
         ray_states, mw_extras,
         sample_coords, sample_ray_indices,
-        sample_t_values, sample_collision_thresholds,
-        sample_tau, sample_majorants, sample_values,
+        sample_t_values, sample_collision_products,
+        sample_tau, sample_values,
         sample_count, grid
     );
 }

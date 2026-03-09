@@ -58,7 +58,7 @@ __global__ void wf_init_rays_kernel(
             // STBN Thresholding: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
                 TraversalState state;
-                state.budget_skipped = true;
+                state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
@@ -66,7 +66,7 @@ __global__ void wf_init_rays_kernel(
             // Variance-weighted STBN: active from frame 0
             if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx)) {
                 TraversalState state;
-                state.budget_skipped = true;
+                state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
@@ -74,7 +74,7 @@ __global__ void wf_init_rays_kernel(
             // Variance-Quantile STBN: active from frame 0
             if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx)) {
                 TraversalState state;
-                state.budget_skipped = true;
+                state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
@@ -84,7 +84,7 @@ __global__ void wf_init_rays_kernel(
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
                 TraversalState state;
-                state.budget_skipped = true;
+                state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
@@ -111,7 +111,7 @@ __global__ void wf_init_rays_kernel(
 
     if (!hit || !grid_ptr || !grid_ptr->d_majorants_texture) {
         TraversalState state(ray, seed);
-        state.light_hit = light_hit;
+        state.set_light_hit(light_hit);
         ray_states[ray_idx] = state;
         return;
     }
@@ -121,7 +121,7 @@ __global__ void wf_init_rays_kernel(
         t_far = fminf(t_far, t_light);
         if (t_far <= t_near) {
             TraversalState state(ray, seed);
-            state.light_hit = light_hit;
+            state.set_light_hit(light_hit);
             ray_states[ray_idx] = state;
             return;
         }
@@ -144,7 +144,7 @@ __global__ void wf_init_rays_kernel(
 
     if (grid_dir_length <= 1e-8f) {
         TraversalState state(ray, seed);
-        state.light_hit = light_hit;
+        state.set_light_hit(light_hit);
         ray_states[ray_idx] = state;
         return;
     }
@@ -161,7 +161,7 @@ __global__ void wf_init_rays_kernel(
     dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
     if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
         TraversalState state(ray, seed);
-        state.light_hit = light_hit;
+        state.set_light_hit(light_hit);
         ray_states[ray_idx] = state;
         return;
     }
@@ -169,7 +169,7 @@ __global__ void wf_init_rays_kernel(
     // Ray is valid and active - use full constructor
     {
         TraversalState state(ray, seed, dda_state);
-        state.light_hit = light_hit;
+        state.set_light_hit(light_hit);
         ray_states[ray_idx] = state;
     }
 }
@@ -205,7 +205,7 @@ void wf_traverse_kernel(
     TraversalState& state = ray_states[ray_idx];
 
     // Only process active rays
-    if (!state.active)
+    if (!state.is_active())
         return;
 
     if (!grid_ptr)
@@ -243,8 +243,18 @@ void wf_traverse_kernel(
                 fmaxf(current_minmax.y, scalar)
             );
             if (grid_ptr->d_ev) {
+                // Recompute center weight from ray position (trilinear: 1 at center, 0 at edges)
                 constexpr float EV_ALPHA = 0.1f;
-                float alpha = EV_ALPHA * fmaxf(state.sample_center_weight, 0.01f);
+                float t_world = state.ray.range.x + state.t_grid * inv_grid_dir_length;
+                float3 sp = state.ray.origin + t_world * state.ray.direction;
+                float3 wbs = grid.bounds.max - grid.bounds.min;
+                float fx = (sp.x - grid.bounds.min.x) / wbs.x * grid.dims.x - state.dda.cell.x;
+                float fy = (sp.y - grid.bounds.min.y) / wbs.y * grid.dims.y - state.dda.cell.y;
+                float fz = (sp.z - grid.bounds.min.z) / wbs.z * grid.dims.z - state.dda.cell.z;
+                float center_w = (1.0f - 2.0f * fabsf(fx - 0.5f))
+                               * (1.0f - 2.0f * fabsf(fy - 0.5f))
+                               * (1.0f - 2.0f * fabsf(fz - 0.5f));
+                float alpha = EV_ALPHA * fmaxf(center_w, 0.01f);
                 float old_ev = grid_ptr->d_ev[cell_linear_idx];
                 grid_ptr->d_ev[cell_linear_idx] = old_ev + alpha * (scalar - old_ev);
             }
@@ -253,19 +263,14 @@ void wf_traverse_kernel(
         // Apply transfer function for collision test
         float4 sample_color = applyTransferFunction(scalar);
 
-        // Collision test using the stored traversal majorant
-        const float inv_majorant = (state.sample_majorant > 1e-6f)
-            ? (1.0f / state.sample_majorant)
-            : 0.0f;
-
-        if (state.collision_threshold < sample_color.w * inv_majorant) {
+        // Collision test: collision_product = rand * majorant, so test is product < alpha
+        if (state.collision_product < sample_color.w) {
             // Hit! sample holds the value for TF lookup in finalize
-            state.active = false;
+            state.set_active(false);
             return;
         }
         // No hit - clear sample and continue traversal
         state.sample = nanf("");
-        state.sample_majorant = 0.0f;
     }
 
     // Capture variables for lambda
@@ -338,9 +343,9 @@ void wf_traverse_kernel(
                             ? grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z)
                             : (mm.x + mm.y) * 0.5f;
                         float4 color = applyTransferFunction(scalar);
-                        if (randf(seed) < color.w * inv_majorant) {
+                        if (randf(seed) * majorant < color.w) {
                             state.sample = scalar;
-                            state.active = false;
+                            state.set_active(false);
                             return dda::TraverseAction::STOP;
                         }
                         continue;
@@ -348,26 +353,14 @@ void wf_traverse_kernel(
                 }
             }
 
-            // Pre-generate the collision test random number
-            state.collision_threshold = randf(seed);
+            // Pre-generate collision product = random * majorant
+            state.collision_product = randf(seed) * majorant;
 
             // Full INR sample path
             int sample_idx = atomicAdd(sample_count, 1);
             if (sample_idx < batch_capacity) {
                 sample_coords[sample_idx] = make_float4(sample_world_pos.x, sample_world_pos.y, sample_world_pos.z, timeStep);
                 sample_ray_indices[sample_idx] = ray_idx;
-                state.sample_majorant = majorant;
-
-                // Compute center weight for EV update (trilinear: 1 at center, 0 at edges)
-                {
-                    float3 wbs = grid.bounds.max - grid.bounds.min;
-                    float fx = (sample_world_pos.x - grid.bounds.min.x) / wbs.x * grid.dims.x - cellIdx.x;
-                    float fy = (sample_world_pos.y - grid.bounds.min.y) / wbs.y * grid.dims.y - cellIdx.y;
-                    float fz = (sample_world_pos.z - grid.bounds.min.z) / wbs.z * grid.dims.z - cellIdx.z;
-                    state.sample_center_weight = (1.0f - 2.0f * fabsf(fx - 0.5f))
-                                               * (1.0f - 2.0f * fabsf(fy - 0.5f))
-                                               * (1.0f - 2.0f * fabsf(fz - 0.5f));
-                }
 
                 need_sample = true;
                 return dda::TraverseAction::PAUSE;
@@ -391,7 +384,7 @@ void wf_traverse_kernel(
 
     // Handle traversal result
     if (result == dda::TraverseAction::STOP && !need_sample) {
-        state.active = false;  // Ray exited grid without hit
+        state.set_active(false);  // Ray exited grid without hit
     }
     // PAUSE means we're waiting for INR eval or yielded for timeout prevention
 }
@@ -436,7 +429,7 @@ __global__ void unified_finalize_kernel(
     const TraversalState& state = ray_states[ray_idx];
 
     // Ray budgeting: handle skipped pixels
-    if (state.budget_skipped) {
+    if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
             if (launchParams.rayBudgetMode >= 1) {
                 // STBN-based mode: use reprojection if enabled, else display running average
@@ -465,7 +458,7 @@ __global__ void unified_finalize_kernel(
             hit_color.w = 1.0f;
             finalColor = over(hit_color, bg);
         } else {
-            finalColor = (launchParams.enablePointLight && state.light_hit)
+            finalColor = (launchParams.enablePointLight && state.is_light_hit())
                 ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
                 : bg;
         }
@@ -488,7 +481,7 @@ __global__ void unified_finalize_kernel(
             hit_color.w = 1.0f;
             finalColor = over(hit_color, bg);
         } else {
-            finalColor = (launchParams.enablePointLight && state.light_hit)
+            finalColor = (launchParams.enablePointLight && state.is_light_hit())
                 ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
                 : bg;
         }
@@ -745,23 +738,14 @@ __global__ void wf_shadow_init_kernel(
     int ray_idx = y * width + x;
     TraversalState& state = ray_states[ray_idx];
 
-    // Compute primary color based on mode
-    float4 primary_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Determine if primary hit occurred and compute hitT for reprojection
     bool had_hit = false;
     float hitT = 0.0f;
 
     if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
-        // Single-sample wavefront: color from state.sample
         if (!isnan(state.sample)) {
-            primary_color = applyTransferFunction(state.sample);
-            primary_color.w = 1.0f;
             had_hit = true;
-            // Reconstruct hitT: for single wavefront, the traverse kernel
-            // stores the world-space t in the collision test path.
-            // We need hitT from the ray. The sample position can be reconstructed
-            // from the DDA state, but it's simpler to use the accumulated grid t.
-            // Actually, for wavefront tracker the hit distance isn't directly stored.
-            // We compute it from the DDA state: t_world = range.x + t_grid * world_per_grid
+            // Reconstruct hitT from DDA state: t_world = range.x + t_grid / grid_dir_length
             float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
             float3 world_to_grid_scale = make_float3(
                 float(grid_ptr->dims.x) / world_bounds_size.x,
@@ -775,35 +759,39 @@ __global__ void wf_shadow_init_kernel(
             }
         }
     } else {
-        // MIS-weighted multi-wavefront: color from weighted accumulation
+        // MIS-weighted multi-wavefront
         MultiWaveExtras& extras = mw_extras[ray_idx];
-        if (extras.mis_weight_sum > 1e-10f) {
-            float inv_weight = 1.0f / extras.mis_weight_sum;
-            primary_color = make_float4(
-                extras.mis_weighted_color.x * inv_weight,
-                extras.mis_weighted_color.y * inv_weight,
-                extras.mis_weighted_color.z * inv_weight,
-                1.0f
-            );
-            had_hit = true;
-            hitT = extras.best_hit_t;
-        } else if (!isnan(extras.best_hit_value)) {
-            primary_color = applyTransferFunction(extras.best_hit_value);
-            primary_color.w = 1.0f;
+        if (extras.mis_weight_sum > 1e-10f || !isnan(extras.best_hit_value)) {
             had_hit = true;
             hitT = extras.best_hit_t;
         }
     }
 
     // Store primary results
-    state.had_primary_hit = had_hit;
-    state.primary_color = primary_color;
-    state.primary_hitT = hitT;
+    state.set_had_primary_hit(had_hit);
+
+    // Reprojection: store world-space hit position BEFORE overwriting ray with shadow ray
+    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
+        if (had_hit && hitT > 0.0f && hitT < 1e19f) {
+            float3 hp = state.ray.origin + hitT * state.ray.direction;
+            reprojStoreHit(ray_idx, hp);
+        } else {
+            reprojStoreMiss(ray_idx);
+        }
+    }
 
     // Setup shadow ray if we had a primary hit and point light is enabled
     if (!had_hit || !launchParams.enablePointLight || !grid_ptr) {
-        state.active = false;
+        state.set_active(false);
         return;
+    }
+
+    // Capture primary scalar before ray gets overwritten
+    float primary_scalar;
+    if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
+        primary_scalar = state.sample;
+    } else {
+        primary_scalar = mw_extras[ray_idx].best_hit_value;
     }
 
     // Construct shadow ray: from hit point toward the light
@@ -821,7 +809,7 @@ __global__ void wf_shadow_init_kernel(
         t_near, t_far);
 
     if (!box_hit) {
-        state.active = false;
+        state.set_active(false);
         return;
     }
 
@@ -841,7 +829,7 @@ __global__ void wf_shadow_init_kernel(
     float grid_dir_length = length_f3(grid_dir_unnormalized);
 
     if (grid_dir_length <= 1e-8f) {
-        state.active = false;
+        state.set_active(false);
         return;
     }
 
@@ -853,7 +841,7 @@ __global__ void wf_shadow_init_kernel(
     dda::DDAState dda_state;
     dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
     if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
-        state.active = false;
+        state.set_active(false);
         return;
     }
 
@@ -861,10 +849,10 @@ __global__ void wf_shadow_init_kernel(
     state.ray = shadow_ray;
     state.dda = dda_state;
     state.t_grid = 0.0f;
-    state.active = true;
+    state.set_active(true);
     state.sample = nanf("");
-    state.sample_majorant = 1.0f;  // Safe default for collision test (gets overwritten by traverse kernel when sample is enqueued)
-    state.collision_threshold = randf(state.seed);  // Fresh random threshold for shadow sampling
+    state.collision_product = randf(state.seed);  // Safe default (majorant=1.0 for shadow)
+    state.ray.t = primary_scalar;  // Stash primary scalar for shadow_finalize to recompute color
 }
 
 // Explicit template instantiation for shadow init kernel
@@ -896,7 +884,7 @@ __global__ void wf_shadow_finalize_kernel(
     const TraversalState& state = ray_states[ray_idx];
 
     // Ray budgeting: handle skipped pixels
-    if (state.budget_skipped) {
+    if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
             if (launchParams.rayBudgetMode >= 1) {
                 float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
@@ -915,8 +903,10 @@ __global__ void wf_shadow_finalize_kernel(
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
     float4 finalColor;
 
-    if (state.had_primary_hit) {
-        float4 color = state.primary_color;
+    if (state.is_had_primary_hit()) {
+        // Recompute primary color from scalar stashed in ray.t during shadow_init
+        float4 color = applyTransferFunction(state.ray.t);
+        color.w = 1.0f;
 
         // Check if shadow ray found a hit (same as delta tracker shading)
         // Shadow hit is indicated by a non-NaN sample value after shadow traversal
@@ -926,24 +916,12 @@ __global__ void wf_shadow_finalize_kernel(
 
         finalColor = color;
     } else {
-        finalColor = (launchParams.enablePointLight && state.light_hit)
+        finalColor = (launchParams.enablePointLight && state.is_light_hit())
             ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
             : bg;
     }
 
-    // Store world-space hit position for temporal reprojection
-    // In shadow finalize, state.ray has been overwritten with the shadow ray,
-    // so recompute the original camera ray at pixel center for the world pos.
-    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
-        if (state.had_primary_hit && state.primary_hitT > 0.0f && state.primary_hitT < 1e19f) {
-            Ray origRay = generate_camera_ray(*launchParams.camera,
-                make_uint2(x, y), make_uint2(width, height), make_float2(0.5f, 0.5f));
-            float3 hp = origRay.origin + state.primary_hitT * origRay.direction;
-            reprojStoreHit(ray_idx, hp);
-        } else {
-            reprojStoreMiss(ray_idx);
-        }
-    }
+    // Reprojection was moved to shadow_init (before ray overwrite) — no work needed here
 
     // Mode-dependent post-render: divergence vs STBN accumulation
     if (launchParams.enableRayBudgeting && launchParams.rayBudgetMode == 1

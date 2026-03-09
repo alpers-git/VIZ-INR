@@ -54,15 +54,14 @@ void renderer::launch::wavefront::launch_multiwave_morton_sort(
     float4* sample_coords,
     int*    sample_ray_indices,
     float*  sample_t_values,
-    float*  sample_collision_thresholds,
+    float*  sample_collision_products,
     float*  sample_tau,
-    float*  sample_majorants,
     int     sample_count)
 {
     if (sample_count <= 1) return;
     spatial_sort::sort_samples_multiwave(
         sample_coords, sample_ray_indices,
-        sample_t_values, sample_collision_thresholds,
-        sample_tau, sample_majorants,
+        sample_t_values, sample_collision_products,
+        sample_tau,
         sample_count);
 }

@@ -38,14 +38,27 @@ constexpr int MAX_WAVES = 32;
  * @brief Per-ray persistent state shared by wavefront and multi-wavefront tracking.
  *
  * Contains only fields used by ALL code paths:
- *   - Core traversal: ray, t_grid, dda, seed, active, light_hit, budget_skipped
- *   - Single-sample wavefront: sample, collision_threshold, sample_majorant
+ *   - Core traversal: ray, t_grid, dda, seed, flags
+ *   - Single-sample wavefront: sample, collision_product
  *     (these are also reset/reused by shadow rays in multi-wave mode)
- *   - Shadow phase: had_primary_hit, primary_color, primary_hitT
  *
  * Multi-wavefront accumulator fields live in MultiWaveExtras (separate buffer).
+ *
+ * Optimizations applied:
+ *   - collision_threshold * sample_majorant merged into collision_product
+ *     (test becomes collision_product < TF_alpha, eliminates 1/majorant division)
+ *   - 4 bools packed into uint8_t flags (saves ~12 bytes padding)
+ *   - sample_center_weight removed, recomputed on demand from ray + dda.cell
+ *   - primary_color/primary_hitT removed; reprojection moved to shadow_init,
+ *     primary scalar stashed in ray.t during shadow phase
  */
 struct TraversalState {
+    // Flag bits for packed boolean state
+    static constexpr uint8_t FLAG_ACTIVE          = 0x01;
+    static constexpr uint8_t FLAG_HAD_PRIMARY_HIT = 0x02;
+    static constexpr uint8_t FLAG_LIGHT_HIT       = 0x04;
+    static constexpr uint8_t FLAG_BUDGET_SKIPPED  = 0x08;
+
     // Ray geometry and intersection range
     Ray ray;
 
@@ -58,27 +71,23 @@ struct TraversalState {
     // RNG state
     unsigned int seed;
 
-    // Status flag: true = traversing, false = finished (hit or miss)
-    bool active;
+    // Packed boolean flags (active, had_primary_hit, light_hit, budget_skipped)
+    uint8_t flags;
 
     // Single-sample wavefront fields (also reused by shadow rays in multi-wave mode)
     float sample;                // Sampled scalar (NaN = no pending sample)
-    float collision_threshold;   // Pre-generated random for collision test
-    float sample_majorant;       // Majorant used for the pending sample
+    float collision_product;     // Pre-generated random * majorant for collision test
 
-    // Shadow phase - written by shadow_init, read by shadow_finalize (both modes)
-    bool had_primary_hit;
-    float4 primary_color;
-    float primary_hitT;
+    // Flag accessors
+    __device__ __host__ bool is_active()          const { return flags & FLAG_ACTIVE; }
+    __device__ __host__ bool is_had_primary_hit() const { return flags & FLAG_HAD_PRIMARY_HIT; }
+    __device__ __host__ bool is_light_hit()       const { return flags & FLAG_LIGHT_HIT; }
+    __device__ __host__ bool is_budget_skipped()  const { return flags & FLAG_BUDGET_SKIPPED; }
 
-    // Light marker support (for compositing light behind volume)
-    bool light_hit;
-
-    // Ray budgeting support (skip unchanged pixels across frames)
-    bool budget_skipped;
-
-    // Center-weight for EV update (trilinear falloff: 1 at cell center, 0 at edges)
-    float sample_center_weight;
+    __device__ __host__ void set_active(bool v)          { if (v) flags |= FLAG_ACTIVE;          else flags &= ~FLAG_ACTIVE; }
+    __device__ __host__ void set_had_primary_hit(bool v) { if (v) flags |= FLAG_HAD_PRIMARY_HIT; else flags &= ~FLAG_HAD_PRIMARY_HIT; }
+    __device__ __host__ void set_light_hit(bool v)       { if (v) flags |= FLAG_LIGHT_HIT;       else flags &= ~FLAG_LIGHT_HIT; }
+    __device__ __host__ void set_budget_skipped(bool v)  { if (v) flags |= FLAG_BUDGET_SKIPPED;  else flags &= ~FLAG_BUDGET_SKIPPED; }
 
     // Default constructor
     __device__ __host__ TraversalState() :
@@ -86,16 +95,9 @@ struct TraversalState {
         t_grid(0.0f),
         dda(),
         seed(0),
-        active(false),
+        flags(0),
         sample(nanf("")),
-        collision_threshold(0.0f),
-        sample_majorant(0.0f),
-        had_primary_hit(false),
-        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f),
-        light_hit(false),
-        budget_skipped(false),
-        sample_center_weight(0.0f) {}
+        collision_product(0.0f) {}
 
     // Constructor for inactive ray (miss or invalid)
     __device__ __host__ TraversalState(const Ray& r, unsigned int s) :
@@ -103,16 +105,9 @@ struct TraversalState {
         t_grid(0.0f),
         dda(),
         seed(s),
-        active(false),
+        flags(0),
         sample(nanf("")),
-        collision_threshold(0.0f),
-        sample_majorant(0.0f),
-        had_primary_hit(false),
-        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f),
-        light_hit(false),
-        budget_skipped(false),
-        sample_center_weight(0.0f) {}
+        collision_product(0.0f) {}
 
     // Constructor for active ray with initialized DDA
     __device__ __host__ TraversalState(const Ray& r, unsigned int s, const dda::DDAState& d) :
@@ -120,16 +115,9 @@ struct TraversalState {
         t_grid(0.0f),
         dda(d),
         seed(s),
-        active(true),
+        flags(FLAG_ACTIVE),
         sample(nanf("")),
-        collision_threshold(0.0f),
-        sample_majorant(0.0f),
-        had_primary_hit(false),
-        primary_color(make_float4(0.0f, 0.0f, 0.0f, 0.0f)),
-        primary_hitT(0.0f),
-        light_hit(false),
-        budget_skipped(false),
-        sample_center_weight(0.0f) {}
+        collision_product(0.0f) {}
 };
 
 //=============================================================================

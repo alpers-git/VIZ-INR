@@ -121,6 +121,21 @@ if(ENABLE_OPTIX)
     set(OPTIX_PTX_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/optix/optix_rt_programs.cu")
     set(OPTIX_PTX_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/optix_rt_programs.ptx")
 
+    # Headers that optix_rt_programs.cu includes (directly or transitively).
+    # PTX is compiled via add_custom_command so CMake can't auto-detect deps.
+    set(OPTIX_PTX_HEADERS
+        "${CMAKE_CURRENT_SOURCE_DIR}/optix/optix_rt_types.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ray.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wavefront/wavefront_types.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/camera.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/mathHelpers.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/transferFunction.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/rt_utils.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dda.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/renderer.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/inr/inr.h"
+    )
+
     add_custom_command(
         OUTPUT ${OPTIX_PTX_OUTPUT}
         COMMAND ${CMAKE_CUDA_COMPILER}
@@ -134,7 +149,7 @@ if(ENABLE_OPTIX)
             -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
             -o ${OPTIX_PTX_OUTPUT}
             ${OPTIX_PTX_SOURCE}
-        DEPENDS ${OPTIX_PTX_SOURCE}
+        DEPENDS ${OPTIX_PTX_SOURCE} ${OPTIX_PTX_HEADERS}
         COMMENT "Compiling OptiX PTX: optix_rt_programs.cu"
         VERBATIM
     )

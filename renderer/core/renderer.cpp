@@ -1250,11 +1250,15 @@ void Renderer::render() {
          strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
          strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
          strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER) && pimpl_->launchParams.macrocellGrid) {
+#ifdef ENABLE_OPTIX
+        // Snapshot flag BEFORE updateMacrocellMajorants clears it
+        bool need_bvh_rebuild = pimpl_->majorants_need_update;
+#endif
         pimpl_->updateMacrocellMajorants();
 #ifdef ENABLE_OPTIX
-        // Rebuild OptiX BVH when majorants change
+        // Rebuild OptiX BVH when majorants change (or on first use)
         if (strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER && pimpl_->optixTracker) {
-            if (!pimpl_->optixTracker->isReady() || pimpl_->majorants_need_update) {
+            if (!pimpl_->optixTracker->isReady() || need_bvh_rebuild) {
                 pimpl_->optixTracker->buildAccelStructure(pimpl_->launchParams.macrocellGrid);
             }
         }
