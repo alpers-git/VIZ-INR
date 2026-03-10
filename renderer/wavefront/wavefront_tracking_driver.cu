@@ -38,6 +38,7 @@ WavefrontBuffers::WavefrontBuffers()
       d_mw_extras(nullptr),
       d_sample_t_values(nullptr), d_sample_collision_products(nullptr),
       d_sample_tau(nullptr),
+      d_rt_ray_states(nullptr),
       wavefront_capacity(0), num_pixels(0),
       h_sample_count(0), h_active_ray_count(0) {}
 
@@ -65,6 +66,9 @@ void WavefrontBuffers::allocate(int pixels, int capacity) {
 
     // MIS-related buffers for multi-wavefront tracking
     cudaMalloc(&d_sample_tau, capacity * sizeof(float));        // Optical depth at each sample
+
+    // RT-mode per-ray state (no DDA fields, smaller footprint)
+    cudaMalloc(&d_rt_ray_states, pixels * sizeof(TraversalStateRT));
     
     // Initialize counters
     h_sample_count = 0;
@@ -84,6 +88,7 @@ void WavefrontBuffers::free() {
     if (d_sample_t_values) { cudaFree(d_sample_t_values); d_sample_t_values = nullptr; }
     if (d_sample_collision_products) { cudaFree(d_sample_collision_products); d_sample_collision_products = nullptr; }
     if (d_sample_tau) { cudaFree(d_sample_tau); d_sample_tau = nullptr; }
+    if (d_rt_ray_states) { cudaFree(d_rt_ray_states); d_rt_ray_states = nullptr; }
 }
 
 void WavefrontBuffers::resetForNewFrame() {

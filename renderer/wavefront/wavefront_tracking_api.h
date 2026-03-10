@@ -22,6 +22,8 @@ struct WavefrontBuffers {
     void* d_sample_collision_products;
     void* d_sample_tau;
 
+    void* d_rt_ray_states;           // TraversalStateRT* (RT-only, no DDA)
+
     int wavefront_capacity;
     int num_pixels;
 

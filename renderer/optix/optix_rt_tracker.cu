@@ -372,7 +372,7 @@ void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
 // ─────────────────────────────────────────────────────────────────────────────
 
 void OptiXRTTracker::trace(
-    TraversalState* ray_states,
+    TraversalStateRT* ray_states,
     float4* sample_coords,
     int* sample_ray_indices,
     int* sample_count,

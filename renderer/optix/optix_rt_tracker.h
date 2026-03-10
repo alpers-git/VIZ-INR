@@ -12,7 +12,7 @@
 #include <optix.h>
 
 struct MacrocellGrid;
-struct TraversalState;
+struct TraversalStateRT;
 struct LaunchParameters;
 
 class OptiXRTTracker {
@@ -31,7 +31,7 @@ public:
 
     /** Launch one traversal iteration (raygen handles pending collision test + trace). */
     void trace(
-        TraversalState* ray_states,
+        TraversalStateRT* ray_states,
         float4* sample_coords,
         int* sample_ray_indices,
         int* sample_count,

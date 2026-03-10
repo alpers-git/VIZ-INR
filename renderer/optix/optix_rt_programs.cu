@@ -127,12 +127,12 @@ extern "C" __global__ void __raygen__rt_traverse()
     if (idx.x >= (unsigned)params.width || idx.y >= (unsigned)params.height) return;
     const int ray_idx = idx.y * params.width + idx.x;
 
-    TraversalState* ray_states = reinterpret_cast<TraversalState*>(params.ray_states);
-    TraversalState& state = ray_states[ray_idx];
+    TraversalStateRT* ray_states = reinterpret_cast<TraversalStateRT*>(params.ray_states);
+    TraversalStateRT& state = ray_states[ray_idx];
 
     if (!state.is_active()) return;
 
-    constexpr int MAX_INNER = 8;
+    constexpr int MAX_INNER = 16;
 
     for (int inner = 0; inner < MAX_INNER; ++inner) {
 
@@ -312,8 +312,8 @@ extern "C" __global__ void __closesthit__store_sample()
     const int ray_idx = idx.y * params.width + idx.x;
     const float hit_t = optixGetRayTmax();
 
-    TraversalState* ray_states = reinterpret_cast<TraversalState*>(params.ray_states);
-    TraversalState& state = ray_states[ray_idx];
+    TraversalStateRT* ray_states = reinterpret_cast<TraversalStateRT*>(params.ray_states);
+    TraversalStateRT& state = ray_states[ray_idx];
 
     const unsigned int flags = optixGetPayload_1();
     const bool is_homog = (flags & 2u) != 0;

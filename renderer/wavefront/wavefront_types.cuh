@@ -121,6 +121,56 @@ struct TraversalState {
 };
 
 //=============================================================================
+// LEAN RT-ONLY TRAVERSAL STATE (no DDA fields)
+//=============================================================================
+
+/**
+ * @brief Per-ray state for RT-core wavefront tracking (OptiX BVH traversal).
+ *
+ * Identical to TraversalState but omits t_grid and DDAState, which are only
+ * used by the software DDA traversal path.  Saves ~28 bytes per ray.
+ * Shadow rays also traverse via OptiX, so DDA is never needed.
+ */
+struct TraversalStateRT {
+    // Flag bits (same layout as TraversalState)
+    static constexpr uint8_t FLAG_ACTIVE          = 0x01;
+    static constexpr uint8_t FLAG_HAD_PRIMARY_HIT = 0x02;
+    static constexpr uint8_t FLAG_LIGHT_HIT       = 0x04;
+    static constexpr uint8_t FLAG_BUDGET_SKIPPED  = 0x08;
+
+    Ray ray;
+    unsigned int seed;
+    uint8_t flags;
+    float sample;                // Sampled scalar (NaN = no pending sample)
+    float collision_product;     // Pre-generated random * majorant for collision test
+
+    // Flag accessors
+    __device__ __host__ bool is_active()          const { return flags & FLAG_ACTIVE; }
+    __device__ __host__ bool is_had_primary_hit() const { return flags & FLAG_HAD_PRIMARY_HIT; }
+    __device__ __host__ bool is_light_hit()       const { return flags & FLAG_LIGHT_HIT; }
+    __device__ __host__ bool is_budget_skipped()  const { return flags & FLAG_BUDGET_SKIPPED; }
+
+    __device__ __host__ void set_active(bool v)          { if (v) flags |= FLAG_ACTIVE;          else flags &= ~FLAG_ACTIVE; }
+    __device__ __host__ void set_had_primary_hit(bool v) { if (v) flags |= FLAG_HAD_PRIMARY_HIT; else flags &= ~FLAG_HAD_PRIMARY_HIT; }
+    __device__ __host__ void set_light_hit(bool v)       { if (v) flags |= FLAG_LIGHT_HIT;       else flags &= ~FLAG_LIGHT_HIT; }
+    __device__ __host__ void set_budget_skipped(bool v)  { if (v) flags |= FLAG_BUDGET_SKIPPED;  else flags &= ~FLAG_BUDGET_SKIPPED; }
+
+    __device__ __host__ TraversalStateRT() :
+        ray(), seed(0), flags(0),
+        sample(nanf("")), collision_product(0.0f) {}
+
+    // Inactive ray (miss or invalid)
+    __device__ __host__ TraversalStateRT(const Ray& r, unsigned int s) :
+        ray(r), seed(s), flags(0),
+        sample(nanf("")), collision_product(0.0f) {}
+
+    // Active ray
+    __device__ __host__ TraversalStateRT(const Ray& r, unsigned int s, bool active) :
+        ray(r), seed(s), flags(active ? FLAG_ACTIVE : 0),
+        sample(nanf("")), collision_product(0.0f) {}
+};
+
+//=============================================================================
 // MULTI-WAVE EXTRAS (multi-wavefront mode only, separate buffer)
 //=============================================================================
 

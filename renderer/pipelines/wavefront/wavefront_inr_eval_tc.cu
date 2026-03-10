@@ -199,3 +199,122 @@ void renderer::launch::wavefront::launch_multiwave_inr_evaluate(
         cacheStrategy, use_tc
     );
 }
+
+//=============================================================================
+// RT-MODE FUSED EVAL+SCATTER KERNEL (TraversalStateRT — no DDA)
+//=============================================================================
+
+__global__ __launch_bounds__(64, 2)
+void batched_inr_eval_fused_rt_kernel(
+    const float4* __restrict__ sample_coords,
+    float* __restrict__ sample_values,
+    const int* __restrict__ sample_ray_indices,
+    TraversalStateRT* __restrict__ ray_states,
+    int sample_count,
+    int cache_strategy)
+{
+    using namespace batched_sampler;
+    using namespace neural;
+
+    const bool use_tc = (launchParams.inrModelBatched != nullptr);
+
+    void* cache_ptr = nullptr;
+    switch (cache_strategy) {
+        case 1: cache_ptr = launchParams.surfaceCache; break;
+        case 2: cache_ptr = launchParams.temporalCache; break;
+        case 3: cache_ptr = launchParams.accumulationCache; break;
+        case 4: cache_ptr = launchParams.reservoirCache; break;
+    }
+
+    unsigned int base_seed = launchParams.rngSeed ^ launchParams.frameID;
+
+    extern __shared__ char shared_mem[];
+
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane = threadIdx.x % WARP_SIZE;
+    int warps_per_block = blockDim.x / WARP_SIZE;
+
+    int warp_global_id = blockIdx.x * warps_per_block + warp_id;
+    int batch_start = warp_global_id * batched_sampler::TC_BATCH_SIZE;
+
+    if (batch_start >= sample_count) return;
+
+    int batch_size = min(batched_sampler::TC_BATCH_SIZE, sample_count - batch_start);
+
+    unsigned int warp_seed = base_seed ^ (warp_global_id * 0x85EBCA6Bu);
+
+    const float4* batch_coords = sample_coords + batch_start;
+    float* batch_values = sample_values + batch_start;
+
+    if (use_tc) {
+        BatchEvalWorkspace* workspace =
+            reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
+        const FCNNModelDeviceBatched* model =
+            reinterpret_cast<const FCNNModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
+    } else {
+        const FCNNModelDevice* model =
+            reinterpret_cast<const FCNNModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
+    }
+
+    if (lane < batch_size) {
+        int global_idx = batch_start + lane;
+        int ray_idx = sample_ray_indices[global_idx];
+        ray_states[ray_idx].sample = batch_values[lane];
+    }
+}
+
+void renderer::launch::wavefront::launch_rt_inr_evaluate(
+    float4* sample_coords,
+    int* sample_ray_indices,
+    TraversalStateRT* ray_states,
+    float* sample_values,
+    int sample_count,
+    int modelType,
+    int cacheStrategy)
+{
+    if (sample_count <= 0) return;
+
+    bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED));
+
+    float4* eval_coords      = sample_coords;
+    int*    eval_ray_indices  = sample_ray_indices;
+
+    constexpr int WARPS_PER_BLOCK = 2;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * batched_sampler::WARP_SIZE;
+    constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * batched_sampler::TC_BATCH_SIZE;
+
+    int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
+
+    size_t shared_mem_size = use_tc
+        ? WARPS_PER_BLOCK * sizeof(batched_sampler::BatchEvalWorkspace)
+        : 0u;
+
+    static bool smem_configured_rt = false;
+    if (!smem_configured_rt && shared_mem_size > 0) {
+        cudaFuncSetAttribute(
+            batched_inr_eval_fused_rt_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_mem_size));
+        smem_configured_rt = true;
+    }
+
+    batched_inr_eval_fused_rt_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
+        eval_coords, sample_values, eval_ray_indices, ray_states,
+        sample_count, cacheStrategy & 0x7);
+}
