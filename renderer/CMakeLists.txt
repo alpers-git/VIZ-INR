@@ -261,14 +261,19 @@ endif()
 
 # Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
 option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spatial sorting" OFF)
-# Macrocell builder: OFF = legacy (8 corners + center), ON = half-step lattice + reduction.
-option(LATTICE_REDUCTION_MC "Enable half-step lattice + reduction macrocell min/max builder" OFF)
+# Macrocell construction mode:
+#   0 = UNIFORM  (legacy 8 corners + center, 9 samples/cell)
+#   1 = LATTICE  (half-step lattice, 27 samples/cell)          [default]
+#   2 = ADAPTIVE (lattice + interleaved refinement, up to 35 samples/cell)
+set(MACROCELL_CONSTRUCTION_MODE "1" CACHE STRING "Macrocell min/max construction strategy (0/1/2)")
+option(VIZINR_PROFILE "Enable profiling printouts (GAS rebuild time, avg iterations)" OFF)
 
 target_compile_definitions(viewer PRIVATE
     -DIMGUI_IMPL_OPENGL_LOADER_CUSTOM
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
-    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>)
+    -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)
 
 # Set CUDA-specific compile options for viewer
 set_target_properties(viewer PROPERTIES
@@ -329,8 +334,9 @@ target_compile_definitions(offline_viewer PRIVATE
     -DOFFLINE_VIEWER=1
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
-    $<$<BOOL:${LATTICE_REDUCTION_MC}>:LATTICE_REDUCTION_MC>
-    $<$<BOOL:${ENABLE_OPTIX}>:ENABLE_OPTIX=1>)
+    -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${ENABLE_OPTIX}>:ENABLE_OPTIX=1>
+    $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)
 set_target_properties(offline_viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )

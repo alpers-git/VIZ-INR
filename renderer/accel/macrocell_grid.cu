@@ -9,6 +9,29 @@
 #include "inr/fcnn_model.cuh"
 #include "inr/fcnn_model_tc.cuh"
 
+// ─── Macrocell Construction Mode ─────────────────────────────────────
+// MACROCELL_CONSTRUCTION_MODE selects the min/max builder strategy:
+//   0  UNIFORM  — 5×5×5 vertices + cell centers  (9 samples/cell)
+//   1  LATTICE  — 9×9×9 half-step lattice        (27 samples/cell)
+//   2  ADAPTIVE — lattice + interleaved refinement (up to 35 samples/cell)
+// Set via CMake: -DMACROCELL_CONSTRUCTION_MODE=2
+#ifndef MACROCELL_CONSTRUCTION_MODE
+  #ifdef LATTICE_REDUCTION_MC
+    #define MACROCELL_CONSTRUCTION_MODE 1
+  #else
+    #define MACROCELL_CONSTRUCTION_MODE 0
+  #endif
+#endif
+
+// Adaptive refinement threshold (mode 2): skip the refinement pass
+// for blocks whose max per-cell variation is below this value.
+// Override at compile time: -DADAPTIVE_REFINE_THRESHOLD=0.01f
+#if MACROCELL_CONSTRUCTION_MODE >= 2
+  #ifndef ADAPTIVE_REFINE_THRESHOLD
+    #define ADAPTIVE_REFINE_THRESHOLD 1e-4f
+  #endif
+#endif
+
 // Static storage for the single majorants array used by the texture
 static cudaArray* s_majorants_array = nullptr;
 
@@ -110,15 +133,21 @@ __global__ void computeMacrocellGridKernel(
     int global_cy = block_cy + local_cy;
     int global_cz = block_cz + local_cz;
 
-#ifdef LATTICE_REDUCTION_MC
+#if MACROCELL_CONSTRUCTION_MODE >= 1
+    // =================================================================
+    // LATTICE-BASED MODES (1: lattice, 2: adaptive)
+    // Pass 1: 9×9×9 half-step lattice — 729 samples per 4×4×4 block.
+    // Each cell reduces a 3×3×3 neighborhood (27 samples).
+    // =================================================================
     constexpr int HALF_STEP = 2;
-    constexpr int BLOCK_LATTICE = BLOCK_CELLS * HALF_STEP + 1;
-    constexpr int NUM_SAMPLES = BLOCK_LATTICE * BLOCK_LATTICE * BLOCK_LATTICE;
-    constexpr int BLOCK_LATTICE_SLICE = BLOCK_LATTICE * BLOCK_LATTICE;
+    constexpr int BLOCK_LATTICE = BLOCK_CELLS * HALF_STEP + 1;            // 9
+    constexpr int NUM_SAMPLES = BLOCK_LATTICE * BLOCK_LATTICE * BLOCK_LATTICE; // 729
+    constexpr int BLOCK_LATTICE_SLICE = BLOCK_LATTICE * BLOCK_LATTICE;         // 81
 
     __shared__ float4 sample_coords[NUM_SAMPLES];
-    __shared__ float sample_values[NUM_SAMPLES];
+    __shared__ float  sample_values[NUM_SAMPLES];
 
+    // Generate half-step lattice positions
     for (int s = tid; s < NUM_SAMPLES; s += BLOCK_THREADS) {
         int lz = s / BLOCK_LATTICE_SLICE;
         int ly = (s / BLOCK_LATTICE) % BLOCK_LATTICE;
@@ -138,8 +167,18 @@ __global__ void computeMacrocellGridKernel(
     __syncthreads();
     evaluateSampleListShared(model, sample_coords, sample_values, NUM_SAMPLES);
 
-    if (global_cx >= dims.x || global_cy >= dims.y || global_cz >= dims.z) return;
+    // Bounds check — mode 1 can exit early; mode 2 keeps all threads
+    // alive for the __syncthreads() calls in the refinement pass.
+    bool in_bounds = (global_cx < (int)dims.x &&
+                      global_cy < (int)dims.y &&
+                      global_cz < (int)dims.z);
+#if MACROCELL_CONSTRUCTION_MODE == 1
+    if (!in_bounds) return;
+#endif
 
+    // Per-cell min/max/sum from the 3×3×3 lattice neighborhood.
+    // Out-of-bounds threads still compute (indices are valid within the
+    // shared lattice) but will not write to global memory.
     int lattice_x0 = local_cx * HALF_STEP;
     int lattice_y0 = local_cy * HALF_STEP;
     int lattice_z0 = local_cz * HALF_STEP;
@@ -147,8 +186,8 @@ __global__ void computeMacrocellGridKernel(
     float min_val = FLT_MAX;
     float max_val = -FLT_MAX;
     float sum_val = 0.0f;
-    for (int dz = 0; dz < 3; ++dz) {
-        for (int dy = 0; dy < 3; ++dy) {
+    for (int dz = 0; dz < 3; ++dz)
+        for (int dy = 0; dy < 3; ++dy)
             for (int dx = 0; dx < 3; ++dx) {
                 int sample_idx = (lattice_z0 + dz) * BLOCK_LATTICE_SLICE +
                                  (lattice_y0 + dy) * BLOCK_LATTICE +
@@ -158,13 +197,96 @@ __global__ void computeMacrocellGridKernel(
                 max_val = fmaxf(max_val, v);
                 sum_val += v;
             }
+
+#if MACROCELL_CONSTRUCTION_MODE >= 2
+    // =================================================================
+    // ADAPTIVE REFINEMENT (mode 2)
+    // Block-level decision: if ANY cell in this block has variation
+    // above ADAPTIVE_REFINE_THRESHOLD, all threads cooperate on a
+    // second evaluation pass at quarter-step offsets {0.25, 0.75}^3,
+    // interleaved with the half-step lattice's {0, 0.5, 1.0}^3.
+    // =================================================================
+
+    // Block-level max-variation via warp shuffle reduction (2 warps)
+    float my_variation = in_bounds ? (max_val - min_val) : 0.0f;
+    __shared__ float s_warp_max[2];
+    {
+        int wid  = tid / 32;
+        int lane = tid & 31;
+        float v  = my_variation;
+        for (int mask = 16; mask > 0; mask >>= 1)
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFF, v, mask));
+        if (lane == 0) s_warp_max[wid] = v;
+    }
+    __syncthreads();
+    float block_max_var = fmaxf(s_warp_max[0], s_warp_max[1]);
+    bool did_refine = (block_max_var > ADAPTIVE_REFINE_THRESHOLD);
+
+    if (did_refine) {
+        // Quarter-step interleaved lattice: 8×8×8 = 512 samples.
+        // Positions at (block_cx + 0.25 + 0.5·lx, ...) fill the gaps
+        // between the half-step lattice.  Reuses sample_coords/values
+        // (512 < 729, fits).
+        constexpr int QL       = BLOCK_CELLS * 2;       // 8
+        constexpr int QL_SLICE = QL * QL;                // 64
+        constexpr int NUM_REFINE = QL * QL * QL;         // 512
+
+        for (int s = tid; s < NUM_REFINE; s += BLOCK_THREADS) {
+            int lz = s / QL_SLICE;
+            int ly = (s / QL) % QL;
+            int lx = s % QL;
+
+            float3 pos = bounds.min + make_float3(
+                (block_cx + 0.25f + 0.5f * lx) * cellSize.x,
+                (block_cy + 0.25f + 0.5f * ly) * cellSize.y,
+                (block_cz + 0.25f + 0.5f * lz) * cellSize.z
+            );
+            pos.x = fminf(pos.x, bounds.max.x);
+            pos.y = fminf(pos.y, bounds.max.y);
+            pos.z = fminf(pos.z, bounds.max.z);
+            sample_coords[s] = make_float4(pos.x, pos.y, pos.z, time);
+        }
+        __syncthreads();
+        evaluateSampleListShared(model, sample_coords, sample_values, NUM_REFINE);
+
+        // Fold in the 2×2×2 quarter-step samples per cell
+        if (in_bounds) {
+            int qx0 = local_cx * 2;
+            int qy0 = local_cy * 2;
+            int qz0 = local_cz * 2;
+            for (int dz = 0; dz < 2; ++dz)
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx) {
+                        float val = sample_values[(qz0 + dz) * QL_SLICE +
+                                                  (qy0 + dy) * QL +
+                                                  (qx0 + dx)];
+                        min_val = fminf(min_val, val);
+                        max_val = fmaxf(max_val, val);
+                        sum_val += val;
+                    }
         }
     }
 
+    // Write final results
+    if (in_bounds) {
+        int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
+        d_output[idx] = make_float2(min_val, max_val);
+        if (d_ev_output)
+            d_ev_output[idx] = sum_val / (did_refine ? 35.0f : 27.0f);
+    }
+
+#else  // MACROCELL_CONSTRUCTION_MODE == 1
+    // Write results (out-of-bounds threads already returned above)
     int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
     d_output[idx] = make_float2(min_val, max_val);
     if (d_ev_output) d_ev_output[idx] = sum_val * (1.0f / 27.0f);
-#else
+#endif // MACROCELL_CONSTRUCTION_MODE
+
+#else  // MACROCELL_CONSTRUCTION_MODE == 0
+    // =================================================================
+    // MODE 0: UNIFORM (legacy) — 5×5×5 vertices + 64 cell centers.
+    // Each cell reduces 8 surrounding vertices + 1 center (9 samples).
+    // =================================================================
     constexpr int BLOCK_VERTS = BLOCK_CELLS + 1;
     constexpr int NUM_VERTS = BLOCK_VERTS * BLOCK_VERTS * BLOCK_VERTS;
     constexpr int NUM_CENTERS = BLOCK_CELLS * BLOCK_CELLS * BLOCK_CELLS;
@@ -249,7 +371,7 @@ __global__ void computeMacrocellGridKernel(
                   + sample_values[center_idx];
         d_ev_output[idx] = sum * (1.0f / 9.0f);
     }
-#endif
+#endif // MACROCELL_CONSTRUCTION_MODE
 }
 
 //=============================================================================
@@ -412,6 +534,10 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
     CUDA_CHECK(cudaMalloc(&d_minmax, spatialCells * sizeof(float2)));
     CUDA_CHECK(cudaMalloc(&d_ev, spatialCells * sizeof(float)));
 
+    // Allocate correction counter (single uint, zeroed)
+    CUDA_CHECK(cudaMalloc(&d_correction_count, sizeof(unsigned int)));
+    CUDA_CHECK(cudaMemset(d_correction_count, 0, sizeof(unsigned int)));
+
     // If using temporal grids, allocate the temporal storage
     if (numTemporalGrids > 1) {
         size_t temporalSize = spatialCells * numTemporalGrids;
@@ -541,6 +667,14 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
     } else {
         // SINGLE GRID MODE: Compute just the one grid
         printf("Computing macrocell grid at t=%.4f...\n", 0.0f);
+#if MACROCELL_CONSTRUCTION_MODE == 0
+        printf("  Construction mode: UNIFORM (9 samples/cell)\n");
+#elif MACROCELL_CONSTRUCTION_MODE == 1
+        printf("  Construction mode: LATTICE (27 samples/cell)\n");
+#elif MACROCELL_CONSTRUCTION_MODE >= 2
+        printf("  Construction mode: ADAPTIVE (up to 35 samples/cell, threshold=%.1e)\n",
+               (double)ADAPTIVE_REFINE_THRESHOLD);
+#endif
 
         computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f);
 
@@ -667,6 +801,10 @@ void MacrocellGrid::cleanup() {
         CUDA_CHECK(cudaFree(d_ev));
         d_ev = nullptr;
     }
+    if (d_correction_count) {
+        CUDA_CHECK(cudaFree(d_correction_count));
+        d_correction_count = nullptr;
+    }
     if (d_minmax) {
         CUDA_CHECK(cudaFree(d_minmax));
         d_minmax = nullptr;
@@ -764,4 +902,22 @@ void renderer::launch::macrocell::cleanup_macrocell_grid(MacrocellGrid* d_grid) 
     
     // Free the device struct
     CUDA_CHECK(cudaFree(d_grid));
+}
+
+unsigned int renderer::launch::macrocell::launch_read_correction_count(MacrocellGrid* d_grid) {
+    if (!d_grid) return 0;
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    if (!h_grid.d_correction_count) return 0;
+    unsigned int count = 0;
+    CUDA_CHECK(cudaMemcpy(&count, h_grid.d_correction_count, sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    return count;
+}
+
+void renderer::launch::macrocell::launch_reset_correction_count(MacrocellGrid* d_grid) {
+    if (!d_grid) return;
+    MacrocellGrid h_grid;
+    CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
+    if (!h_grid.d_correction_count) return;
+    CUDA_CHECK(cudaMemset(h_grid.d_correction_count, 0, sizeof(unsigned int)));
 }

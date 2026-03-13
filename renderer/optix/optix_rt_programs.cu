@@ -147,8 +147,12 @@ extern "C" __global__ void __raygen__rt_traverse()
 
             if (params.d_minmax) {
                 float2 mm = params.d_minmax[ci];
-                params.d_minmax[ci] = make_float2(
-                    fminf(mm.x, scalar), fmaxf(mm.y, scalar));
+                if (scalar < mm.x || scalar > mm.y) {
+                    params.d_minmax[ci] = make_float2(
+                        fminf(mm.x, scalar), fmaxf(mm.y, scalar));
+                    if (params.d_correction_count)
+                        atomicAdd(params.d_correction_count, 1u);
+                }
             }
             if (params.d_ev) {
                 // Recompute center weight from sample position

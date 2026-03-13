@@ -40,6 +40,11 @@ struct MacrocellGrid {
     float3 cellSize;                     // Size of each macrocell in world space
 
     //=========================================================================
+    // RUNTIME CORRECTION TRACKING
+    //=========================================================================
+    unsigned int* d_correction_count;    // Atomic counter: # of d_minmax expansions since last reset
+
+    //=========================================================================
     // TEMPORAL GRID DATA (only used when numTemporalGrids > 1)
     //=========================================================================
     float2* d_temporal_minmax;           // [numTemporalGrids][Z][Y][X] - all temporal grids
@@ -54,6 +59,7 @@ struct MacrocellGrid {
           dims({0, 0, 0}),
           bounds({make_float3(0,0,0), make_float3(0,0,0)}),
           cellSize(make_float3(0,0,0)),
+          d_correction_count(nullptr),
           d_temporal_minmax(nullptr),
           numTemporalGrids(1),
           temporalRange({0.0f, 1.0f}),

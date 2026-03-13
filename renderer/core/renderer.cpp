@@ -611,7 +611,7 @@ struct Renderer::Impl {
             display_framebuffer_size = new_display_size;
         }
     }
-    
+
     void initializeMacrocellGrid(void* d_model, bool useBatchedModel) {
         // Get bounds from device
         AABox<float3> h_bounds;
@@ -659,6 +659,9 @@ struct Renderer::Impl {
         
         // Update majorants (unified call works for both single and temporal modes)
         renderer::launch::macrocell::launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
+        
+        // Reset correction counter since majorants are now up-to-date
+        renderer::launch::macrocell::launch_reset_correction_count(launchParams.macrocellGrid);
         
         majorants_need_update = false;
     }
@@ -1239,11 +1242,67 @@ void Renderer::render() {
     // Check if time step changed (for temporal macrocell grids)
     pimpl_->checkTimeStepChange(timeStep);
     
-    // Upload launch parameters to constant memory
-    renderer::launch::core::upload_launch_params(&pimpl_->launchParams);
-    
     auto start = std::chrono::high_resolution_clock::now();
-    
+
+    // Create pipeline on first render (after INR model is loaded)
+    if (!pimpl_->pipeline && pimpl_->inrModel) {
+        INR::ModelType modelTypeForPipeline = pimpl_->inrModel->getModelType();
+        pimpl_->pipeline = createRenderPipeline(strategy_, modelTypeForPipeline);
+        if (pimpl_->pipeline) {
+            std::cout << "Created CRTP pipeline for strategy "
+                      << renderStrategyToString(strategy_) << std::endl;
+        }
+    }
+
+    // Build a small dispatch helper for the visible render path.
+    int modelType = pimpl_->launchParams.inrModelType;
+    auto dispatchRenderPass = [&](unsigned char* framebuffer, int width, int height) {
+        renderer::pipeline::RenderContext ctx;
+        ctx.framebuffer = framebuffer;
+        ctx.width = width;
+        ctx.height = height;
+        ctx.modelType = modelType;
+        ctx.cacheStrategy = pimpl_->cache_strategy;
+        ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
+        ctx.wfBuffers = pimpl_->wavefrontBuffers;
+        ctx.enablePointLight = pimpl_->launchParams.enablePointLight;
+        ctx.launchParams = &pimpl_->launchParams;
+#ifdef ENABLE_OPTIX
+        ctx.rtTracker = pimpl_->optixTracker.get();
+#else
+        ctx.rtTracker = nullptr;
+#endif
+
+        if (pimpl_->pipeline) {
+            pimpl_->pipeline->execute(ctx);
+            return;
+        }
+
+        // Fallback: direct dispatch for when pipeline not yet created.
+        if ((strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
+             strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+             strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER) && ctx.macrocellGrid) {
+            if (pimpl_->wavefrontBuffers) {
+                pimpl_->wavefrontBuffers->resetForNewFrame();
+            }
+            if (strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+                renderer::launch::wavefront::launch_multi_wavefront_tracking(
+                    ctx.framebuffer, ctx.width, ctx.height,
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
+                    pimpl_->launchParams.enablePointLight);
+            } else {
+                renderer::launch::wavefront::launch_wavefront_tracking(
+                    ctx.framebuffer, ctx.width, ctx.height,
+                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
+                    pimpl_->launchParams.enablePointLight);
+            }
+        } else {
+            renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
+                             static_cast<int>(strategy_), modelType,
+                             static_cast<int>(pimpl_->cache_strategy), ctx.macrocellGrid);
+        }
+    };
+
     // Update majorants if transfer function changed (for strategies that use macrocells)
     if ((strategy_ == RenderStrategy::DELTA_TRACKER ||
          strategy_ == RenderStrategy::MAJORANT_VISUALIZER ||
@@ -1265,65 +1324,29 @@ void Renderer::render() {
 #endif
     }
     
-    // Create pipeline on first render (after INR model is loaded)
-    if (!pimpl_->pipeline && pimpl_->inrModel) {
-        INR::ModelType modelType = pimpl_->inrModel->getModelType();
-        pimpl_->pipeline = createRenderPipeline(strategy_, modelType);
-        if (pimpl_->pipeline) {
-            std::cout << "Created CRTP pipeline for strategy " 
-                      << renderStrategyToString(strategy_) << std::endl;
+    // Upload launch params for the visible frame and render normally.
+    renderer::launch::core::upload_launch_params(&pimpl_->launchParams);
+    dispatchRenderPass(pimpl_->d_render_framebuffer,
+                       static_cast<int>(frameResolution.x),
+                       static_cast<int>(frameResolution.y));
+    
+    // --- Majorant refresh: accumulate d_minmax corrections, check every N frames ---
+    if (pimpl_->launchParams.macrocellGrid) {
+        constexpr unsigned int CHECK_INTERVAL = 20;   // only poll GPU counter every N frames
+        constexpr unsigned int MIN_CORRECTIONS = 50;  // absolute minimum corrections to bother
+        if (pimpl_->frameID % CHECK_INTERVAL == 0) {
+            unsigned int corrections = renderer::launch::macrocell::launch_read_correction_count(
+                pimpl_->launchParams.macrocellGrid);
+            size_t totalCells = (size_t)pimpl_->macrocellGridDims.x * pimpl_->macrocellGridDims.y * pimpl_->macrocellGridDims.z;
+            // Refresh when corrections exceed 5% of total cells AND at least MIN_CORRECTIONS
+            if (totalCells > 0 && corrections >= MIN_CORRECTIONS && corrections > totalCells / 20) {
+                pimpl_->majorants_need_update = true;
+                renderer::launch::macrocell::launch_reset_correction_count(
+                    pimpl_->launchParams.macrocellGrid);
+            }
         }
     }
-    
-    // Build render context
-    // Use inrModelType from launchParams which indicates if batched TC model is available
-    // (0 = scalar only, 1 = batched TC available)
-    int modelType = pimpl_->launchParams.inrModelType;
-    renderer::pipeline::RenderContext ctx;
-    ctx.framebuffer = pimpl_->d_render_framebuffer;
-    ctx.width = frameResolution.x;
-    ctx.height = frameResolution.y;
-    ctx.modelType = modelType;
-    ctx.cacheStrategy = pimpl_->cache_strategy;
-    ctx.macrocellGrid = pimpl_->launchParams.macrocellGrid;
-    ctx.wfBuffers = pimpl_->wavefrontBuffers;
-    ctx.enablePointLight = pimpl_->launchParams.enablePointLight;
-    ctx.launchParams = &pimpl_->launchParams;
-#ifdef ENABLE_OPTIX
-    ctx.rtTracker = pimpl_->optixTracker.get();
-#else
-    ctx.rtTracker = nullptr;
-#endif
-    
-    // Execute via CRTP pipeline (or fallback to direct dispatch)
-    if (pimpl_->pipeline) {
-        pimpl_->pipeline->execute(ctx);
-    } else {
-        // Fallback: direct dispatch for when pipeline not yet created
-        if ((strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
-             strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
-             strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER) && ctx.macrocellGrid) {
-            if (pimpl_->wavefrontBuffers) {
-                pimpl_->wavefrontBuffers->resetForNewFrame();
-            }
-            if (strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
-                renderer::launch::wavefront::launch_multi_wavefront_tracking(
-                    ctx.framebuffer, ctx.width, ctx.height,
-                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
-                    pimpl_->launchParams.enablePointLight);
-            } else {
-                renderer::launch::wavefront::launch_wavefront_tracking(
-                    ctx.framebuffer, ctx.width, ctx.height,
-                    ctx.macrocellGrid, pimpl_->wavefrontBuffers, modelType, pimpl_->cache_strategy,
-                    pimpl_->launchParams.enablePointLight);
-            }
-        } else {
-            renderer::launch::standard::launch_render_2D(ctx.framebuffer, ctx.width, ctx.height,
-                             static_cast<int>(strategy_), modelType, 
-                             static_cast<int>(pimpl_->cache_strategy), ctx.macrocellGrid);
-        }
-    }
-    
+
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<float, std::milli> duration = end - start;
     avgFrameTimeMs = (avgFrameTimeMs*pimpl_->accumID + duration.count()) / (float)(pimpl_->accumID + 1);
@@ -1574,6 +1597,7 @@ void Renderer::SetTFOpacityScale(float opacityScale) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
+    pimpl_->majorants_need_update = true;
     pimpl_->forceFullFrameRender();
 }
 
@@ -1592,6 +1616,7 @@ void Renderer::SetTFRange(float2 range) {
                          sizeof(TransferFunction), cudaMemcpyHostToDevice));
     
     // Mark majorants for update
+    pimpl_->majorants_need_update = true;
     pimpl_->forceFullFrameRender();
 }
 

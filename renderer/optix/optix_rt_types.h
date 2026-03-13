@@ -51,6 +51,7 @@ struct RTLaunchParams {
     // --- grid data (device pointers) ---
     float2* d_minmax;
     float*  d_ev;
+    unsigned int* d_correction_count;
 
     // --- majorant 3D texture (TF-modulated, same as grid.getMajorant()) ---
     cudaTextureObject_t majorants_texture;

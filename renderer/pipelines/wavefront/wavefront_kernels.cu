@@ -238,10 +238,14 @@ void wf_traverse_kernel(
         if (grid_ptr->d_minmax) {
             int cell_linear_idx = grid_ptr->getIndex(state.dda.cell.x, state.dda.cell.y, state.dda.cell.z);
             float2 current_minmax = grid_ptr->d_minmax[cell_linear_idx];
-            grid_ptr->d_minmax[cell_linear_idx] = make_float2(
-                fminf(current_minmax.x, scalar),
-                fmaxf(current_minmax.y, scalar)
-            );
+            if (scalar < current_minmax.x || scalar > current_minmax.y) {
+                grid_ptr->d_minmax[cell_linear_idx] = make_float2(
+                    fminf(current_minmax.x, scalar),
+                    fmaxf(current_minmax.y, scalar)
+                );
+                if (grid_ptr->d_correction_count)
+                    atomicAdd(grid_ptr->d_correction_count, 1u);
+            }
             if (grid_ptr->d_ev) {
                 // Recompute center weight from ray position (trilinear: 1 at center, 0 at edges)
                 constexpr float EV_ALPHA = 0.1f;

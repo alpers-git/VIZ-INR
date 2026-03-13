@@ -328,10 +328,14 @@ __global__ void mwf_process_samples_kernel(
     if (grid.d_minmax) {
         int cell_linear_idx = grid.getIndex(cellX, cellY, cellZ);
         float2 current_minmax = grid.d_minmax[cell_linear_idx];
-        grid.d_minmax[cell_linear_idx] = make_float2(
-            fminf(current_minmax.x, scalar),
-            fmaxf(current_minmax.y, scalar)
-        );
+        if (scalar < current_minmax.x || scalar > current_minmax.y) {
+            grid.d_minmax[cell_linear_idx] = make_float2(
+                fminf(current_minmax.x, scalar),
+                fmaxf(current_minmax.y, scalar)
+            );
+            if (grid.d_correction_count)
+                atomicAdd(grid.d_correction_count, 1u);
+        }
         if (grid.d_ev) {
             constexpr float EV_ALPHA = 0.1f;
             // Center-weighted EMA: samples near cell center have more influence

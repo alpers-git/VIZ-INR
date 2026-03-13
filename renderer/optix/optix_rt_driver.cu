@@ -12,6 +12,9 @@
  */
 
 #include <cuda_runtime.h>
+#ifdef VIZINR_PROFILE
+#include <cstdio>
+#endif
 
 #include "core/launch_parameters.h"
 #include "wavefront/wavefront_types.cuh"
@@ -408,6 +411,13 @@ void launch_rt_wavefront_tracking(
     OptiXRTTracker* rt_tracker,
     const LaunchParameters& lp)
 {
+#ifdef VIZINR_PROFILE
+    static double accum_primary_iters = 0.0;
+    static double accum_shadow_iters  = 0.0;
+    static int    profile_frame_count = 0;
+    constexpr int PROFILE_REPORT_INTERVAL = 50;
+#endif
+
     if (!wavefront_buffers || !wavefront_buffers->d_rt_ray_states || !rt_tracker)
         return;
 
@@ -448,6 +458,7 @@ void launch_rt_wavefront_tracking(
     }
 
     // Shadow ray phase
+    int shadow_iteration = 0;
     if (enablePointLight) {
         {
             dim3 block(16, 16);
@@ -456,7 +467,6 @@ void launch_rt_wavefront_tracking(
         }
 
         // Shadow rays also traverse via OptiX (no DDA fallback)
-        int shadow_iteration = 0;
         while (shadow_iteration < WAVEFRONT_MAX_ITERATIONS) {
             shadow_iteration++;
             wavefront_buffers->resetSampleCounter();
@@ -490,6 +500,21 @@ void launch_rt_wavefront_tracking(
         rt_finalize_kernel<<<grid_size, block>>>(
             framebuffer, ray_states, width, height);
     }
+
+#ifdef VIZINR_PROFILE
+    accum_primary_iters += iteration;
+    accum_shadow_iters  += (enablePointLight ? shadow_iteration : 0);
+    profile_frame_count++;
+    if (profile_frame_count >= PROFILE_REPORT_INTERVAL) {
+        printf("[PROFILE] Avg over %d frames: primary iters=%.1f, shadow iters=%.1f\n",
+               profile_frame_count,
+               accum_primary_iters / profile_frame_count,
+               accum_shadow_iters  / profile_frame_count);
+        accum_primary_iters = 0.0;
+        accum_shadow_iters  = 0.0;
+        profile_frame_count = 0;
+    }
+#endif
 
     cudaDeviceSynchronize();
 

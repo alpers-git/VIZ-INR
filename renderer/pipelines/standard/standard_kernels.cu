@@ -177,10 +177,14 @@ __device__ void delta_tracking_impl(
                 make_float4(world_pos.x, world_pos.y, world_pos.z, timeStep));
 
             float2 current_minmax = grid.d_minmax[cell_linear_idx];
-            grid.d_minmax[cell_linear_idx] = make_float2(
-                fminf(current_minmax.x, scalar),
-                fmaxf(current_minmax.y, scalar)
-            );
+            if (scalar < current_minmax.x || scalar > current_minmax.y) {
+                grid.d_minmax[cell_linear_idx] = make_float2(
+                    fminf(current_minmax.x, scalar),
+                    fmaxf(current_minmax.y, scalar)
+                );
+                if (grid.d_correction_count)
+                    atomicAdd(grid.d_correction_count, 1u);
+            }
             if (grid.d_ev) {
                 constexpr float EV_ALPHA = 0.1f;
                 // Center-weighted EMA: samples near cell center have more influence

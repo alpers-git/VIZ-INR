@@ -32,6 +32,9 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#ifdef VIZINR_PROFILE
+#include <chrono>
+#endif
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Error-checking macros
@@ -236,6 +239,9 @@ void OptiXRTTracker::buildSBT()
 void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
 {
     if (!initialized_ || !d_grid) return;
+#ifdef VIZINR_PROFILE
+    auto bvh_t0 = std::chrono::high_resolution_clock::now();
+#endif
 
     MacrocellGrid grid;
     CUDA_CHECK(cudaMemcpy(&grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
@@ -290,6 +296,11 @@ void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
     if (num_primitives_ == 0) {
         gas_handle_ = 0;
         needs_rebuild_ = false;
+#ifdef VIZINR_PROFILE
+        auto bvh_t1 = std::chrono::high_resolution_clock::now();
+        double bvh_ms = std::chrono::duration<double, std::milli>(bvh_t1 - bvh_t0).count();
+        printf("[PROFILE] GAS rebuild (empty): %.2f ms\n", bvh_ms);
+#endif
         return;
     }
 
@@ -365,6 +376,11 @@ void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
     printf("[OptiXRTTracker] BVH: %.2f MB (compacted from %.2f MB)\n",
            gas_output_size_ / (1024.f*1024.f),
            buf_sizes.outputSizeInBytes / (1024.f*1024.f));
+#ifdef VIZINR_PROFILE
+    auto bvh_t1 = std::chrono::high_resolution_clock::now();
+    double bvh_ms = std::chrono::duration<double, std::milli>(bvh_t1 - bvh_t0).count();
+    printf("[PROFILE] GAS rebuild: %.2f ms\n", bvh_ms);
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -411,6 +427,7 @@ void OptiXRTTracker::trace(
     rp.grid_dims          = h_grid.dims;
     rp.d_minmax           = h_grid.d_minmax;
     rp.d_ev               = h_grid.d_ev;
+    rp.d_correction_count = h_grid.d_correction_count;
     rp.majorants_texture  = h_grid.d_majorants_texture;
     rp.d_prim_cell_idx    = reinterpret_cast<int3*>(d_cell_idx_buffer_);
 
