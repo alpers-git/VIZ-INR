@@ -293,6 +293,25 @@ extern "C" __global__ void __intersection__delta_track()
             }
         }
 
+        // ── Distance culling ──
+        if (params.distanceCullStart > 0.0f) {
+            float effective_start = params.distanceCullStart * (1.0f - params.distanceCullBias);
+            if (t > effective_start) {
+                float p_skip = fminf((t - effective_start) / params.distanceCullStart, 1.0f);
+                if (randf_local(seed) < p_skip) {
+                    float scalar = (params.d_ev)
+                        ? params.d_ev[cell_linear]
+                        : (params.d_minmax ? (params.d_minmax[cell_linear].x + params.d_minmax[cell_linear].y) * 0.5f : 0.0f);
+                    float coll_product = randf_local(seed) * majorant;
+                    optixSetPayload_0(seed);
+                    optixSetPayload_1(1u | 2u);   // found + homog (reuse homog path)
+                    optixSetPayload_2(__float_as_uint(coll_product));
+                    optixReportIntersection(t, 0, __float_as_uint(scalar));
+                    return;
+                }
+            }
+        }
+
         // ── Full INR sample path ──
         float coll_product = randf_local(seed) * majorant;
         optixSetPayload_0(seed);

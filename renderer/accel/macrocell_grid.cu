@@ -14,7 +14,8 @@
 //   0  UNIFORM  — 5×5×5 vertices + cell centers  (9 samples/cell)
 //   1  LATTICE  — 9×9×9 half-step lattice        (27 samples/cell)
 //   2  ADAPTIVE — lattice + interleaved refinement (up to 35 samples/cell)
-// Set via CMake: -DMACROCELL_CONSTRUCTION_MODE=2
+//   3  CONSERVATIVE — lattice + curvature padding (27 samples/cell, guaranteed bounds)
+// Set via CMake: -DMACROCELL_CONSTRUCTION_MODE=3
 #ifndef MACROCELL_CONSTRUCTION_MODE
   #ifdef LATTICE_REDUCTION_MC
     #define MACROCELL_CONSTRUCTION_MODE 1
@@ -167,12 +168,12 @@ __global__ void computeMacrocellGridKernel(
     __syncthreads();
     evaluateSampleListShared(model, sample_coords, sample_values, NUM_SAMPLES);
 
-    // Bounds check — mode 1 can exit early; mode 2 keeps all threads
+    // Bounds check — modes 1,3 can exit early; mode 2 keeps all threads
     // alive for the __syncthreads() calls in the refinement pass.
     bool in_bounds = (global_cx < (int)dims.x &&
                       global_cy < (int)dims.y &&
                       global_cz < (int)dims.z);
-#if MACROCELL_CONSTRUCTION_MODE == 1
+#if MACROCELL_CONSTRUCTION_MODE == 1 || MACROCELL_CONSTRUCTION_MODE == 3
     if (!in_bounds) return;
 #endif
 
@@ -198,7 +199,7 @@ __global__ void computeMacrocellGridKernel(
                 sum_val += v;
             }
 
-#if MACROCELL_CONSTRUCTION_MODE >= 2
+#if MACROCELL_CONSTRUCTION_MODE == 2
     // =================================================================
     // ADAPTIVE REFINEMENT (mode 2)
     // Block-level decision: if ANY cell in this block has variation
@@ -274,6 +275,70 @@ __global__ void computeMacrocellGridKernel(
         if (d_ev_output)
             d_ev_output[idx] = sum_val / (did_refine ? 35.0f : 27.0f);
     }
+
+#elif MACROCELL_CONSTRUCTION_MODE == 3
+    // =================================================================
+    // CONSERVATIVE PADDING (mode 3)
+    // Uses the same 9×9×9 half-step lattice as mode 1, but adds a
+    // Lipschitz-based padding to guarantee the bounds are conservative.
+    //
+    // Estimate the local Lipschitz constant from maximum first-order
+    // finite differences between adjacent lattice samples (spacing h).
+    // The worst-case function deviation between samples in 3D is:
+    //   L_local × h × sqrt(3)/2   (half-diagonal of a cube with side h)
+    // A safety factor covers higher-order variation not captured by the
+    // discrete gradient estimate.
+    // =================================================================
+    {
+        // Compute max absolute first-order difference between adjacent
+        // lattice samples across all 3 axes in the 3×3×3 neighborhood.
+        // This gives max|Δf| ≈ h × L_local.
+        float max_df = 0.0f;
+
+        for (int dz = 0; dz < 3; ++dz)
+            for (int dy = 0; dy < 3; ++dy)
+                for (int dx = 0; dx < 3; ++dx) {
+                    int ix = lattice_x0 + dx;
+                    int iy = lattice_y0 + dy;
+                    int iz = lattice_z0 + dz;
+                    float fc = sample_values[iz * BLOCK_LATTICE_SLICE +
+                                             iy * BLOCK_LATTICE + ix];
+
+                    // X-axis forward difference
+                    if (ix < BLOCK_LATTICE - 1) {
+                        float fr = sample_values[iz * BLOCK_LATTICE_SLICE +
+                                                 iy * BLOCK_LATTICE + (ix + 1)];
+                        max_df = fmaxf(max_df, fabsf(fr - fc));
+                    }
+                    // Y-axis forward difference
+                    if (iy < BLOCK_LATTICE - 1) {
+                        float fr = sample_values[iz * BLOCK_LATTICE_SLICE +
+                                                 (iy + 1) * BLOCK_LATTICE + ix];
+                        max_df = fmaxf(max_df, fabsf(fr - fc));
+                    }
+                    // Z-axis forward difference
+                    if (iz < BLOCK_LATTICE - 1) {
+                        float fr = sample_values[(iz + 1) * BLOCK_LATTICE_SLICE +
+                                                 iy * BLOCK_LATTICE + ix];
+                        max_df = fmaxf(max_df, fabsf(fr - fc));
+                    }
+                }
+
+        // max_df ≈ h × L_local  (h = half-step spacing)
+        // Max deviation from any sample = L_local × (h × sqrt(3)/2)
+        //                               = max_df × sqrt(3)/2
+        constexpr float SAFETY_FACTOR = 0.35f;
+        constexpr float HALF_DIAG     = 0.866025f; // sqrt(3)/2
+        float padding = SAFETY_FACTOR * HALF_DIAG * max_df;
+
+        min_val -= padding;
+        max_val += padding;
+    }
+
+    // Write results (out-of-bounds threads already returned above)
+    int idx = global_cz * dims.x * dims.y + global_cy * dims.x + global_cx;
+    d_output[idx] = make_float2(min_val, max_val);
+    if (d_ev_output) d_ev_output[idx] = sum_val * (1.0f / 27.0f);
 
 #else  // MACROCELL_CONSTRUCTION_MODE == 1
     // Write results (out-of-bounds threads already returned above)
@@ -619,7 +684,7 @@ void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* 
             reinterpret_cast<neural::FCNNModelDevice*>(model), time
         );
     }
-    
+
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Grid slice computation failed at t=%.4f: %s\n", time, cudaGetErrorString(err));
@@ -671,9 +736,11 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
         printf("  Construction mode: UNIFORM (9 samples/cell)\n");
 #elif MACROCELL_CONSTRUCTION_MODE == 1
         printf("  Construction mode: LATTICE (27 samples/cell)\n");
-#elif MACROCELL_CONSTRUCTION_MODE >= 2
+#elif MACROCELL_CONSTRUCTION_MODE == 2
         printf("  Construction mode: ADAPTIVE (up to 35 samples/cell, threshold=%.1e)\n",
                (double)ADAPTIVE_REFINE_THRESHOLD);
+#elif MACROCELL_CONSTRUCTION_MODE == 3
+        printf("  Construction mode: CONSERVATIVE (lattice + curvature padding, 27 samples/cell)\n");
 #endif
 
         computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f);

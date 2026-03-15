@@ -42,6 +42,8 @@ struct RTLaunchParams {
     float  macrocellHomogeneityThreshold;
     bool   useExpectedValue;
     float  homogeneityStochasticFalloff;
+    float  distanceCullStart;
+    float  distanceCullBias;
 
     // --- grid geometry ---
     float3 grid_bounds_min;

@@ -277,6 +277,12 @@ public:
     void setHomogeneityStochasticFalloff(float falloff);
     float getHomogeneityStochasticFalloff() const;
 
+    // Distance culling (skip INR for distant cells, use expected value instead)
+    void setDistanceCullStart(float start);   // t_world distance where culling begins (0 = disabled)
+    float getDistanceCullStart() const;
+    void setDistanceCullBias(float bias);     // [0,1] bias shifting effective start closer to camera
+    float getDistanceCullBias() const;
+
     // Multi-wavefront control
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
     int getNumWaves() const;

@@ -227,6 +227,35 @@ void mwf_traverse_kernel(
                 }
             }
 
+            // Distance culling: probabilistically skip INR for distant cells
+            {
+                float cullStart = launchParams.distanceCullStart;
+                if (cullStart > 0.0f) {
+                    float cullBias = launchParams.distanceCullBias;
+                    float effective_start = cullStart * (1.0f - cullBias);
+                    if (t_world > effective_start) {
+                        float p_skip = fminf((t_world - effective_start) / cullStart, 1.0f);
+                        if (randf(seed) < p_skip) {
+                            float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
+                            float4 color = applyTransferFunction(scalar);
+                            if (collision_product < color.w) {
+                                float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
+                                float w = expf(-eff_tau);
+                                atomicAdd(&extras.mis_weight_sum, w);
+                                atomicAdd(&extras.mis_weighted_color.x, w * color.x);
+                                atomicAdd(&extras.mis_weighted_color.y, w * color.y);
+                                atomicAdd(&extras.mis_weighted_color.z, w * color.z);
+                                if (t_world < extras.best_hit_t) {
+                                    extras.best_hit_t = t_world;
+                                    extras.best_hit_value = scalar;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             int sample_idx = atomicAdd(sample_count, 1);
 
             if (sample_idx < batch_capacity) {

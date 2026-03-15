@@ -278,25 +278,40 @@ __device__ void visualize_macrocells(const Ray &ray, float dt, float2 range,
 
     const float hThresh = launchParams.macrocellHomogeneityThreshold;
     const float falloff = launchParams.homogeneityStochasticFalloff;
+    const float dcStart = launchParams.distanceCullStart;
+    const float dcBias  = launchParams.distanceCullBias;
 
-    auto process_cell = [&](int3 cellIdx, float, float) -> bool {
+    auto process_cell = [&](int3 cellIdx, float t_grid_enter, float) -> bool {
         if (cellIdx.x < 0 || cellIdx.x >= dims_x ||
             cellIdx.y < 0 || cellIdx.y >= dims_y ||
             cellIdx.z < 0 || cellIdx.z >= dims_z)
             return true;
         float majorant = grid.getMajorant(cellIdx.x, cellIdx.y, cellIdx.z);
         float4 c;
+        bool homog_culled = false;
         if (hThresh > 0.0f) {
             float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
             float range = mm.y - mm.x;
-            if (range < hThresh)
+            if (range < hThresh) {
                 c = make_float4(1.0f, 0.0f, 0.0f, majorant);       // hard skip: red
-            else if (falloff > 0.0f && range < hThresh + falloff)
+                homog_culled = true;
+            } else if (falloff > 0.0f && range < hThresh + falloff) {
                 c = make_float4(1.0f, 0.5f, 0.0f, majorant);       // stochastic zone: orange
-            else
+                homog_culled = true;
+            }
+        }
+        if (!homog_culled && dcStart > 0.0f) {
+            float t_world = range.x + t_grid_enter * inv_grid_dir_length;
+            float effective_start = dcStart * (1.0f - dcBias);
+            if (t_world > effective_start) {
+                float p_skip = fminf((t_world - effective_start) / dcStart, 1.0f);
+                // Blend blue intensity with skip probability
+                c = make_float4(0.3f, 0.5f, 1.0f, majorant * p_skip + majorant * (1.0f - p_skip));  // blue
+            } else {
                 c = make_float4(1.0f, 1.0f, 1.0f, majorant);       // full INR: white
-        } else {
-            c = make_float4(1.0f, 1.0f, 1.0f, majorant);
+            }
+        } else if (!homog_culled) {
+            c = make_float4(1.0f, 1.0f, 1.0f, majorant);           // full INR: white
         }
         payload.color = over(payload.color, c);
         payload.hit   = true;

@@ -256,6 +256,8 @@ struct Renderer::Impl {
         launchParams.macrocellHomogeneityThreshold = 0.0f;  // Disabled by default
         launchParams.useExpectedValue = false;
         launchParams.homogeneityStochasticFalloff = 0.0f;
+        launchParams.distanceCullStart = 0.0f;  // Disabled by default
+        launchParams.distanceCullBias = 0.0f;
         launchParams.numWaves = 4;  // Default number of waves for multi-wavefront tracking
         
         // Initialize point light parameters
@@ -2134,6 +2136,22 @@ void Renderer::setHomogeneityStochasticFalloff(float falloff) {
 
 float Renderer::getHomogeneityStochasticFalloff() const {
     return pimpl_->launchParams.homogeneityStochasticFalloff;
+}
+
+void Renderer::setDistanceCullStart(float start) {
+    pimpl_->launchParams.distanceCullStart = fmaxf(0.0f, start);
+}
+
+float Renderer::getDistanceCullStart() const {
+    return pimpl_->launchParams.distanceCullStart;
+}
+
+void Renderer::setDistanceCullBias(float bias) {
+    pimpl_->launchParams.distanceCullBias = fmaxf(0.0f, fminf(1.0f, bias));
+}
+
+float Renderer::getDistanceCullBias() const {
+    return pimpl_->launchParams.distanceCullBias;
 }
 
 int Renderer::getCacheSizeMB() const {

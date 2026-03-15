@@ -101,6 +101,10 @@ struct LaunchParameters {
     bool  useExpectedValue;              // Use expected value E[scalar] instead of (min+max)/2
     float homogeneityStochasticFalloff;  // Soft falloff width beyond threshold for stochastic skip (0 = hard cutoff)
 
+    // Distance culling: skip INR for distant cells, use expected value instead
+    float distanceCullStart;             // t_world distance where distance culling begins (0 = disabled)
+    float distanceCullBias;              // [0,1] bias shifting effective start closer to camera (higher = more aggressive)
+
     // Point light parameters
     bool enablePointLight;              // Whether point light is enabled
     float3 pointLightPosition;          // World space position of point light

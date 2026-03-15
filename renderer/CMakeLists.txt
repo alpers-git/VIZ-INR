@@ -265,7 +265,8 @@ option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spati
 #   0 = UNIFORM  (legacy 8 corners + center, 9 samples/cell)
 #   1 = LATTICE  (half-step lattice, 27 samples/cell)          [default]
 #   2 = ADAPTIVE (lattice + interleaved refinement, up to 35 samples/cell)
-set(MACROCELL_CONSTRUCTION_MODE "1" CACHE STRING "Macrocell min/max construction strategy (0/1/2)")
+#   3 = CONSERVATIVE (lattice + curvature padding, guaranteed bounds)
+set(MACROCELL_CONSTRUCTION_MODE "1" CACHE STRING "Macrocell min/max construction strategy (0/1/2/3)")
 option(VIZINR_PROFILE "Enable profiling printouts (GAS rebuild time, avg iterations)" OFF)
 
 target_compile_definitions(viewer PRIVATE

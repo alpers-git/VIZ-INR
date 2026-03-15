@@ -421,6 +421,8 @@ void OptiXRTTracker::trace(
     rp.macrocellHomogeneityThreshold = lp.macrocellHomogeneityThreshold;
     rp.useExpectedValue   = lp.useExpectedValue;
     rp.homogeneityStochasticFalloff  = lp.homogeneityStochasticFalloff;
+    rp.distanceCullStart   = lp.distanceCullStart;
+    rp.distanceCullBias    = lp.distanceCullBias;
 
     rp.grid_bounds_min    = h_grid.bounds.min;
     rp.grid_bounds_max    = h_grid.bounds.max;

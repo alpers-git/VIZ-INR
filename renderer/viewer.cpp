@@ -219,6 +219,12 @@ void Viewer::AddArguments()
         .default_value(0.0f)
         .scan<'g', float>()
         .help("Macrocell homogeneity culling threshold (0 = disabled, try 0.01). Skips INR when cell scalar range < threshold.");
+    program->add_argument("--distance-cull")
+        .nargs(argparse::nargs_pattern::at_least_one)
+        .default_value(std::vector<std::string>{})
+        .help("Distance culling: skip INR for distant cells using expected value.\n"
+              "  --distance-cull <start>         Culling starts at ray.t=<start> (e.g. 1.5)\n"
+              "  --distance-cull <start> <bias>  Also set bias [0,1] (higher = more aggressive, shifts start closer)");
     program->add_argument("--ray-budget", "-rbgt")
         .nargs(argparse::nargs_pattern::any)
         .default_value(std::vector<std::string>{})
@@ -619,6 +625,19 @@ void Viewer::Run()
     if (homogeneityThreshold > 0.0f) {
         renderer->setMacrocellHomogeneityThreshold(homogeneityThreshold);
         std::cout << "Macrocell homogeneity culling enabled: threshold = " << homogeneityThreshold << std::endl;
+    }
+
+    auto dcArgs = program->get<std::vector<std::string>>("--distance-cull");
+    if (!dcArgs.empty()) {
+        float dcStart = std::stof(dcArgs[0]);
+        renderer->setDistanceCullStart(dcStart);
+        std::cout << "Distance culling enabled: start = " << dcStart;
+        if (dcArgs.size() >= 2) {
+            float dcBias = std::stof(dcArgs[1]);
+            renderer->setDistanceCullBias(dcBias);
+            std::cout << ", bias = " << dcBias;
+        }
+        std::cout << std::endl;
     }
 
 #if OFFLINE_VIEWER
@@ -1351,6 +1370,30 @@ void Viewer::DrawGUI()
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Soft falloff beyond threshold: probabilistically skip INR for cells in [thresh, thresh+falloff]");
+
+            // Distance culling
+            ImGui::Spacing();
+            float dcStart = renderer->getDistanceCullStart();
+            if (ImGui::SliderFloat("Distance Cull", &dcStart, 0.0f, 10.0f, "%.3f")) {
+                renderer->setDistanceCullStart(dcStart);
+                renderer->forceFullFrameRender();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Off##dcull")) {
+                renderer->setDistanceCullStart(0.0f);
+                renderer->forceFullFrameRender();
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("ray.t distance where distance culling begins (0 = disabled). Distant cells use cached expected value instead of INR eval.");
+            if (dcStart > 0.0f) {
+                float dcBias = renderer->getDistanceCullBias();
+                if (ImGui::SliderFloat("Distance Bias", &dcBias, 0.0f, 1.0f, "%.3f")) {
+                    renderer->setDistanceCullBias(dcBias);
+                    renderer->forceFullFrameRender();
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Bias [0,1] shifts effective start closer to camera. 0 = starts at Distance Cull threshold, 1 = starts at camera.");
+            }
         }
         ImGui::SeparatorText("General Settings");
         if (ImGui::InputFloat("Ray Step Size", &renderer->dt))

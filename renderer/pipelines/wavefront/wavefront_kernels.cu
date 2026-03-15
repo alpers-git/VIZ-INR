@@ -357,6 +357,28 @@ void wf_traverse_kernel(
                 }
             }
 
+            // Distance culling: probabilistically skip INR for distant cells
+            {
+                float cullStart = launchParams.distanceCullStart;
+                if (cullStart > 0.0f) {
+                    float cullBias = launchParams.distanceCullBias;
+                    float effective_start = cullStart * (1.0f - cullBias);
+                    if (t_world > effective_start) {
+                        float p_skip = fminf((t_world - effective_start) / cullStart, 1.0f);
+                        if (randf(seed) < p_skip) {
+                            float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
+                            float4 color = applyTransferFunction(scalar);
+                            if (randf(seed) * majorant < color.w) {
+                                state.sample = scalar;
+                                state.set_active(false);
+                                return dda::TraverseAction::STOP;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Pre-generate collision product = random * majorant
             state.collision_product = randf(seed) * majorant;
 
