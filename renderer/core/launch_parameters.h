@@ -75,6 +75,9 @@ struct LaunchParameters {
     float rayBudgetDivergenceThreshold; // Percentile threshold (computed by CPU from histogram)
     float rayBudgetDivergencePercentile;// Fraction of pixels to re-render (0-1, e.g. 0.2 = top 20% divergent)
     unsigned int rayBudgetMaxSkipFrames;// Maximum frames a pixel can be skipped (UI-adjustable)
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    unsigned int* rayBudgetRayCountBuffer; // Per-pixel primary camera-ray launch count
+#endif
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     // 16 blue-noise textures (128×128 each), cycled temporally.

@@ -91,6 +91,8 @@ __global__ void wf_init_rays_kernel(
         }
     }
 
+    rayBudgetRecordPrimaryLaunch(ray_idx);
+
     // Initialize RNG seed via TEA hash for proper frame-to-frame decorrelation
     unsigned int seed = seed_tea(y * width + x, launchParams.frameID);
 

@@ -108,6 +108,17 @@ __device__ __forceinline__ void calculateAttenuation(float4 &color, bool shadow_
     }
 }
 
+__device__ __forceinline__ void rayBudgetRecordPrimaryLaunch(int ray_idx)
+{
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    if (launchParams.enableRayBudgeting && launchParams.rayBudgetRayCountBuffer) {
+        launchParams.rayBudgetRayCountBuffer[ray_idx] += 1u;
+    }
+#else
+    (void)ray_idx;
+#endif
+}
+
 //=============================================================================
 // RAY BUDGET DIVERGENCE HELPERS
 //=============================================================================

@@ -878,6 +878,12 @@ void Viewer::ProcessInputs()
 
 void Viewer::TakeSnapshot(std::string filename, bool overlayColormap)
 {
+    const bool rayBudgetHeatmap = renderer->isRayBudgetDiagnosticsViewEnabled() &&
+                                  renderer->isRayBudgetingEnabled();
+    if (rayBudgetHeatmap) {
+        overlayColormap = false;
+    }
+
     // Get framebuffer data and resolution
     // Use viewport resolution since the displayed framebuffer is at viewport size (upscaled from frame resolution)
     uint2 res = renderer->getViewPortResolution();
@@ -979,6 +985,13 @@ void Viewer::TakeSnapshot(std::string filename, bool overlayColormap)
     {
         std::cout << "Frame saved to: " << filename << " (" << res.x << "x" << res.y << ")"
                   << (overlayColormap ? " with colorbar" : "") << std::endl;
+        if (rayBudgetHeatmap) {
+            const RayBudgetDiagnosticsStats stats = renderer->getRayBudgetDiagnosticsStats();
+            if (stats.valid) {
+                std::cout << "Ray-budget heatmap range: min=" << stats.minRayCount
+                          << ", max=" << stats.maxRayCount << std::endl;
+            }
+        }
     }
     else
     {
@@ -1174,7 +1187,11 @@ void Viewer::DrawGUI()
 
         {
             const float frameTimeMs = renderer->getAvgFrameTime();
-            ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", frameTimeMs, 1000.0f / frameTimeMs);
+            if (frameTimeMs > 1e-6f) {
+                ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", frameTimeMs, 1000.0f / frameTimeMs);
+            } else {
+                ImGui::Text("Application average collecting...");
+            }
         }
 
         // Convert render scale to percentage for UI display
@@ -1336,6 +1353,31 @@ void Viewer::DrawGUI()
                 }
                 ImGui::SetItemTooltip("Reproject skipped pixels to reduce ghosting during camera movement");
             }
+
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+            if (ImGui::TreeNodeEx("Diagnostics", ImGuiTreeNodeFlags_SpanAvailWidth))
+            {
+                bool showHeatmap = renderer->isRayBudgetDiagnosticsViewEnabled();
+                if (ImGui::Checkbox("Heatmap View", &showHeatmap))
+                {
+                    renderer->setRayBudgetDiagnosticsViewEnabled(showHeatmap);
+                }
+                ImGui::SetItemTooltip("Displays a normalized turbo heatmap of primary camera-ray launches per pixel.");
+
+                RayBudgetDiagnosticsStats stats = renderer->getRayBudgetDiagnosticsStats();
+                if (showHeatmap && stats.valid)
+                {
+                    ImGui::Text("Launch Range: %u .. %u", stats.minRayCount, stats.maxRayCount);
+                    ImGui::TextDisabled("Normalized by the current max launch count.");
+                }
+                else
+                {
+                    ImGui::TextDisabled("Heatmap data appears after the next render.");
+                }
+
+                ImGui::TreePop();
+            }
+#endif
 
             ImGui::Unindent();
         }

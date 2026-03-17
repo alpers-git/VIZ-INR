@@ -392,6 +392,8 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         }
     }
 
+    rayBudgetRecordPrimaryLaunch(pixel_idx);
+
     uint2 pixel_id   = make_uint2(x, y);
     uint2 resolution = make_uint2(width, height);
 

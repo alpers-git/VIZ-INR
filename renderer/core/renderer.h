@@ -68,6 +68,13 @@ struct MemoryStats {
     float getTotalMB() const { return getTotalBytes() / (1024.0f * 1024.0f); }
 };
 
+struct RayBudgetDiagnosticsStats {
+    bool valid = false;
+    uint2 sourceResolution = {0, 0};
+    unsigned int minRayCount = 0;
+    unsigned int maxRayCount = 0;
+};
+
 //=============================================================================
 // RENDERING STRATEGY ENUM
 //=============================================================================
@@ -256,6 +263,9 @@ public:
     unsigned int getRayBudgetMaxSkipFrames() const;
     void setRayBudgetDivergencePercentile(float percentile);  // 0-1: fraction of pixels to re-render
     float getRayBudgetDivergencePercentile() const;
+    void setRayBudgetDiagnosticsViewEnabled(bool enable);
+    bool isRayBudgetDiagnosticsViewEnabled() const;
+    RayBudgetDiagnosticsStats getRayBudgetDiagnosticsStats() const;
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     void setSTBNRenderFraction(float fraction);           // 0-1: fraction of pixels rendered per frame
@@ -311,6 +321,7 @@ private:
     uint2 viewPortResolution;
     uint2 frameResolution;
     float avgFrameTimeMs = 0.0f;
+    unsigned int avgFrameTimeSampleCount = 0;
     
     struct Impl;
     std::unique_ptr<Impl> pimpl_;

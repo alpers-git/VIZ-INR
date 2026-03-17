@@ -261,6 +261,7 @@ endif()
 
 # Spatial sort curve: OFF = Morton (Z-order), ON = Hilbert curve
 option(USE_HILBERT_SORT "Use Hilbert curve instead of Morton (Z-order) for spatial sorting" OFF)
+option(ENABLE_RAY_BUDGET_DIAGNOSTICS "Enable per-pixel ray budget heatmap diagnostics" OFF)
 # Macrocell construction mode:
 #   0 = UNIFORM  (legacy 8 corners + center, 9 samples/cell)
 #   1 = LATTICE  (half-step lattice, 27 samples/cell)          [default]
@@ -274,6 +275,7 @@ target_compile_definitions(viewer PRIVATE
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
     -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${ENABLE_RAY_BUDGET_DIAGNOSTICS}>:VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS>
     $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)
 
 # Set CUDA-specific compile options for viewer
@@ -336,6 +338,7 @@ target_compile_definitions(offline_viewer PRIVATE
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
     -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${ENABLE_RAY_BUDGET_DIAGNOSTICS}>:VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS>
     $<$<BOOL:${ENABLE_OPTIX}>:ENABLE_OPTIX=1>
     $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)
 set_target_properties(offline_viewer PROPERTIES

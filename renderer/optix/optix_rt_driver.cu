@@ -83,6 +83,8 @@ __global__ void rt_init_rays_kernel(
         }
     }
 
+    rayBudgetRecordPrimaryLaunch(ray_idx);
+
     unsigned int seed = seed_tea(y * width + x, launchParams.frameID);
     float2 jitter = make_float2(randf(seed), randf(seed));
     Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y),

@@ -22,7 +22,9 @@
 #include <ctime>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <vector>
 
 // stb_image for loading STBN textures (implementation linked from imtfn)
 #include "stb_image.h"
@@ -65,6 +67,12 @@ struct Renderer::Impl {
     float* d_ray_budget_cdf;                // 256-bin divergence CDF (device float)
     unsigned int h_ray_budget_histogram[256]; // Host-side copy for percentile scan
     float h_ray_budget_cdf[256];            // Host-side CDF for rank lookup
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    unsigned int* d_ray_budget_ray_count;   // Per-pixel primary camera-ray launches
+    std::vector<unsigned int> h_ray_budget_ray_count;
+    bool ray_budget_diagnostics_view_enabled;
+    RayBudgetDiagnosticsStats ray_budget_diagnostics_stats;
+#endif
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     unsigned char* d_stbn_data;             // All STBN textures packed on device
@@ -161,6 +169,10 @@ struct Renderer::Impl {
              d_ray_budget_divergence(nullptr),
              d_ray_budget_histogram(nullptr),
              d_ray_budget_cdf(nullptr),
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+             d_ray_budget_ray_count(nullptr),
+             ray_budget_diagnostics_view_enabled(false),
+#endif
              d_stbn_data(nullptr),
              stbn_data_size(0),
              d_stbn_sample_count(nullptr),
@@ -224,6 +236,10 @@ struct Renderer::Impl {
         launchParams.rayBudgetDivergenceThreshold = 0.0f;  // No threshold until first frame
         launchParams.rayBudgetDivergencePercentile = 0.2f;  // Default: re-render top 20% divergent
         launchParams.rayBudgetMaxSkipFrames = 5;            // Default max skip
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        launchParams.rayBudgetRayCountBuffer = nullptr;
+        ray_budget_diagnostics_stats.sourceResolution = current_render_resolution;
+#endif
         launchParams.stbnData = nullptr;
         launchParams.stbnTextureCount = 0;
         launchParams.stbnSampleCount = nullptr;
@@ -307,10 +323,21 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_ray_budget_cdf));
             d_ray_budget_cdf = nullptr;
         }
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        if (d_ray_budget_ray_count) {
+            CUDA_CHECK(cudaFree(d_ray_budget_ray_count));
+            d_ray_budget_ray_count = nullptr;
+        }
+#endif
         launchParams.rayBudgetBuffer = nullptr;
         launchParams.rayBudgetDivergenceBuffer = nullptr;
         launchParams.rayBudgetHistogram = nullptr;
         launchParams.rayBudgetDivergenceCDF = nullptr;
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        launchParams.rayBudgetRayCountBuffer = nullptr;
+        h_ray_budget_ray_count.clear();
+        ray_budget_diagnostics_stats = {};
+#endif
 
         // Free STBN buffers
         if (d_stbn_data) {
@@ -439,7 +466,36 @@ struct Renderer::Impl {
         render_framebuffer_size = 0;
         display_framebuffer_size = 0;
     }
-    
+
+    void resetRayBudgetSchedulingState(bool resetStbnSampleCounts) {
+        const size_t pixel_count = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+        if (d_ray_budget_buffer && pixel_count > 0) {
+            CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, pixel_count));
+        }
+        if (d_ray_budget_divergence && pixel_count > 0) {
+            CUDA_CHECK(cudaMemset(d_ray_budget_divergence, 0, pixel_count * sizeof(float)));
+        }
+        if (d_ray_budget_histogram) {
+            CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+        }
+        memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
+        for (int i = 0; i < 256; ++i) {
+            h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
+        }
+        if (d_ray_budget_cdf) {
+            CUDA_CHECK(cudaMemcpy(d_ray_budget_cdf, h_ray_budget_cdf, 256 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        launchParams.rayBudgetDivergenceThreshold = 0.0f;
+
+        if (resetStbnSampleCounts && d_stbn_sample_count && pixel_count > 0) {
+            CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, pixel_count * sizeof(int)));
+        }
+
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        resetRayBudgetDiagnostics();
+#endif
+    }
+
     // Force all pixels to render next frame (for scene parameter changes)
     void forceFullFrameRender() {
         launchParams.forceFullFrame = true;
@@ -449,26 +505,7 @@ struct Renderer::Impl {
     // Reset accumulation buffer to start fresh accumulation
     void resetAccumulation() {
         accumID = 0;
-
-        // Reset ray budget buffer so all pixels render next frame
-        if (d_ray_budget_buffer && current_render_resolution.x > 0 && current_render_resolution.y > 0) {
-            size_t budget_size = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
-            CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
-        }
-        // Reset divergence buffer and histogram
-        if (d_ray_budget_divergence && current_render_resolution.x > 0 && current_render_resolution.y > 0) {
-            size_t div_size = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y * sizeof(float);
-            CUDA_CHECK(cudaMemset(d_ray_budget_divergence, 0, div_size));
-        }
-        if (d_ray_budget_histogram) {
-            CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
-        }
-        memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
-        for (int i = 0; i < 256; ++i) h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
-        if (d_ray_budget_cdf) {
-            CUDA_CHECK(cudaMemcpy(d_ray_budget_cdf, h_ray_budget_cdf, 256 * sizeof(float), cudaMemcpyHostToDevice));
-        }
-        launchParams.rayBudgetDivergenceThreshold = 0.0f;
+        resetRayBudgetSchedulingState(false);
 
         // STBN accumulators are NOT cleared on camera move.
         // Instead, stbnAccumulate() replaces (rather than accumulates) when
@@ -477,6 +514,98 @@ struct Renderer::Impl {
         // This allows STBN ray budgeting to remain active during interaction,
         // providing the frame-rate benefit of partial-pixel rendering.
     }
+
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    void resetRayBudgetDiagnostics() {
+        ray_budget_diagnostics_stats = {};
+        ray_budget_diagnostics_stats.sourceResolution = current_render_resolution;
+
+        const size_t pixel_count = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+        if (d_ray_budget_ray_count && pixel_count > 0) {
+            CUDA_CHECK(cudaMemset(d_ray_budget_ray_count, 0, pixel_count * sizeof(unsigned int)));
+        }
+        h_ray_budget_ray_count.assign(pixel_count, 0u);
+    }
+
+    static float3 turboColor(float t) {
+        const float x = std::clamp(t, 0.0f, 1.0f);
+        const float x2 = x * x;
+        const float x3 = x2 * x;
+        const float x4 = x3 * x;
+        const float x5 = x4 * x;
+
+        return make_float3(
+            std::clamp(0.13572138f + 4.61539260f * x - 42.66032258f * x2 + 132.13108234f * x3 - 152.94239396f * x4 + 59.28637943f * x5, 0.0f, 1.0f),
+            std::clamp(0.09140261f + 2.19418839f * x + 4.84296658f * x2 - 14.18503333f * x3 + 4.27729857f * x4 + 2.82956604f * x5, 0.0f, 1.0f),
+            std::clamp(0.10667330f + 12.64194608f * x - 60.58204836f * x2 + 110.36276771f * x3 - 89.90310912f * x4 + 27.34824973f * x5, 0.0f, 1.0f)
+        );
+    }
+
+    static unsigned char heatmapByte(float x) {
+        return static_cast<unsigned char>(std::clamp(x, 0.0f, 1.0f) * 255.0f);
+    }
+
+    bool shouldDisplayRayBudgetDiagnostics() const {
+        return ray_budget_diagnostics_view_enabled &&
+               launchParams.enableRayBudgeting &&
+               d_ray_budget_ray_count &&
+               h_display_framebuffer &&
+               current_render_resolution.x > 0 &&
+               current_render_resolution.y > 0 &&
+               current_display_resolution.x > 0 &&
+               current_display_resolution.y > 0;
+    }
+
+    void updateRayBudgetDiagnosticsDisplay() {
+        if (!shouldDisplayRayBudgetDiagnostics()) {
+            ray_budget_diagnostics_stats.valid = false;
+            return;
+        }
+
+        const size_t pixel_count = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+        if (h_ray_budget_ray_count.size() != pixel_count) {
+            h_ray_budget_ray_count.resize(pixel_count);
+        }
+
+        CUDA_CHECK(cudaMemcpy(h_ray_budget_ray_count.data(), d_ray_budget_ray_count,
+                              pixel_count * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+
+        unsigned int min_count = std::numeric_limits<unsigned int>::max();
+        unsigned int max_count = 0;
+        for (unsigned int count : h_ray_budget_ray_count) {
+            min_count = std::min(min_count, count);
+            max_count = std::max(max_count, count);
+        }
+        if (min_count == std::numeric_limits<unsigned int>::max()) {
+            min_count = 0;
+        }
+
+        ray_budget_diagnostics_stats.valid = true;
+        ray_budget_diagnostics_stats.sourceResolution = current_render_resolution;
+        ray_budget_diagnostics_stats.minRayCount = min_count;
+        ray_budget_diagnostics_stats.maxRayCount = max_count;
+
+        const unsigned int src_w = current_render_resolution.x;
+        const unsigned int src_h = current_render_resolution.y;
+        const unsigned int dst_w = current_display_resolution.x;
+        const unsigned int dst_h = current_display_resolution.y;
+        const float inv_max = (max_count > 0) ? (1.0f / static_cast<float>(max_count)) : 0.0f;
+
+        for (unsigned int y = 0; y < dst_h; ++y) {
+            const unsigned int src_y = std::min(static_cast<unsigned int>((static_cast<unsigned long long>(y) * src_h) / dst_h), src_h - 1u);
+            for (unsigned int x = 0; x < dst_w; ++x) {
+                const unsigned int src_x = std::min(static_cast<unsigned int>((static_cast<unsigned long long>(x) * src_w) / dst_w), src_w - 1u);
+                const unsigned int count = h_ray_budget_ray_count[src_y * src_w + src_x];
+                const float3 color = turboColor(static_cast<float>(count) * inv_max);
+                const size_t idx = (static_cast<size_t>(y) * dst_w + x) * 4u;
+                h_display_framebuffer[idx + 0] = heatmapByte(color.x);
+                h_display_framebuffer[idx + 1] = heatmapByte(color.y);
+                h_display_framebuffer[idx + 2] = heatmapByte(color.z);
+                h_display_framebuffer[idx + 3] = 255u;
+            }
+        }
+    }
+#endif
     
     // Allocate or reallocate framebuffers only if size changed
     void ensureFramebuffers(uint2 renderRes, uint2 displayRes) {
@@ -554,6 +683,19 @@ struct Renderer::Impl {
             for (int i = 0; i < 256; ++i) h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
             CUDA_CHECK(cudaMemcpy(d_ray_budget_cdf, h_ray_budget_cdf, 256 * sizeof(float), cudaMemcpyHostToDevice));
             launchParams.rayBudgetDivergenceCDF = d_ray_budget_cdf;
+
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+            if (d_ray_budget_ray_count) {
+                CUDA_CHECK(cudaFree(d_ray_budget_ray_count));
+                d_ray_budget_ray_count = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_ray_count, budget_size * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(d_ray_budget_ray_count, 0, budget_size * sizeof(unsigned int)));
+            launchParams.rayBudgetRayCountBuffer = d_ray_budget_ray_count;
+            h_ray_budget_ray_count.assign(budget_size, 0u);
+            ray_budget_diagnostics_stats = {};
+            ray_budget_diagnostics_stats.sourceResolution = renderRes;
+#endif
 
             // Allocate STBN per-pixel sample counter (colors stored in accumBuffer)
             if (d_stbn_sample_count) {
@@ -1351,7 +1493,9 @@ void Renderer::render() {
 
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<float, std::milli> duration = end - start;
-    avgFrameTimeMs = (avgFrameTimeMs*pimpl_->accumID + duration.count()) / (float)(pimpl_->accumID + 1);
+    avgFrameTimeMs = ((avgFrameTimeMs * static_cast<float>(avgFrameTimeSampleCount)) + duration.count())
+        / static_cast<float>(avgFrameTimeSampleCount + 1u);
+    avgFrameTimeSampleCount++;
 
     pimpl_->accumID++;
     // Increment frame counter for next frame
@@ -1486,6 +1630,10 @@ void Renderer::render() {
         // Clear histogram for next frame
         CUDA_CHECK(cudaMemsetAsync(pimpl_->d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
     }
+
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    pimpl_->updateRayBudgetDiagnosticsDisplay();
+#endif
 }
 
 void* Renderer::getFramebuffer() const {
@@ -1644,6 +1792,7 @@ void Renderer::forceFullFrameRender() {
 
 void Renderer::resetFrameTime() {
     avgFrameTimeMs = 0.0f;
+    avgFrameTimeSampleCount = 0;
 }
 
 
@@ -1972,23 +2121,12 @@ void Renderer::setEnableRayBudgeting(bool enable) {
         pimpl_->resetAccumulation();
     }
     pimpl_->launchParams.enableRayBudgeting = enable;
-    if (!enable && pimpl_->current_render_resolution.x > 0 && pimpl_->current_render_resolution.y > 0) {
-        // Clear all ray budget buffers when disabling so re-enable starts fresh
-        size_t budget_size = static_cast<size_t>(pimpl_->current_render_resolution.x) *
-                             pimpl_->current_render_resolution.y;
-        if (pimpl_->d_ray_budget_buffer)
-            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_buffer, 0, budget_size));
-        if (pimpl_->d_ray_budget_divergence)
-            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_divergence, 0, budget_size * sizeof(float)));
-        if (pimpl_->d_ray_budget_histogram)
-            CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
-        for (int i = 0; i < 256; ++i) pimpl_->h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
-        if (pimpl_->d_ray_budget_cdf)
-            CUDA_CHECK(cudaMemcpy(pimpl_->d_ray_budget_cdf, pimpl_->h_ray_budget_cdf,
-                                  256 * sizeof(float), cudaMemcpyHostToDevice));
-        memset(pimpl_->h_ray_budget_histogram, 0, sizeof(pimpl_->h_ray_budget_histogram));
-        pimpl_->launchParams.rayBudgetDivergenceThreshold = 0.0f;
+    pimpl_->resetRayBudgetSchedulingState(true);
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    if (!enable) {
+        pimpl_->ray_budget_diagnostics_view_enabled = false;
     }
+#endif
     resetFrameTime();
 }
 
@@ -1998,6 +2136,7 @@ bool Renderer::isRayBudgetingEnabled() const {
 
 void Renderer::setRayBudgetMaxSkipFrames(unsigned int maxSkip) {
     pimpl_->launchParams.rayBudgetMaxSkipFrames = maxSkip;
+    pimpl_->resetRayBudgetSchedulingState(false);
     resetFrameTime();
 }
 
@@ -2008,6 +2147,7 @@ unsigned int Renderer::getRayBudgetMaxSkipFrames() const {
 void Renderer::setRayBudgetDivergencePercentile(float percentile) {
     percentile = std::max(0.0f, std::min(1.0f, percentile));
     pimpl_->launchParams.rayBudgetDivergencePercentile = percentile;
+    pimpl_->resetRayBudgetSchedulingState(false);
     resetFrameTime();
 }
 
@@ -2019,16 +2159,7 @@ void Renderer::setRayBudgetMode(int mode) {
     mode = std::max(0, std::min(3, mode));  // 0 = var-thre, 1 = stbn-thre, 2 = var-stbn, 3 = quant-stbn
     if (mode == pimpl_->launchParams.rayBudgetMode) return;
     pimpl_->launchParams.rayBudgetMode = mode;
-
-    // Clear BOTH buffer sets so the new mode doesn't show stale data
-    pimpl_->resetAccumulation();
-
-    // Also clear STBN sample counts so the new mode doesn't see stale per-pixel counts.
-    if (pimpl_->d_stbn_sample_count && pimpl_->current_render_resolution.x > 0) {
-        size_t npix = static_cast<size_t>(pimpl_->current_render_resolution.x)
-                    * pimpl_->current_render_resolution.y;
-        cudaMemset(pimpl_->d_stbn_sample_count, 0, npix * sizeof(int));
-    }
+    pimpl_->resetRayBudgetSchedulingState(true);
     resetFrameTime();
 }
 
@@ -2039,6 +2170,7 @@ int Renderer::getRayBudgetMode() const {
 void Renderer::setSTBNRenderFraction(float fraction) {
     fraction = std::max(0.01f, std::min(1.0f, fraction));
     pimpl_->launchParams.stbnRenderFraction = fraction;
+    pimpl_->resetRayBudgetSchedulingState(false);
     resetFrameTime();
 }
 
@@ -2049,6 +2181,8 @@ float Renderer::getSTBNRenderFraction() const {
 void Renderer::setSTBNAdaptivity(float adaptivity) {
     adaptivity = std::max(0.0f, std::min(1.0f, adaptivity));
     pimpl_->launchParams.stbnAdaptivity = adaptivity;
+    pimpl_->resetRayBudgetSchedulingState(false);
+    resetFrameTime();
 }
 
 float Renderer::getSTBNAdaptivity() const {
@@ -2057,6 +2191,35 @@ float Renderer::getSTBNAdaptivity() const {
 
 void Renderer::setEnableReprojection(bool enable) {
     pimpl_->launchParams.enableReprojection = enable;
+    pimpl_->resetRayBudgetSchedulingState(false);
+    resetFrameTime();
+}
+
+void Renderer::setRayBudgetDiagnosticsViewEnabled(bool enable) {
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    pimpl_->ray_budget_diagnostics_view_enabled = enable && pimpl_->launchParams.enableRayBudgeting;
+    if (!pimpl_->ray_budget_diagnostics_view_enabled) {
+        pimpl_->ray_budget_diagnostics_stats.valid = false;
+    }
+#else
+    (void)enable;
+#endif
+}
+
+bool Renderer::isRayBudgetDiagnosticsViewEnabled() const {
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    return pimpl_->ray_budget_diagnostics_view_enabled && pimpl_->launchParams.enableRayBudgeting;
+#else
+    return false;
+#endif
+}
+
+RayBudgetDiagnosticsStats Renderer::getRayBudgetDiagnosticsStats() const {
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    return pimpl_->ray_budget_diagnostics_stats;
+#else
+    return {};
+#endif
 }
 
 bool Renderer::isReprojectionEnabled() const {
