@@ -169,6 +169,18 @@ void mwf_traverse_kernel(
                 return dda::TraverseAction::PAUSE;
             }
 
+            // Precompute distance factor for confidence-weighted culling
+            float distance_factor = 0.0f;
+            {
+                float cullStart = launchParams.distanceCullStart;
+                if (cullStart > 0.0f) {
+                    float t_world_pre = range_x + t_grid * inv_grid_dir_length;
+                    float effective_start = cullStart * (1.0f - launchParams.distanceCullBias);
+                    if (t_world_pre > effective_start)
+                        distance_factor = fminf((t_world_pre - effective_start) / cullStart, 1.0f);
+                }
+            }
+
             float u = randf(seed);
             float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
 
@@ -227,32 +239,27 @@ void mwf_traverse_kernel(
                 }
             }
 
-            // Distance culling: probabilistically skip INR for distant cells
-            {
-                float cullStart = launchParams.distanceCullStart;
-                if (cullStart > 0.0f) {
-                    float cullBias = launchParams.distanceCullBias;
-                    float effective_start = cullStart * (1.0f - cullBias);
-                    if (t_world > effective_start) {
-                        float p_skip = fminf((t_world - effective_start) / cullStart, 1.0f);
-                        if (randf(seed) < p_skip) {
-                            float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
-                            float4 color = applyTransferFunction(scalar);
-                            if (collision_product < color.w) {
-                                float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
-                                float w = expf(-eff_tau);
-                                atomicAdd(&extras.mis_weight_sum, w);
-                                atomicAdd(&extras.mis_weighted_color.x, w * color.x);
-                                atomicAdd(&extras.mis_weighted_color.y, w * color.y);
-                                atomicAdd(&extras.mis_weighted_color.z, w * color.z);
-                                if (t_world < extras.best_hit_t) {
-                                    extras.best_hit_t = t_world;
-                                    extras.best_hit_value = scalar;
-                                }
-                            }
-                            continue;
+            // Distance culling: confidence-weighted skip for distant cells
+            if (distance_factor > 0.0f) {
+                float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
+                float confidence = 1.0f / (1.0f + (mm.y - mm.x) * 20.0f);
+                float p_skip = distance_factor * confidence;
+                if (randf(seed) < p_skip) {
+                    float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
+                    float4 color = applyTransferFunction(scalar);
+                    if (collision_product < color.w) {
+                        float eff_tau = fmaxf(extras.accumulated_tau, extras.resolved_tau);
+                        float w = expf(-eff_tau);
+                        atomicAdd(&extras.mis_weight_sum, w);
+                        atomicAdd(&extras.mis_weighted_color.x, w * color.x);
+                        atomicAdd(&extras.mis_weighted_color.y, w * color.y);
+                        atomicAdd(&extras.mis_weighted_color.z, w * color.z);
+                        if (t_world < extras.best_hit_t) {
+                            extras.best_hit_t = t_world;
+                            extras.best_hit_value = scalar;
                         }
                     }
+                    continue;
                 }
             }
 

@@ -312,6 +312,18 @@ void wf_traverse_kernel(
                 return dda::TraverseAction::PAUSE;  // Yield to prevent timeout
             }
 
+            // Precompute distance factor for confidence-weighted culling
+            float distance_factor = 0.0f;
+            {
+                float cullStart = launchParams.distanceCullStart;
+                if (cullStart > 0.0f) {
+                    float t_world_pre = range_x + t_grid * inv_grid_dir_length;
+                    float effective_start = cullStart * (1.0f - launchParams.distanceCullBias);
+                    if (t_world_pre > effective_start)
+                        distance_factor = fminf((t_world_pre - effective_start) / cullStart, 1.0f);
+                }
+            }
+
             // Sample exponential distance
             float u = randf(seed);
             float step_grid = -__logf(1.0f - u) * inv_majorant * dt * grid_dir_length;
@@ -357,25 +369,20 @@ void wf_traverse_kernel(
                 }
             }
 
-            // Distance culling: probabilistically skip INR for distant cells
-            {
-                float cullStart = launchParams.distanceCullStart;
-                if (cullStart > 0.0f) {
-                    float cullBias = launchParams.distanceCullBias;
-                    float effective_start = cullStart * (1.0f - cullBias);
-                    if (t_world > effective_start) {
-                        float p_skip = fminf((t_world - effective_start) / cullStart, 1.0f);
-                        if (randf(seed) < p_skip) {
-                            float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
-                            float4 color = applyTransferFunction(scalar);
-                            if (randf(seed) * majorant < color.w) {
-                                state.sample = scalar;
-                                state.set_active(false);
-                                return dda::TraverseAction::STOP;
-                            }
-                            continue;
-                        }
+            // Distance culling: confidence-weighted skip for distant cells
+            if (distance_factor > 0.0f) {
+                float2 mm = grid.getMinMax(cellIdx.x, cellIdx.y, cellIdx.z);
+                float confidence = 1.0f / (1.0f + (mm.y - mm.x) * 20.0f);
+                float p_skip = distance_factor * confidence;
+                if (randf(seed) < p_skip) {
+                    float scalar = grid.getExpectedValue(cellIdx.x, cellIdx.y, cellIdx.z);
+                    float4 color = applyTransferFunction(scalar);
+                    if (randf(seed) * majorant < color.w) {
+                        state.sample = scalar;
+                        state.set_active(false);
+                        return dda::TraverseAction::STOP;
                     }
+                    continue;
                 }
             }
 

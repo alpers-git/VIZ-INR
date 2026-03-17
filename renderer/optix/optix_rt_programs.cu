@@ -264,6 +264,14 @@ extern "C" __global__ void __intersection__delta_track()
     constexpr int MAX_STEPS = 64;
 
     for (int step = 0; step < MAX_STEPS && t < t_exit; ++step) {
+        // Precompute distance factor for confidence-weighted culling
+        float distance_factor = 0.0f;
+        if (params.distanceCullStart > 0.0f) {
+            float effective_start = params.distanceCullStart * (1.0f - params.distanceCullBias);
+            if (t > effective_start)
+                distance_factor = fminf((t - effective_start) / params.distanceCullStart, 1.0f);
+        }
+
         float u = randf_local(seed);
         t += -__logf(1.0f - u) * inv_majorant * dt;
         if (t >= t_exit || t >= ray_tmax) break;
@@ -293,22 +301,21 @@ extern "C" __global__ void __intersection__delta_track()
             }
         }
 
-        // ── Distance culling ──
-        if (params.distanceCullStart > 0.0f) {
-            float effective_start = params.distanceCullStart * (1.0f - params.distanceCullBias);
-            if (t > effective_start) {
-                float p_skip = fminf((t - effective_start) / params.distanceCullStart, 1.0f);
-                if (randf_local(seed) < p_skip) {
-                    float scalar = (params.d_ev)
-                        ? params.d_ev[cell_linear]
-                        : (params.d_minmax ? (params.d_minmax[cell_linear].x + params.d_minmax[cell_linear].y) * 0.5f : 0.0f);
-                    float coll_product = randf_local(seed) * majorant;
-                    optixSetPayload_0(seed);
-                    optixSetPayload_1(1u | 2u);   // found + homog (reuse homog path)
-                    optixSetPayload_2(__float_as_uint(coll_product));
-                    optixReportIntersection(t, 0, __float_as_uint(scalar));
-                    return;
-                }
+        // ── Distance culling: confidence-weighted skip ──
+        if (distance_factor > 0.0f && params.d_minmax) {
+            float2 mm = params.d_minmax[cell_linear];
+            float confidence = 1.0f / (1.0f + (mm.y - mm.x) * 20.0f);
+            float p_skip = distance_factor * confidence;
+            if (randf_local(seed) < p_skip) {
+                float scalar = (params.d_ev)
+                    ? params.d_ev[cell_linear]
+                    : (mm.x + mm.y) * 0.5f;
+                float coll_product = randf_local(seed) * majorant;
+                optixSetPayload_0(seed);
+                optixSetPayload_1(1u | 2u);   // found + homog (reuse homog path)
+                optixSetPayload_2(__float_as_uint(coll_product));
+                optixReportIntersection(t, 0, __float_as_uint(scalar));
+                return;
             }
         }
 

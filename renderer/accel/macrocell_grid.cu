@@ -814,7 +814,7 @@ void MacrocellGrid::resetToTime(float time) {
         time,
         temporalRange
     );
-    
+
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("ERROR: Grid interpolation failed: %s\n", cudaGetErrorString(err));
