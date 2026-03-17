@@ -499,6 +499,261 @@ __global__ void interpolateTemporalGrids(
     }
 }
 
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+//=============================================================================
+// KERNELS - Fritsch-Carlson Monotone Cubic Hermite Temporal Interpolation
+//=============================================================================
+
+// Maximum temporal grids the tangent kernel can handle per cell.
+// Local arrays of this size live in L1-cached local memory; only runs once.
+#define MAX_TEMPORAL_GRIDS_HERMITE 64
+
+/**
+ * @brief Compute Fritsch-Carlson monotone-preserving tangents for every spatial cell.
+ *
+ * One thread per spatial cell.  For each cell, loads the n temporal min/max
+ * values, computes secants, initialises tangents, then applies the
+ * Fritsch-Carlson monotonicity limiter independently for the min and max
+ * channels.  Output tangents are dy/dt (physical units).
+ *
+ * Run once after all temporal grids have been computed.
+ */
+__global__ void computeFritschCarlsonTangentsKernel(
+    float2*       d_tangents,          // [numGrids][spatialSize] - (tangent_min, tangent_max)
+    const float2* d_temporal_minmax,   // [numGrids][spatialSize] - (min, max)
+    uint3         dims,
+    unsigned int  numGrids,
+    float         h)                   // interval width = (tMax - tMin) / (numGrids - 1)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    if (x >= (int)dims.x || y >= (int)dims.y || z >= (int)dims.z) return;
+
+    const size_t spatialSize = (size_t)dims.x * dims.y * dims.z;
+    const int    spatialIdx  = z * dims.x * dims.y + y * dims.x + x;
+    const int    n           = (int)numGrids;
+    const float  inv_h       = 1.0f / h;
+
+    // Reusable per-channel arrays (process min then max sequentially to save stack)
+    float vals[MAX_TEMPORAL_GRIDS_HERMITE];
+    float delta[MAX_TEMPORAL_GRIDS_HERMITE];   // n-1 secants
+    float m[MAX_TEMPORAL_GRIDS_HERMITE];        // n tangents
+
+    // ---- Helper lambda-style macro: FC tangent computation for one channel ----
+    // (Duplicating the logic explicitly for min and max to avoid function-pointer overhead)
+
+    // ===================== MIN CHANNEL =====================
+    for (int k = 0; k < n; k++)
+        vals[k] = d_temporal_minmax[k * spatialSize + spatialIdx].x;
+
+    // Secants
+    for (int k = 0; k < n - 1; k++)
+        delta[k] = (vals[k + 1] - vals[k]) * inv_h;
+
+    // Initial tangents (3-point average at interior, one-sided at boundary)
+    m[0]     = delta[0];
+    m[n - 1] = delta[n - 2];
+    for (int k = 1; k < n - 1; k++) {
+        if (delta[k - 1] * delta[k] <= 0.0f)
+            m[k] = 0.0f;
+        else
+            m[k] = 0.5f * (delta[k - 1] + delta[k]);
+    }
+
+    // Fritsch-Carlson limiter
+    for (int k = 0; k < n - 1; k++) {
+        if (fabsf(delta[k]) < 1e-30f) {
+            m[k]     = 0.0f;
+            m[k + 1] = 0.0f;
+        } else {
+            float alpha = m[k]     / delta[k];
+            float beta  = m[k + 1] / delta[k];
+            float r2    = alpha * alpha + beta * beta;
+            if (r2 > 9.0f) {
+                float tau = 3.0f * rsqrtf(r2);
+                m[k]     = tau * alpha * delta[k];
+                m[k + 1] = tau * beta  * delta[k];
+            }
+        }
+    }
+
+    // Write min tangents (into .x of output)
+    for (int k = 0; k < n; k++)
+        d_tangents[k * spatialSize + spatialIdx].x = m[k];
+
+    // ===================== MAX CHANNEL =====================
+    for (int k = 0; k < n; k++)
+        vals[k] = d_temporal_minmax[k * spatialSize + spatialIdx].y;
+
+    for (int k = 0; k < n - 1; k++)
+        delta[k] = (vals[k + 1] - vals[k]) * inv_h;
+
+    m[0]     = delta[0];
+    m[n - 1] = delta[n - 2];
+    for (int k = 1; k < n - 1; k++) {
+        if (delta[k - 1] * delta[k] <= 0.0f)
+            m[k] = 0.0f;
+        else
+            m[k] = 0.5f * (delta[k - 1] + delta[k]);
+    }
+
+    for (int k = 0; k < n - 1; k++) {
+        if (fabsf(delta[k]) < 1e-30f) {
+            m[k]     = 0.0f;
+            m[k + 1] = 0.0f;
+        } else {
+            float alpha = m[k]     / delta[k];
+            float beta  = m[k + 1] / delta[k];
+            float r2    = alpha * alpha + beta * beta;
+            if (r2 > 9.0f) {
+                float tau = 3.0f * rsqrtf(r2);
+                m[k]     = tau * alpha * delta[k];
+                m[k + 1] = tau * beta  * delta[k];
+            }
+        }
+    }
+
+    for (int k = 0; k < n; k++)
+        d_tangents[k * spatialSize + spatialIdx].y = m[k];
+}
+
+/**
+ * @brief Hermite cubic interpolation with analytical envelope correction.
+ *
+ * For each spatial cell, evaluates the cubic Hermite spline at the target time
+ * using precomputed Fritsch-Carlson tangents.  Then solves the derivative
+ * (a quadratic in s) to find any interior critical points of the cubic within
+ * the interval.  The output min bound is expanded downward (fminf) and the
+ * output max bound expanded upward (fmaxf) to absorb any cubic extrema,
+ * giving bounds that are tight yet never narrower than the spline's own
+ * predicted range within the interval.
+ */
+__global__ void interpolateTemporalGridsHermite(
+    float2*       d_minmax,            // Output: current working grid
+    float*        d_ev,                // Output: expected value grid (may be nullptr)
+    const float2* d_temporal_minmax,   // Input:  all temporal grids
+    const float2* d_tangents,          // Input:  F-C tangents per temporal knot
+    uint3         dims,
+    unsigned int  numGrids,
+    float         targetTime,
+    float2        temporalRange)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    int z = blockIdx.z * blockDim.z + threadIdx.z;
+    if (x >= (int)dims.x || y >= (int)dims.y || z >= (int)dims.z) return;
+
+    const size_t spatialSize = (size_t)dims.x * dims.y * dims.z;
+    const int    spatialIdx  = z * dims.x * dims.y + y * dims.x + x;
+
+    // Map target time to normalised [0, 1] → grid-index space
+    float normalizedTime = (targetTime - temporalRange.x) / (temporalRange.y - temporalRange.x);
+    normalizedTime = fmaxf(0.0f, fminf(1.0f, normalizedTime));
+
+    float gridIndexFloat = normalizedTime * (numGrids - 1);
+    int i0 = (int)floorf(gridIndexFloat);
+    int i1 = i0 + 1;
+    i0 = max(0, min(i0, (int)numGrids - 1));
+    i1 = max(0, min(i1, (int)numGrids - 1));
+
+    float s = gridIndexFloat - floorf(gridIndexFloat);
+    if (i0 == i1) s = 0.0f;
+
+    // Interval width in time units
+    float h = (temporalRange.y - temporalRange.x) / fmaxf((float)(numGrids - 1), 1.0f);
+
+    // Load endpoint values and tangents
+    float2 v0 = d_temporal_minmax[i0 * spatialSize + spatialIdx];
+    float2 v1 = d_temporal_minmax[i1 * spatialSize + spatialIdx];
+    float2 t0 = d_tangents       [i0 * spatialSize + spatialIdx];
+    float2 t1 = d_tangents       [i1 * spatialSize + spatialIdx];
+
+    // Hermite basis polynomials evaluated at s
+    float s2  = s * s;
+    float s3  = s2 * s;
+    float h00 =  2.0f * s3 - 3.0f * s2 + 1.0f;
+    float h10 =         s3 - 2.0f * s2 + s;
+    float h01 = -2.0f * s3 + 3.0f * s2;
+    float h11 =         s3 -        s2;
+
+    // Evaluate the cubic for both channels
+    float2 result;
+    result.x = h00 * v0.x + h10 * h * t0.x + h01 * v1.x + h11 * h * t1.x;
+    result.y = h00 * v0.y + h10 * h * t0.y + h01 * v1.y + h11 * h * t1.y;
+
+    // ---- Analytical envelope: solve p'(s) = A s² + B s + C = 0 ----
+    // Expand bounds to absorb any interior cubic extrema in this interval.
+    // For the min channel we only expand downward; for max, only upward.
+
+    // -- min channel --
+    {
+        float hm0 = h * t0.x;
+        float hm1 = h * t1.x;
+        float A =  6.0f * (v0.x - v1.x) + 3.0f * (hm0 + hm1);
+        float B =  6.0f * (v1.x - v0.x) - (4.0f * hm0 + 2.0f * hm1);
+        float C =  hm0;
+
+        float disc = B * B - 4.0f * A * C;
+        if (disc >= 0.0f && fabsf(A) > 1e-20f) {
+            float sqrtD = sqrtf(disc);
+            float inv2A = 0.5f / A;
+            float sc0 = (-B + sqrtD) * inv2A;
+            float sc1 = (-B - sqrtD) * inv2A;
+            // Evaluate p(sc) only at valid interior roots
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float sc = (j == 0) ? sc0 : sc1;
+                if (sc > 0.0f && sc < 1.0f) {
+                    float sc2 = sc * sc, sc3 = sc2 * sc;
+                    float val = (2.0f*sc3 - 3.0f*sc2 + 1.0f) * v0.x
+                              + (sc3 - 2.0f*sc2 + sc)         * hm0
+                              + (-2.0f*sc3 + 3.0f*sc2)        * v1.x
+                              + (sc3 - sc2)                    * hm1;
+                    result.x = fminf(result.x, val);
+                }
+            }
+        }
+    }
+
+    // -- max channel --
+    {
+        float hm0 = h * t0.y;
+        float hm1 = h * t1.y;
+        float A =  6.0f * (v0.y - v1.y) + 3.0f * (hm0 + hm1);
+        float B =  6.0f * (v1.y - v0.y) - (4.0f * hm0 + 2.0f * hm1);
+        float C =  hm0;
+
+        float disc = B * B - 4.0f * A * C;
+        if (disc >= 0.0f && fabsf(A) > 1e-20f) {
+            float sqrtD = sqrtf(disc);
+            float inv2A = 0.5f / A;
+            float sc0 = (-B + sqrtD) * inv2A;
+            float sc1 = (-B - sqrtD) * inv2A;
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                float sc = (j == 0) ? sc0 : sc1;
+                if (sc > 0.0f && sc < 1.0f) {
+                    float sc2 = sc * sc, sc3 = sc2 * sc;
+                    float val = (2.0f*sc3 - 3.0f*sc2 + 1.0f) * v0.y
+                              + (sc3 - 2.0f*sc2 + sc)         * hm0
+                              + (-2.0f*sc3 + 3.0f*sc2)        * v1.y
+                              + (sc3 - sc2)                    * hm1;
+                    result.y = fmaxf(result.y, val);
+                }
+            }
+        }
+    }
+
+    d_minmax[spatialIdx] = result;
+
+    if (d_ev) {
+        d_ev[spatialIdx] = (result.x + result.y) * 0.5f;
+    }
+}
+
+#endif // HERMITE_TEMPORAL_INTERPOLATION
+
 //=============================================================================
 // KERNELS - Majorant Update
 //=============================================================================
@@ -607,13 +862,23 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
     if (numTemporalGrids > 1) {
         size_t temporalSize = spatialCells * numTemporalGrids;
         CUDA_CHECK(cudaMalloc(&d_temporal_minmax, temporalSize * sizeof(float2)));
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+        CUDA_CHECK(cudaMalloc(&d_temporal_tangents, temporalSize * sizeof(float2)));
+#endif
 
         printf("Macrocell grid allocated (temporal mode):\n");
         printf("  Spatial dims: %u x %u x %u (%zu cells)\n", dims.x, dims.y, dims.z, spatialCells);
         printf("  Temporal grids: %u over range [%.3f, %.3f]\n",
                numTemporalGrids, temporalRange.x, temporalRange.y);
-        printf("  Total memory: %.2f MB\n",
-               (temporalSize * sizeof(float2) + spatialCells * (sizeof(float2) + sizeof(float))) / (1024.0f * 1024.0f));
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+        printf("  Interpolation: Cubic Hermite (Fritsch-Carlson monotone tangents)\n");
+        size_t totalBytes = 2 * temporalSize * sizeof(float2)   // minmax + tangents
+                          + spatialCells * (sizeof(float2) + sizeof(float));
+#else
+        size_t totalBytes = temporalSize * sizeof(float2)
+                          + spatialCells * (sizeof(float2) + sizeof(float));
+#endif
+        printf("  Total memory: %.2f MB\n", totalBytes / (1024.0f * 1024.0f));
     } else {
         d_temporal_minmax = nullptr;
         printf("Macrocell grid allocated (single grid mode):\n");
@@ -727,6 +992,40 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
 
         printf("All temporal grids computed successfully!\n");
 
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+        // Compute Fritsch-Carlson monotone tangents for Hermite interpolation
+        if (numTemporalGrids > MAX_TEMPORAL_GRIDS_HERMITE) {
+            printf("ERROR: numTemporalGrids (%u) exceeds MAX_TEMPORAL_GRIDS_HERMITE (%d)\n",
+                   numTemporalGrids, MAX_TEMPORAL_GRIDS_HERMITE);
+        } else {
+            printf("Computing Fritsch-Carlson tangents for %u temporal grids...\n", numTemporalGrids);
+
+            float h_interval = (temporalRange.y - temporalRange.x) / (float)(numTemporalGrids - 1);
+
+            dim3 tblock(8, 8, 2);
+            dim3 tgrid(
+                (dims.x + tblock.x - 1) / tblock.x,
+                (dims.y + tblock.y - 1) / tblock.y,
+                (dims.z + tblock.z - 1) / tblock.z
+            );
+
+            computeFritschCarlsonTangentsKernel<<<tgrid, tblock>>>(
+                d_temporal_tangents,
+                d_temporal_minmax,
+                dims,
+                numTemporalGrids,
+                h_interval
+            );
+
+            cudaError_t terr = cudaDeviceSynchronize();
+            if (terr != cudaSuccess) {
+                printf("ERROR: Tangent computation failed: %s\n", cudaGetErrorString(terr));
+            } else {
+                printf("Fritsch-Carlson tangents computed.\n");
+            }
+        }
+#endif
+
         // Initialize current grid to first timestamp
         resetToTime(temporalRange.x);
     } else {
@@ -788,12 +1087,17 @@ void MacrocellGrid::resetToTime(float time) {
     if (lowerIdx == upperIdx) t = 0.0f;
     
     // Debug print showing which timesteps contribute (single-line in-place update).
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+    const char* interp_tag = "hermite";
+#else
+    const char* interp_tag = "lerp";
+#endif
     if (lowerIdx == upperIdx) {
-        printf("\r[MacrocellGrid] t=%.4f | grid %d (t=%.4f): 100%% contribution                               ",
-               time, lowerIdx, lowerTime);
+        printf("\r[MacrocellGrid:%s] t=%.4f | grid %d (t=%.4f): 100%%                                  ",
+               interp_tag, time, lowerIdx, lowerTime);
     } else {
-        printf("\r[MacrocellGrid] t=%.4f | grid %d (t=%.4f): %.1f%%, grid %d (t=%.4f): %.1f%% contribution    ",
-               time, lowerIdx, lowerTime, (1.0f - t) * 100.0f, upperIdx, upperTime, t * 100.0f);
+        printf("\r[MacrocellGrid:%s] t=%.4f | grid %d (t=%.4f): %.1f%%, grid %d (t=%.4f): %.1f%%       ",
+               interp_tag, time, lowerIdx, lowerTime, (1.0f - t) * 100.0f, upperIdx, upperTime, t * 100.0f);
     }
     fflush(stdout);
     
@@ -804,7 +1108,19 @@ void MacrocellGrid::resetToTime(float time) {
         (dims.y + block_size.y - 1) / block_size.y,
         (dims.z + block_size.z - 1) / block_size.z
     );
-    
+
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+    interpolateTemporalGridsHermite<<<grid_size, block_size>>>(
+        d_minmax,
+        d_ev,
+        d_temporal_minmax,
+        d_temporal_tangents,
+        dims,
+        numTemporalGrids,
+        time,
+        temporalRange
+    );
+#else
     interpolateTemporalGrids<<<grid_size, block_size>>>(
         d_minmax,
         d_ev,
@@ -814,6 +1130,7 @@ void MacrocellGrid::resetToTime(float time) {
         time,
         temporalRange
     );
+#endif
 
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
@@ -864,6 +1181,12 @@ void MacrocellGrid::cleanup() {
         CUDA_CHECK(cudaFree(d_temporal_minmax));
         d_temporal_minmax = nullptr;
     }
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+    if (d_temporal_tangents) {
+        CUDA_CHECK(cudaFree(d_temporal_tangents));
+        d_temporal_tangents = nullptr;
+    }
+#endif
     if (d_ev) {
         CUDA_CHECK(cudaFree(d_ev));
         d_ev = nullptr;

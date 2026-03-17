@@ -268,6 +268,7 @@ option(ENABLE_RAY_BUDGET_DIAGNOSTICS "Enable per-pixel ray budget heatmap diagno
 #   2 = ADAPTIVE (lattice + interleaved refinement, up to 35 samples/cell)
 #   3 = CONSERVATIVE (lattice + curvature padding, guaranteed bounds)
 set(MACROCELL_CONSTRUCTION_MODE "1" CACHE STRING "Macrocell min/max construction strategy (0/1/2/3)")
+option(HERMITE_TEMPORAL_INTERPOLATION "Use cubic Hermite spline with analytical envelope for temporal macrocell interpolation (instead of linear lerp)" OFF)
 option(VIZINR_PROFILE "Enable profiling printouts (GAS rebuild time, avg iterations)" OFF)
 
 target_compile_definitions(viewer PRIVATE
@@ -275,6 +276,7 @@ target_compile_definitions(viewer PRIVATE
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
     -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${HERMITE_TEMPORAL_INTERPOLATION}>:HERMITE_TEMPORAL_INTERPOLATION>
     $<$<BOOL:${ENABLE_RAY_BUDGET_DIAGNOSTICS}>:VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS>
     $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)
 
@@ -338,6 +340,7 @@ target_compile_definitions(offline_viewer PRIVATE
     -DRENDERER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     $<$<BOOL:${USE_HILBERT_SORT}>:USE_HILBERT_SORT>
     -DMACROCELL_CONSTRUCTION_MODE=${MACROCELL_CONSTRUCTION_MODE}
+    $<$<BOOL:${HERMITE_TEMPORAL_INTERPOLATION}>:HERMITE_TEMPORAL_INTERPOLATION>
     $<$<BOOL:${ENABLE_RAY_BUDGET_DIAGNOSTICS}>:VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS>
     $<$<BOOL:${ENABLE_OPTIX}>:ENABLE_OPTIX=1>
     $<$<BOOL:${VIZINR_PROFILE}>:VIZINR_PROFILE>)

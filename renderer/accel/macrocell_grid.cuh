@@ -48,6 +48,9 @@ struct MacrocellGrid {
     // TEMPORAL GRID DATA (only used when numTemporalGrids > 1)
     //=========================================================================
     float2* d_temporal_minmax;           // [numTemporalGrids][Z][Y][X] - all temporal grids
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+    float2* d_temporal_tangents;         // [numTemporalGrids][Z][Y][X] - Fritsch-Carlson tangents for min & max
+#endif
     unsigned int numTemporalGrids;       // Number of temporal grids (1 = single grid, no temporal)
     float2 temporalRange;                // Time range [min, max] for temporal grids
     float currentTime;                   // Current time the working grid is set to
@@ -61,6 +64,9 @@ struct MacrocellGrid {
           cellSize(make_float3(0,0,0)),
           d_correction_count(nullptr),
           d_temporal_minmax(nullptr),
+#ifdef HERMITE_TEMPORAL_INTERPOLATION
+          d_temporal_tangents(nullptr),
+#endif
           numTemporalGrids(1),
           temporalRange({0.0f, 1.0f}),
           currentTime(0.0f) {}
