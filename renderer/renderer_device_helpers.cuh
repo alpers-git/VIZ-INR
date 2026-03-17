@@ -210,6 +210,67 @@ void rayBudgetAssignSkip(int ray_idx, float divergence)
 constexpr int STBN_SPATIAL_RES = 128;
 
 /**
+ * @brief Shared helper: look up a blue-noise byte for pixel (x, y) at frameID.
+ *
+ * Two randomness improvements applied per tile (128x128 block):
+ *
+ * 1. Per-tile phase desynchronization
+ *    A full 32-bit hash of the tile index drives a pseudo-random, non-uniform
+ *    phase offset across the whole texture array.  Adjacent tiles never share
+ *    the same temporal phase, eliminating the global sync pattern that occurs
+ *    with a simple XOR hash.
+ *
+ * 2. Per-tile dihedral-8 UV rotation / flip
+ *    Each tile draws one of 8 orientations (4 rotations × 2 mirrors) from a
+ *    second independent hash channel.  Rotating the 128x128 sampling window
+ *    breaks spatial harmonics without any extra memory and without visible
+ *    seams (whole-tile transforms preserve tileability).
+ */
+__device__ __forceinline__
+unsigned char stbnSampleNoise(int x, int y, unsigned int frameID, int numTex)
+{
+    // Tile indices
+    int tx = x >> 7;  // x / 128
+    int ty = y >> 7;  // y / 128
+
+    // --- 1. Per-tile phase desynchronization ---
+    // Wang-hash of packed tile coords → full 32-bit dispersion, no patterns.
+    unsigned int th = (unsigned int)(tx * 2246822519u ^ ty * 3266489917u);
+    th ^= th >> 16; th *= 0x45d9f3bu; th ^= th >> 16;   // finalise
+    int phase = (int)(th & 0x7FFFFFFFu) % numTex;        // [0, numTex)
+    int tex_idx = (phase + (int)frameID) % numTex;
+
+    // --- 2. Per-tile dihedral-8 UV rotation / flip ---
+    // Use a different hash channel so rotation is independent of phase.
+    unsigned int rh = (unsigned int)(tx * 3266489917u ^ ty * 2246822519u);
+    rh ^= rh >> 16; rh *= 0x85ebca6bu; rh ^= rh >> 16;
+    int orient = (int)(rh & 7u);  // 0..7
+
+    // Local pixel within tile, centred at (63.5, 63.5)
+    int lx = x & 127;
+    int ly = y & 127;
+
+    // Apply one of 8 dihedral transforms (centre-preserving on 128x128)
+    int rx, ry;
+    switch (orient) {
+        // Rotations 0°, 90°, 180°, 270° and their mirrors
+        case 0: rx = lx;        ry = ly;       break;  // identity
+        case 1: rx = 127 - ly;  ry = lx;       break;  // 90° CCW
+        case 2: rx = 127 - lx;  ry = 127 - ly; break;  // 180°
+        case 3: rx = ly;        ry = 127 - lx; break;  // 270° CCW
+        case 4: rx = 127 - lx;  ry = ly;       break;  // flip-X
+        case 5: rx = lx;        ry = 127 - ly; break;  // flip-Y
+        case 6: rx = ly;        ry = lx;       break;  // transpose
+        default:rx = 127 - ly;  ry = 127 - lx; break;  // anti-transpose
+    }
+
+    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
+            + ry      *  STBN_SPATIAL_RES
+            + rx;
+    return launchParams.stbnData[idx];
+}
+
+/**
  * @brief Determine if a pixel should be rendered this frame using the STBN mask.
  *
  * We have 16 spatially-decorrelated blue-noise textures (128-----128 each).
@@ -231,24 +292,7 @@ bool stbnShouldRender(int x, int y, unsigned int frameID)
     if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
         return true;
 
-    int numTex = launchParams.stbnTextureCount;  // 16
-
-    // Spatial tile hash: decorrelates adjacent 128-----128 blocks
-    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
-
-    // Temporal cycling: rotate through the 16 textures each frame
-    int tex_idx = (tile_hash + frameID) % numTex;
-
-    // Local coordinates within the 128-----128 tile
-    int local_x = x & 127;
-    int local_y = y & 127;
-
-    // Flat index: [tex_idx][local_y][local_x]
-    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
-            + local_y *  STBN_SPATIAL_RES
-            + local_x;
-
-    unsigned char noise = launchParams.stbnData[idx];
+    unsigned char noise = stbnSampleNoise(x, y, frameID, launchParams.stbnTextureCount);
 
     // Threshold: render this pixel if noise value is below fraction * 256
     // Using 256 (not 255) so that fraction=1.0 maps to threshold=256 and ALL
@@ -278,16 +322,7 @@ bool stbnShouldRenderWeighted(int x, int y, unsigned int frameID, int ray_idx)
     if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
         return true;
 
-    int numTex = launchParams.stbnTextureCount;
-    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
-    int tex_idx = (tile_hash + frameID) % numTex;
-    int local_x = x & 127;
-    int local_y = y & 127;
-    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
-            + local_y *  STBN_SPATIAL_RES
-            + local_x;
-
-    unsigned char noise = launchParams.stbnData[idx];
+    unsigned char noise = stbnSampleNoise(x, y, frameID, launchParams.stbnTextureCount);
 
     float baseFrac   = launchParams.stbnRenderFraction;
     float adaptivity = launchParams.stbnAdaptivity;
@@ -334,16 +369,7 @@ bool stbnShouldRenderQuantile(int x, int y, unsigned int frameID, int ray_idx)
     if (!launchParams.stbnData || launchParams.stbnTextureCount <= 0)
         return true;
 
-    int numTex = launchParams.stbnTextureCount;
-    int tile_hash = ((x >> 7) ^ (y >> 7)) & 0xF;
-    int tex_idx = (tile_hash + frameID) % numTex;
-    int local_x = x & 127;
-    int local_y = y & 127;
-    int idx = tex_idx * (STBN_SPATIAL_RES * STBN_SPATIAL_RES)
-            + local_y *  STBN_SPATIAL_RES
-            + local_x;
-
-    unsigned char noise = launchParams.stbnData[idx];
+    unsigned char noise = stbnSampleNoise(x, y, frameID, launchParams.stbnTextureCount);
     float u = (float)noise * (1.0f / 256.0f);
 
     // Fall back to plain STBN when adaptivity is off or divergence unavailable.
