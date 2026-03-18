@@ -218,6 +218,7 @@ set(VIEWER_SOURCES
     inr/inr.cu
     core/renderer.cpp
     core/launch_params.cu
+    core/budget_reproj.cu
     pipelines/wavefront/wavefront_inr_eval_tc.cu
     pipelines/wavefront/wavefront_sort_kernels.cu
     pipelines/wavefront/wavefront_kernels.cu
@@ -302,6 +303,7 @@ set(OFFLINE_SOURCES
     inr/inr.cu
     core/renderer.cpp
     core/launch_params.cu
+    core/budget_reproj.cu
     pipelines/wavefront/wavefront_inr_eval_tc.cu
     pipelines/wavefront/wavefront_sort_kernels.cu
     pipelines/wavefront/wavefront_kernels.cu

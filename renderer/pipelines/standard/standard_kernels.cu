@@ -380,13 +380,16 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 }
                 return;
             }
-        } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
-            // Variance Thresholding mode: needs baseline frame (accumID > 0)
+        } else if ((launchParams.accumID > 0 || launchParams.budgetDivergenceReprojected) &&
+                   launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
+            // Variance Thresholding mode: needs baseline or reprojected data
             unsigned char skip = launchParams.rayBudgetBuffer[pixel_idx];
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[pixel_idx] = skip - 1;
-                float4 cached = launchParams.accumBuffer[pixel_idx];
-                set_pixel(framebuffer, x, y, width, cached);
+                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
+                    ? reprojGatherColor(x, y, pixel_idx, width, height)
+                    : launchParams.accumBuffer[pixel_idx];
+                set_pixel(framebuffer, x, y, width, display);
                 return;
             }
         }

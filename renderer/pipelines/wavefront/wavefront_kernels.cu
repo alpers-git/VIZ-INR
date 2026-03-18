@@ -78,8 +78,9 @@ __global__ void wf_init_rays_kernel(
                 ray_states[ray_idx] = state;
                 return;
             }
-        } else if (launchParams.accumID > 0 && launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
-            // Variance Thresholding mode: needs baseline frame (accumID > 0)
+        } else if ((launchParams.accumID > 0 || launchParams.budgetDivergenceReprojected) &&
+                   launchParams.rayBudgetBuffer && launchParams.accumBuffer) {
+            // Variance Thresholding mode: needs baseline or reprojected data
             unsigned char skip = launchParams.rayBudgetBuffer[ray_idx];
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[ray_idx] = skip - 1;
@@ -466,16 +467,15 @@ __global__ void unified_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            if (launchParams.rayBudgetMode >= 1) {
-                // STBN-based mode: use reprojection if enabled, else display running average
-                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                    ? reprojGatherColor(x, y, ray_idx, width, height)
-                    : stbnGetDisplayColor(ray_idx);
-                set_pixel(framebuffer, x, y, width, display);
+            // All modes: use reprojection gather when available (properly warps
+            // old colors to new viewpoint).  Falls back to accumBuffer at this
+            // pixel if projection fails (ghosted but visible).
+            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
+                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
+            } else if (launchParams.rayBudgetMode >= 1) {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             } else {
-                // Histogram mode: reuse last accumulated color
-                float4 cached = launchParams.accumBuffer[ray_idx];
-                set_pixel(framebuffer, x, y, width, cached);
+                set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
             }
         }
         return;
@@ -921,14 +921,12 @@ __global__ void wf_shadow_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            if (launchParams.rayBudgetMode >= 1) {
-                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                    ? reprojGatherColor(x, y, ray_idx, width, height)
-                    : stbnGetDisplayColor(ray_idx);
-                set_pixel(framebuffer, x, y, width, display);
+            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
+                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
+            } else if (launchParams.rayBudgetMode >= 1) {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             } else {
-                float4 cached = launchParams.accumBuffer[ray_idx];
-                set_pixel(framebuffer, x, y, width, cached);
+                set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
             }
         }
         return;

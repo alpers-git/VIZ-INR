@@ -143,8 +143,19 @@ float rayBudgetComputeDivergence(const float4& finalColor, int ray_idx)
 {
     if (!launchParams.enableRayBudgeting ||
         !launchParams.rayBudgetDivergenceBuffer ||
-        !launchParams.accumBuffer ||
-        launchParams.accumID == 0)
+        !launchParams.accumBuffer)
+        return 0.0f;
+
+    // After budget reprojection the divergence buffer holds motion-based
+    // values with useful spatial variation, but accumBuffer still contains
+    // stale pre-camera-change colors.  Computing |new − stale| would give
+    // uniformly high divergence and destroy the reprojected pattern.
+    // Preserve the reprojected divergence this frame; next frame accumBuffer
+    // will be fresh and normal computation resumes.
+    if (launchParams.budgetDivergenceReprojected)
+        return launchParams.rayBudgetDivergenceBuffer[ray_idx];
+
+    if (launchParams.accumID == 0)
         return 0.0f;
 
     float4 prev = launchParams.accumBuffer[ray_idx];
@@ -187,8 +198,8 @@ void rayBudgetAssignSkip(int ray_idx, float divergence)
 
     float threshold = launchParams.rayBudgetDivergenceThreshold;
     unsigned int maxSkip = launchParams.rayBudgetMaxSkipFrames;
-    // Ramp max skip with accumID so early frames aren't over-skipped
-    maxSkip = min(maxSkip, launchParams.accumID / 4u);
+    // Ramp max skip with budgetAge (survives camera moves, unlike accumID)
+    maxSkip = min(maxSkip, launchParams.budgetAge / 4u);
 
     if (threshold <= 0.0f || divergence >= threshold) {
         // Above threshold -------- render next frame
@@ -327,9 +338,12 @@ bool stbnShouldRenderWeighted(int x, int y, unsigned int frameID, int ray_idx)
     float baseFrac   = launchParams.stbnRenderFraction;
     float adaptivity = launchParams.stbnAdaptivity;
 
-    // Read per-pixel divergence (0 on first frame / after reset)
+    // Read per-pixel divergence (0 on first frame / after reset).
+    // budgetDivergenceReprojected means valid reprojected data exists even
+    // though accumID may be 0 (fresh frame after camera change).
     float divergence = 0.0f;
-    if (launchParams.rayBudgetDivergenceBuffer && launchParams.accumID > 0)
+    if (launchParams.rayBudgetDivergenceBuffer &&
+        (launchParams.accumID > 0 || launchParams.budgetDivergenceReprojected))
         divergence = launchParams.rayBudgetDivergenceBuffer[ray_idx];
 
     // Blend: pure STBN fraction ---[adaptivity]---> divergence-driven fraction
@@ -373,9 +387,10 @@ bool stbnShouldRenderQuantile(int x, int y, unsigned int frameID, int ray_idx)
     float u = (float)noise * (1.0f / 256.0f);
 
     // Fall back to plain STBN when adaptivity is off or divergence unavailable.
+    // budgetDivergenceReprojected means reprojected data is valid even with low accumID.
     if (launchParams.stbnAdaptivity <= 1e-6f ||
         !launchParams.rayBudgetDivergenceBuffer ||
-        launchParams.accumID < 2) {
+        (launchParams.accumID < 2 && !launchParams.budgetDivergenceReprojected)) {
         return u < launchParams.stbnRenderFraction;
     }
 
@@ -541,27 +556,39 @@ float4 bilinearSampleF4(const float4* buffer, float cx, float cy, int width, int
  * (where the old content moved on screen) and fetches from the
  * accumBuffer at the backward-offset source location.
  *
- * Falls back to stbnGetDisplayColor if reprojection data is unavailable
- * or the source is out of screen bounds.
+ * Falls back to the accumBuffer color at this pixel when reprojection
+ * data is unavailable or the source is out of screen bounds.
+ * (stbnGetDisplayColor is NOT used as fallback because stbnSampleCount
+ * is zeroed on camera change, causing it to return background color —
+ * the accumBuffer still has valid old-viewpoint colors that are a much
+ * better placeholder during the transition.)
  */
 __device__ __forceinline__
 float4 reprojGatherColor(int x, int y, int ray_idx, int width, int height)
 {
+    // Fallback: old accumBuffer color at this pixel (ghosted but visible)
+    auto fallback = [&]() -> float4 {
+        if (launchParams.accumBuffer)
+            return launchParams.accumBuffer[ray_idx];
+        float3 bg = launchParams.backgroundColor;
+        return make_float4(bg.x, bg.y, bg.z, 1.0f);
+    };
+
     // Fall back if prerequisites missing
     if (!launchParams.reprojWorldPos || !launchParams.prevCamera ||
         !launchParams.accumBuffer)
-        return stbnGetDisplayColor(ray_idx);
+        return fallback();
 
     float4 stored = launchParams.reprojWorldPos[ray_idx];
     if (stored.w == 0.0f)                             // miss -------- no world pos
-        return stbnGetDisplayColor(ray_idx);
+        return fallback();
 
     float3 worldPos = make_float3(stored.x, stored.y, stored.z);
 
     // Where does the stored world position appear on screen NOW?
     float2 curr = reprojProjectToScreen(worldPos, *launchParams.camera, width, height);
     if (curr.x < 0.0f)                               // behind current camera
-        return stbnGetDisplayColor(ray_idx);
+        return fallback();
 
     // Motion vector: how far the content at this pixel shifted
     float pxCenterX = x + 0.5f;
@@ -575,7 +602,7 @@ float4 reprojGatherColor(int x, int y, int ray_idx, int width, int height)
 
     // Reject if source is off screen (extreme or invalid motion)
     if (srcX < 0.0f || srcX >= (float)width || srcY < 0.0f || srcY >= (float)height)
-        return stbnGetDisplayColor(ray_idx);
+        return fallback();
 
     return bilinearSampleF4(launchParams.accumBuffer, srcX, srcY, width, height);
 }

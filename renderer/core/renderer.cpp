@@ -62,7 +62,9 @@ struct Renderer::Impl {
 
     // Ray budgeting buffer (per-pixel skip countdown)
     unsigned char* d_ray_budget_buffer;     // Device buffer (1 byte per pixel)
+    unsigned char* d_ray_budget_buffer_back; // Back-buffer for skip reprojection
     float* d_ray_budget_divergence;         // Per-pixel divergence (device float)
+    float* d_ray_budget_divergence_back;    // Back-buffer for divergence reprojection
     unsigned int* d_ray_budget_histogram;   // 256-bin histogram (device)
     float* d_ray_budget_cdf;                // 256-bin divergence CDF (device float)
     unsigned int h_ray_budget_histogram[256]; // Host-side copy for percentile scan
@@ -84,6 +86,7 @@ struct Renderer::Impl {
     // Temporal reprojection (reduces ghosting in STBN-based modes)
     float4* d_reproj_world_pos;             // Per-pixel world-space hit position (device)
     Camera* d_prev_camera;                  // Previous frame's camera (device)
+    Camera  h_prev_camera;                  // Host-side copy for camera-change detection
     
     // Host-side transfer function (needs to be cached for texture management)
     TransferFunction* h_transferFunction;
@@ -166,7 +169,9 @@ struct Renderer::Impl {
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
              d_ray_budget_buffer(nullptr),
+             d_ray_budget_buffer_back(nullptr),
              d_ray_budget_divergence(nullptr),
+             d_ray_budget_divergence_back(nullptr),
              d_ray_budget_histogram(nullptr),
              d_ray_budget_cdf(nullptr),
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
@@ -236,6 +241,8 @@ struct Renderer::Impl {
         launchParams.rayBudgetDivergenceThreshold = 0.0f;  // No threshold until first frame
         launchParams.rayBudgetDivergencePercentile = 0.2f;  // Default: re-render top 20% divergent
         launchParams.rayBudgetMaxSkipFrames = 5;            // Default max skip
+        launchParams.budgetAge = 0;
+        launchParams.budgetDivergenceReprojected = false;
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
         launchParams.rayBudgetRayCountBuffer = nullptr;
         ray_budget_diagnostics_stats.sourceResolution = current_render_resolution;
@@ -249,7 +256,7 @@ struct Renderer::Impl {
         launchParams.stbnRateLow = 0.5f;
         launchParams.reprojWorldPos = nullptr;
         launchParams.prevCamera = nullptr;
-        launchParams.enableReprojection = true;               // Temporal reprojection on by default
+        launchParams.enableReprojection = false;              // Off by default; auto-enabled with ray budgeting
         // Allocate persistent device memory for prevCamera
         CUDA_CHECK(cudaMalloc(&d_prev_camera, sizeof(Camera)));
         launchParams.prevCamera = d_prev_camera;
@@ -311,9 +318,17 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_ray_budget_buffer));
             d_ray_budget_buffer = nullptr;
         }
+        if (d_ray_budget_buffer_back) {
+            CUDA_CHECK(cudaFree(d_ray_budget_buffer_back));
+            d_ray_budget_buffer_back = nullptr;
+        }
         if (d_ray_budget_divergence) {
             CUDA_CHECK(cudaFree(d_ray_budget_divergence));
             d_ray_budget_divergence = nullptr;
+        }
+        if (d_ray_budget_divergence_back) {
+            CUDA_CHECK(cudaFree(d_ray_budget_divergence_back));
+            d_ray_budget_divergence_back = nullptr;
         }
         if (d_ray_budget_histogram) {
             CUDA_CHECK(cudaFree(d_ray_budget_histogram));
@@ -486,6 +501,8 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMemcpy(d_ray_budget_cdf, h_ray_budget_cdf, 256 * sizeof(float), cudaMemcpyHostToDevice));
         }
         launchParams.rayBudgetDivergenceThreshold = 0.0f;
+        launchParams.budgetAge = 0;
+        launchParams.budgetDivergenceReprojected = false;
 
         if (resetStbnSampleCounts && d_stbn_sample_count && pixel_count > 0) {
             CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, pixel_count * sizeof(int)));
@@ -496,6 +513,78 @@ struct Renderer::Impl {
 #endif
     }
 
+    // Compute divergence threshold + quantile-STBN rates from the current
+    // histogram contents.  Shared by the post-render path and the
+    // post-reprojection bootstrap so that modes 0 and 3 have a valid
+    // threshold on the very first frame after a camera change.
+    void updateBudgetThresholdFromHistogram() {
+        CUDA_CHECK(cudaMemcpy(h_ray_budget_histogram, d_ray_budget_histogram,
+                              256 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+
+        unsigned int observedCount = 0;
+        float divergenceSum = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            observedCount += h_ray_budget_histogram[i];
+            divergenceSum += ((float)i + 0.5f) * (float)h_ray_budget_histogram[i];
+        }
+        if (observedCount == 0) return;
+
+        float meanDiv = divergenceSum / (256.0f * (float)observedCount);
+
+        float keepFraction = 1.0f - launchParams.rayBudgetDivergencePercentile;
+        unsigned int targetCount = static_cast<unsigned int>(keepFraction * observedCount);
+
+        unsigned int cumulative = 0;
+        int thresholdBin = 255;
+        for (int i = 0; i < 256; ++i) {
+            cumulative += h_ray_budget_histogram[i];
+            h_ray_budget_cdf[i] = (float)cumulative / (float)observedCount;
+            if (cumulative >= targetCount) {
+                thresholdBin = i;
+                break;
+            }
+        }
+        for (int i = thresholdBin + 1; i < 256; ++i) {
+            cumulative += h_ray_budget_histogram[i];
+            h_ray_budget_cdf[i] = (float)cumulative / (float)observedCount;
+        }
+        launchParams.rayBudgetDivergenceThreshold = (thresholdBin + 0.5f) / 256.0f;
+
+        // Precompute two-rate probabilities for quantile-STBN (mode 3).
+        {
+            float f = launchParams.stbnRenderFraction;
+            float s = launchParams.stbnAdaptivity;
+            float q = launchParams.rayBudgetDivergencePercentile;
+            constexpr float pMin = 2.0f / 256.0f;
+            f = std::max(pMin, std::min(1.0f, f));
+
+            float s2 = s * s;
+            float fEff = f * (1.0f - s2) + s2 * meanDiv;
+            fEff = std::max(pMin, std::min(1.0f, fEff));
+
+            float pH = std::min(1.0f, fEff + s * (1.0f - fEff));
+            float pL = (q < 1.0f - 1e-6f) ? (fEff - q * pH) / (1.0f - q) : fEff;
+
+            constexpr float minRatio = 0.3f;
+            float pLFloor = fEff * minRatio;
+            if (pL < pLFloor) {
+                pL = pLFloor;
+                pH = (q > 1e-6f) ? (fEff - (1.0f - q) * pL) / q : fEff;
+            }
+            pL = std::max(pMin, std::min(1.0f, pL));
+            pH = std::max(pMin, std::min(1.0f, pH));
+
+            launchParams.stbnRateHigh = pH;
+            launchParams.stbnRateLow  = pL;
+        }
+
+        // Upload CDF rank lookup (needed by var-thre and weighted-STBN, NOT by quantile-STBN).
+        if (d_ray_budget_cdf && launchParams.rayBudgetMode != 3) {
+            CUDA_CHECK(cudaMemcpy(d_ray_budget_cdf, h_ray_budget_cdf,
+                                  256 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+
     // Force all pixels to render next frame (for scene parameter changes)
     void forceFullFrameRender() {
         launchParams.forceFullFrame = true;
@@ -503,16 +592,40 @@ struct Renderer::Impl {
     }
 
     // Reset accumulation buffer to start fresh accumulation
-    void resetAccumulation() {
+    void resetAccumulation(bool cameraChanged = false) {
         accumID = 0;
-        resetRayBudgetSchedulingState(false);
-
-        // STBN accumulators are NOT cleared on camera move.
-        // Instead, stbnAccumulate() replaces (rather than accumulates) when
-        // accumID == 0, so rendered pixels get fresh data while skipped pixels
-        // retain their last-known color from the previous frame.
-        // This allows STBN ray budgeting to remain active during interaction,
-        // providing the frame-rate benefit of partial-pixel rendering.
+        if (cameraChanged) {
+            // Camera move: reset STBN sample counts so the first fresh
+            // sample fully replaces the stale (old-viewpoint) color.
+            // Clear histogram so mode 3's percentile threshold recomputes
+            // from the first post-move frame (stale threshold from a
+            // converged scene would classify everything as "high").
+            // Do NOT reset budget buffer, divergence, CDF, or budgetAge —
+            // those are reprojected / carried forward.
+            const size_t pixel_count = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+            if (d_stbn_sample_count && pixel_count > 0) {
+                CUDA_CHECK(cudaMemset(d_stbn_sample_count, 0, pixel_count * sizeof(int)));
+            }
+            if (d_ray_budget_histogram) {
+                CUDA_CHECK(cudaMemset(d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
+            }
+            memset(h_ray_budget_histogram, 0, sizeof(h_ray_budget_histogram));
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+            // Zero the ray count buffer so this frame's heatmap shows ONLY
+            // the current render/skip pattern (rendered=bright, reused=dark).
+            // Without this, counts accumulated during convergence (~hundreds)
+            // drown out the per-frame ±1 difference and the heatmap appears
+            // flat.  We do NOT call the full resetRayBudgetDiagnostics()
+            // because that sets valid=false and hides the overlay entirely.
+            if (d_ray_budget_ray_count) {
+                const size_t diag_count = static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+                CUDA_CHECK(cudaMemset(d_ray_budget_ray_count, 0, diag_count * sizeof(unsigned int)));
+            }
+#endif
+        } else {
+            // Full reset (scene parameter changes, mode switches, etc.)
+            resetRayBudgetSchedulingState(false);
+        }
     }
 
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
@@ -655,6 +768,14 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMemset(d_ray_budget_buffer, 0, budget_size));
             launchParams.rayBudgetBuffer = d_ray_budget_buffer;
 
+            // Back-buffer for skip reprojection (same size)
+            if (d_ray_budget_buffer_back) {
+                CUDA_CHECK(cudaFree(d_ray_budget_buffer_back));
+                d_ray_budget_buffer_back = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_buffer_back, budget_size));
+            CUDA_CHECK(cudaMemset(d_ray_budget_buffer_back, 0, budget_size));
+
             // Allocate ray budget divergence buffer (1 float per pixel)
             if (d_ray_budget_divergence) {
                 CUDA_CHECK(cudaFree(d_ray_budget_divergence));
@@ -663,6 +784,14 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_ray_budget_divergence, budget_size * sizeof(float)));
             CUDA_CHECK(cudaMemset(d_ray_budget_divergence, 0, budget_size * sizeof(float)));
             launchParams.rayBudgetDivergenceBuffer = d_ray_budget_divergence;
+
+            // Back-buffer for budget reprojection (same size)
+            if (d_ray_budget_divergence_back) {
+                CUDA_CHECK(cudaFree(d_ray_budget_divergence_back));
+                d_ray_budget_divergence_back = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&d_ray_budget_divergence_back, budget_size * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_ray_budget_divergence_back, 0, budget_size * sizeof(float)));
 
             // Allocate ray budget divergence histogram (256 bins)
             if (d_ray_budget_histogram) {
@@ -1372,7 +1501,85 @@ void Renderer::render() {
         CUDA_CHECK(cudaMemcpy(pimpl_->d_prev_camera, pimpl_->launchParams.camera,
                               sizeof(Camera), cudaMemcpyDeviceToDevice));
     }
-    CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+
+    // Detect camera change — reset STBN sample counts so fresh samples
+    // replace stale accumulated colors immediately (not diluted by old count).
+    if (memcmp(&camera, &pimpl_->h_prev_camera, sizeof(Camera)) != 0) {
+        pimpl_->resetAccumulation(/*cameraChanged=*/true);
+
+        // Reproject the divergence buffer so variance-based budget modes
+        // (0: var-thre, 2: var-stbn, 3: quant-stbn) keep valid priority
+        // data during camera interaction instead of falling back to
+        // uniform/zero.  A histogram is computed from the reprojected
+        // divergence to bootstrap the threshold + quantile-STBN rates.
+        // Upload the NEW camera first so the kernel can read it from constant memory.
+        CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+        renderer::launch::core::upload_launch_params(&pimpl_->launchParams);
+
+        if (pimpl_->launchParams.enableRayBudgeting &&
+            pimpl_->launchParams.enableReprojection &&
+            pimpl_->d_reproj_world_pos &&
+            pimpl_->d_ray_budget_divergence &&
+            pimpl_->d_ray_budget_divergence_back &&
+            pimpl_->d_ray_budget_buffer &&
+            pimpl_->d_ray_budget_buffer_back)
+        {
+            int w = pimpl_->current_render_resolution.x;
+            int h = pimpl_->current_render_resolution.y;
+            renderer::launch::core::launch_reproj_budget(
+                pimpl_->d_reproj_world_pos,
+                pimpl_->d_ray_budget_divergence,
+                pimpl_->d_ray_budget_divergence_back,
+                pimpl_->d_ray_budget_buffer,
+                pimpl_->d_ray_budget_buffer_back,
+                w, h);
+
+            // Swap front/back so the reprojected data is live
+            std::swap(pimpl_->d_ray_budget_divergence,
+                      pimpl_->d_ray_budget_divergence_back);
+            pimpl_->launchParams.rayBudgetDivergenceBuffer = pimpl_->d_ray_budget_divergence;
+
+            std::swap(pimpl_->d_ray_budget_buffer,
+                      pimpl_->d_ray_budget_buffer_back);
+            pimpl_->launchParams.rayBudgetBuffer = pimpl_->d_ray_budget_buffer;
+
+            // Do NOT restore accumID here.  resetAccumulation zeroed it, so
+            // the first frame gets accumID=0 → 100% weight on fresh colors,
+            // no blending with stale pre-camera-change accumBuffer.
+            // The GPU divergence guards (modes 2, 3) now check the
+            // budgetDivergenceReprojected flag instead of accumID.
+
+            // Signal finalize kernel: reprojected divergence is valid and
+            // accumBuffer is stale — skip the divergence overwrite.
+            pimpl_->launchParams.budgetDivergenceReprojected = true;
+
+            // Bootstrap threshold + rates from reprojected divergence.
+            // Without this, modes 0 (var-thre) and 3 (quant-stbn) use a stale
+            // threshold from the converged scene, making every pixel appear
+            // equally divergent → flat/uniform budget → no spatial adaptation.
+            // Mode 2 is immune because it uses divergence as a continuous weight.
+            if (pimpl_->d_ray_budget_histogram &&
+                pimpl_->launchParams.enableRayBudgeting)
+            {
+                // Histogram was already cleared by resetAccumulation(cameraChanged)
+                renderer::launch::core::launch_histogram_from_divergence(
+                    pimpl_->d_ray_budget_divergence,
+                    pimpl_->d_reproj_world_pos,
+                    pimpl_->d_ray_budget_histogram,
+                    w * h);
+
+                pimpl_->updateBudgetThresholdFromHistogram();
+
+                // Clear histogram so the upcoming frame's finalize starts fresh
+                CUDA_CHECK(cudaMemset(pimpl_->d_ray_budget_histogram, 0,
+                                      256 * sizeof(unsigned int)));
+            }
+        }
+
+        pimpl_->h_prev_camera = camera;
+    } else {
+        CUDA_CHECK(cudaMemcpy(pimpl_->launchParams.camera, &camera, sizeof(Camera), cudaMemcpyHostToDevice));
+    }
     
     // Update scalar values directly (no memcpy needed)
     pimpl_->launchParams.dt = dt;
@@ -1498,10 +1705,13 @@ void Renderer::render() {
     avgFrameTimeSampleCount++;
 
     pimpl_->accumID++;
+    pimpl_->launchParams.budgetAge++;
     // Increment frame counter for next frame
     pimpl_->frameID++;
     // Auto-clear forceFullFrame after the frame has rendered
     pimpl_->launchParams.forceFullFrame = false;
+    // Clear reprojection flag so next frame computes divergence normally
+    pimpl_->launchParams.budgetDivergenceReprojected = false;
     
     // Check if scaling is needed
     uint2 viewPortResolution = getViewPortResolution();
@@ -1535,97 +1745,10 @@ void Renderer::render() {
         (pimpl_->launchParams.rayBudgetMode == 0 ||
          pimpl_->launchParams.rayBudgetMode == 2 ||
          rankWarpUpdateFrame) &&
-        pimpl_->d_ray_budget_histogram && pimpl_->launchParams.accumID > 0)
+        pimpl_->d_ray_budget_histogram &&
+        (pimpl_->launchParams.accumID > 0 || pimpl_->launchParams.budgetDivergenceReprojected))
     {
-        // Read 256-bin histogram from device (only 1 KB)
-        CUDA_CHECK(cudaMemcpy(pimpl_->h_ray_budget_histogram, pimpl_->d_ray_budget_histogram,
-                              256 * sizeof(unsigned int), cudaMemcpyDeviceToHost));
-
-        // Scan histogram to find percentile threshold.
-        // rayBudgetDivergencePercentile is the fraction of pixels to prioritize.
-        // Use observed histogram population to remain robust when only a subset
-        // of pixels contributed divergence this frame.
-        unsigned int observedCount = 0;
-        float divergenceSum = 0.0f;
-        for (int i = 0; i < 256; ++i) {
-            observedCount += pimpl_->h_ray_budget_histogram[i];
-            divergenceSum += ((float)i + 0.5f) * (float)pimpl_->h_ray_budget_histogram[i];
-        }
-
-        if (observedCount > 0) {
-            float meanDiv = divergenceSum / (256.0f * (float)observedCount);
-
-            float keepFraction = 1.0f - pimpl_->launchParams.rayBudgetDivergencePercentile;
-            unsigned int targetCount = static_cast<unsigned int>(keepFraction * observedCount);
-
-            unsigned int cumulative = 0;
-            int thresholdBin = 255;
-            for (int i = 0; i < 256; ++i) {
-                cumulative += pimpl_->h_ray_budget_histogram[i];
-                pimpl_->h_ray_budget_cdf[i] = (float)cumulative / (float)observedCount;
-                if (cumulative >= targetCount) {
-                    thresholdBin = i;
-                    break;
-                }
-            }
-            for (int i = thresholdBin + 1; i < 256; ++i) {
-                cumulative += pimpl_->h_ray_budget_histogram[i];
-                pimpl_->h_ray_budget_cdf[i] = (float)cumulative / (float)observedCount;
-            }
-            // Map bin back to divergence value [0, 1]
-            pimpl_->launchParams.rayBudgetDivergenceThreshold = (thresholdBin + 0.5f) / 256.0f;
-
-            // Precompute two-rate probabilities for quantile-STBN (mode 3).
-            //
-            // Adaptive global fraction: in a converged scene (low mean divergence),
-            // render fewer pixels while preserving blue-noise structure.
-            // Uses s² for global reduction (quadratic ramp — gentle at moderate
-            // adaptivity, aggressive only when cranked high) and s for two-rate
-            // spread (prioritization strength).
-            //
-            //   f_eff = f*(1 - s²) + s²*meanDiv
-            //
-            // s=0.5: 25% reduction strength (gentle, quality-preserving)
-            // s=0.8: 64% reduction strength (moderate speedup)
-            // s=1.0: 100% (matches var-stbn mode budget)
-            {
-                float f = pimpl_->launchParams.stbnRenderFraction;
-                float s = pimpl_->launchParams.stbnAdaptivity;
-                float q = pimpl_->launchParams.rayBudgetDivergencePercentile;
-                constexpr float pMin = 2.0f / 256.0f;
-                f = std::max(pMin, std::min(1.0f, f));
-
-                float s2 = s * s;  // quadratic ramp for global budget reduction
-                float fEff = f * (1.0f - s2) + s2 * meanDiv;
-                fEff = std::max(pMin, std::min(1.0f, fEff));
-
-                float pH = std::min(1.0f, fEff + s * (1.0f - fEff));
-                float pL = (q < 1.0f - 1e-6f) ? (fEff - q * pH) / (1.0f - q) : fEff;
-
-                // Proportional floor: don't let p_L drop below 30% of f_eff.
-                // In a converged scene high-div and low-div pixels are barely
-                // different, so starving the "low" class to 0.8% is wasteful.
-                // If the floor kicks in, reduce p_H to maintain budget neutrality:
-                //   q*p_H + (1-q)*p_L = f_eff
-                constexpr float minRatio = 0.3f;
-                float pLFloor = fEff * minRatio;
-                if (pL < pLFloor) {
-                    pL = pLFloor;
-                    pH = (q > 1e-6f) ? (fEff - (1.0f - q) * pL) / q : fEff;
-                }
-                pL = std::max(pMin, std::min(1.0f, pL));
-                pH = std::max(pMin, std::min(1.0f, pH));
-
-                pimpl_->launchParams.stbnRateHigh = pH;
-                pimpl_->launchParams.stbnRateLow  = pL;
-            }
-
-            // Upload CDF rank lookup (needed by var-thre and weighted-STBN, NOT by quantile-STBN).
-            if (pimpl_->d_ray_budget_cdf && pimpl_->launchParams.rayBudgetMode != 3) {
-                CUDA_CHECK(cudaMemcpy(pimpl_->d_ray_budget_cdf, pimpl_->h_ray_budget_cdf,
-                                      256 * sizeof(float), cudaMemcpyHostToDevice));
-            }
-        }
+        pimpl_->updateBudgetThresholdFromHistogram();
 
         // Clear histogram for next frame
         CUDA_CHECK(cudaMemsetAsync(pimpl_->d_ray_budget_histogram, 0, 256 * sizeof(unsigned int)));
@@ -2121,6 +2244,10 @@ void Renderer::setEnableRayBudgeting(bool enable) {
         pimpl_->resetAccumulation();
     }
     pimpl_->launchParams.enableRayBudgeting = enable;
+    // Auto-toggle temporal reprojection with budgeting — reprojection is only
+    // useful for preserving budget state during camera moves.  When budgeting
+    // is off, reprojection just causes accumID restoration artifacts.
+    pimpl_->launchParams.enableReprojection = enable;
     pimpl_->resetRayBudgetSchedulingState(true);
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
     if (!enable) {

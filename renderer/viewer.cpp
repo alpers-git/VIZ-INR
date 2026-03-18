@@ -786,20 +786,22 @@ void Viewer::ProcessInputs()
         auto &mouseState = glfw->mouseState;
 
         // Check if left mouse button is pressed
+        // NOTE: do NOT call resetAccumulation() here — render() detects camera
+        // changes via memcmp and calls resetAccumulation(cameraChanged=true)
+        // which preserves budget buffers for reprojection.  The old calls used
+        // the non-camera path which zeroed divergence/skip before reprojection
+        // could read them, destroying all spatial budget adaptation.
         if (mouseState.leftButtonDown)
         {
             LeftMouseDrag(mouseState.position, mouseState.delta);
-            renderer->resetAccumulation();
         }
         if (mouseState.middleButtonDown || glfw->key.isDown(GLFW_KEY_LEFT_ALT))
         {
             CenterMouseDrag(mouseState.position, mouseState.delta);
-            renderer->resetAccumulation();
         }
         if (mouseState.rightButtonDown)
         {
             RightMouseDrag(mouseState.position, mouseState.delta);
-            renderer->resetAccumulation();
         }
     }
     if (glfw->key.isDown(GLFW_KEY_EQUAL) && glfw->key.isDown(GLFW_KEY_RIGHT_SHIFT))
@@ -1344,14 +1346,16 @@ void Viewer::DrawGUI()
                 ImGui::SetItemTooltip("0 = pure STBN, 1 = stronger quantile-gated budget adaptation");
             }
 
-            // Temporal reprojection checkbox (only relevant for STBN-based modes)
-            if (rbMode >= 1) {
-                static bool reproj = renderer->isReprojectionEnabled();
+            // Temporal reprojection checkbox — auto-enabled with budgeting,
+            // but user can override.  Re-read actual state each frame since
+            // setEnableRayBudgeting auto-toggles it.
+            {
+                bool reproj = renderer->isReprojectionEnabled();
                 if (ImGui::Checkbox("Temporal Reprojection", &reproj))
                 {
                     renderer->setEnableReprojection(reproj);
                 }
-                ImGui::SetItemTooltip("Reproject skipped pixels to reduce ghosting during camera movement");
+                ImGui::SetItemTooltip("Reproject budget state during camera movement (auto-enabled with ray budgeting)");
             }
 
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS

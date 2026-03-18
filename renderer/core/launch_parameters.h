@@ -75,6 +75,8 @@ struct LaunchParameters {
     float rayBudgetDivergenceThreshold; // Percentile threshold (computed by CPU from histogram)
     float rayBudgetDivergencePercentile;// Fraction of pixels to re-render (0-1, e.g. 0.2 = top 20% divergent)
     unsigned int rayBudgetMaxSkipFrames;// Maximum frames a pixel can be skipped (UI-adjustable)
+    unsigned int budgetAge;              // Frames since last full budget reset (survives camera moves)
+    bool budgetDivergenceReprojected;    // True on first frame after budget reprojection (accumBuffer stale)
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
     unsigned int* rayBudgetRayCountBuffer; // Per-pixel primary camera-ray launch count
 #endif
