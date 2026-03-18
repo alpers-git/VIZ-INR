@@ -63,16 +63,18 @@ __global__ void wf_init_rays_kernel(
                 return;
             }
         } else if (launchParams.rayBudgetMode == 2) {
-            // Variance-weighted STBN: active from frame 0
-            if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx)) {
+            // Variance-weighted STBN + anti-starvation
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx), ray_idx)) {
                 TraversalState state;
                 state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
         } else if (launchParams.rayBudgetMode == 3) {
-            // Variance-Quantile STBN: active from frame 0
-            if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx)) {
+            // Variance-Quantile STBN + anti-starvation
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx), ray_idx)) {
                 TraversalState state;
                 state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
@@ -805,8 +807,13 @@ __global__ void wf_shadow_init_kernel(
     // Store primary results
     state.set_had_primary_hit(had_hit);
 
-    // Reprojection: store world-space hit position BEFORE overwriting ray with shadow ray
-    if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
+    // Reprojection: store world-space hit position BEFORE overwriting ray with shadow ray.
+    // IMPORTANT: skip budget-skipped pixels — their reprojWorldPos from the
+    // previous frame must be preserved so future reprojection can warp it.
+    // Budget-skipped pixels have NaN sample (default ctor) → had_hit=false,
+    // so without this guard we'd overwrite valid volume hits with w=0 misses.
+    if (launchParams.enableReprojection && launchParams.reprojWorldPos &&
+        !state.is_budget_skipped()) {
         if (had_hit && hitT > 0.0f && hitT < 1e19f) {
             float3 hp = state.ray.origin + hitT * state.ray.direction;
             reprojStoreHit(ray_idx, hp);

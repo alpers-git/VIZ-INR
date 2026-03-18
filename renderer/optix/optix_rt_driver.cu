@@ -58,14 +58,16 @@ __global__ void rt_init_rays_kernel(
                 return;
             }
         } else if (launchParams.rayBudgetMode == 2) {
-            if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx)) {
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderWeighted(x, y, launchParams.frameID, ray_idx), ray_idx)) {
                 TraversalStateRT state;
                 state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;
                 return;
             }
         } else if (launchParams.rayBudgetMode == 3) {
-            if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx)) {
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderQuantile(x, y, launchParams.frameID, ray_idx), ray_idx)) {
                 TraversalStateRT state;
                 state.set_budget_skipped(true);
                 ray_states[ray_idx] = state;

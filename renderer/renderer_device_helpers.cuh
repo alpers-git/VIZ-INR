@@ -412,6 +412,55 @@ bool stbnShouldRenderQuantile(int x, int y, unsigned int frameID, int ray_idx)
 }
 
 /**
+ * @brief Anti-starvation wrapper for STBN-based modes (2 and 3).
+ *
+ * Uses rayBudgetBuffer as a per-pixel "frames since last render" counter
+ * (modes 2/3 don't use it for skip countdowns like mode 0 does).
+ * When a pixel hasn't rendered for rayBudgetMaxSkipFrames consecutive
+ * frames, it is forced to render regardless of the STBN mask.
+ *
+ * Disabled during reprojected camera interaction (budgetDivergenceReprojected
+ * is true) so the reprojected budget decisions are honoured without
+ * interference from the staleness override.
+ *
+ * Must be called AFTER the normal STBN decision, BEFORE marking the
+ * pixel as budget-skipped.  Returns the (possibly overridden) decision.
+ */
+__device__ __forceinline__
+bool stbnAntiStarvation(bool shouldRender, int ray_idx)
+{
+    if (!launchParams.rayBudgetBuffer)
+        return shouldRender;
+
+    if (shouldRender) {
+        // Pixel is rendering — reset its staleness counter.
+        launchParams.rayBudgetBuffer[ray_idx] = 0;
+        return true;
+    }
+
+    // During reprojected interaction the budget pattern comes from
+    // reprojection — don't override it with forced updates.
+    if (launchParams.budgetDivergenceReprojected)
+        return false;
+
+    unsigned char age = launchParams.rayBudgetBuffer[ray_idx];
+    unsigned int maxAge = launchParams.rayBudgetMaxSkipFrames;
+    // Ramp max-age with budgetAge just like mode 0 does, so the
+    // first few frames after a reset don't aggressively force-render.
+    maxAge = min(maxAge, launchParams.budgetAge / 4u);
+
+    if (maxAge > 0 && age >= (unsigned char)min(maxAge, 255u)) {
+        // Stale — force render this frame, reset counter.
+        launchParams.rayBudgetBuffer[ray_idx] = 0;
+        return true;
+    }
+
+    // Not yet stale — increment counter, stay skipped.
+    launchParams.rayBudgetBuffer[ray_idx] = age + 1;
+    return false;
+}
+
+/**
  * @brief Accumulate a rendered color for STBN into the shared accumBuffer.
  *
  * Stores a running average directly in accumBuffer.  Uses the per-pixel

@@ -359,8 +359,9 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 return;
             }
         } else if (launchParams.rayBudgetMode == 2) {
-            // Variance-weighted STBN: active from frame 0
-            if (!stbnShouldRenderWeighted(x, y, launchParams.frameID, pixel_idx)) {
+            // Variance-weighted STBN + anti-starvation
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderWeighted(x, y, launchParams.frameID, pixel_idx), pixel_idx)) {
                 if (launchParams.accumBuffer) {
                     float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
                         ? reprojGatherColor(x, y, pixel_idx, width, height)
@@ -370,8 +371,9 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
                 return;
             }
         } else if (launchParams.rayBudgetMode == 3) {
-            // Variance-Quantile STBN: active from frame 0
-            if (!stbnShouldRenderQuantile(x, y, launchParams.frameID, pixel_idx)) {
+            // Variance-Quantile STBN + anti-starvation
+            if (!stbnAntiStarvation(
+                    stbnShouldRenderQuantile(x, y, launchParams.frameID, pixel_idx), pixel_idx)) {
                 if (launchParams.accumBuffer) {
                     float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
                         ? reprojGatherColor(x, y, pixel_idx, width, height)
