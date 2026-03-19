@@ -239,6 +239,12 @@ void Viewer::AddArguments()
         .default_value(false)
         .implicit_value(true)
         .help("Disable temporal reprojection for STBN-based modes");
+    program->add_argument("-gp", "--ghost-passes")
+        .nargs(argparse::nargs_pattern::any)
+        .default_value(std::vector<std::string>{})
+        .help("Enable ghost passes (macrocell bound correction).\n"
+              "  -gp                 enable with defaults (count=16, frames=2)\n"
+              "  -gp <count> <frames>  set spike count and frames per spike");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -619,6 +625,21 @@ void Viewer::Run()
     if (program->get<bool>("--no-reproj")) {
         renderer->setEnableReprojection(false);
         std::cout << "Temporal reprojection disabled" << std::endl;
+    }
+
+    // Ghost passes
+    if (program->is_used("--ghost-passes")) {
+        renderer->setGhostPassesEnabled(true);
+        auto gpArgs = program->get<std::vector<std::string>>("--ghost-passes");
+        if (gpArgs.size() >= 1) {
+            renderer->setGhostPassCount(std::stoi(gpArgs[0]));
+        }
+        if (gpArgs.size() >= 2) {
+            renderer->setGhostFramesPerSpike(std::stoi(gpArgs[1]));
+        }
+        std::cout << "Ghost passes enabled: " << renderer->getGhostPassCount()
+                  << " spikes, " << renderer->getGhostFramesPerSpike()
+                  << " frames/spike" << std::endl;
     }
 
     float homogeneityThreshold = program->get<float>("--homogeneity-threshold");

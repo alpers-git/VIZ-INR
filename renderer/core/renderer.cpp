@@ -170,10 +170,12 @@ struct Renderer::Impl {
     TransferFunction  h_ghost_tf;
     int  ghost_pass_count = 16;                    // P: number of spike pieces
     int  ghost_frames_per_spike = 2;               // Render passes per spike
-    bool ghost_passes_enabled = true;              // Master toggle
+    bool ghost_passes_enabled = false;             // Master toggle (off by default, enable with -gp)
 
     // Ghost pass interleaving state machine
-    bool ghost_cycle_active = false;               // Currently stepping one ghost frame per real frame
+    bool ghost_cycle_active = false;               // Currently stepping ghost frames
+    bool ghost_burst_mode = false;                 // true = run all ghost frames in one go (startup)
+    static constexpr int GHOST_INTERLEAVE_REAL_FRAMES = 4; // finish all ghost frames within N real frames
     int  ghost_current_spike = 0;
     int  ghost_current_frame = 0;
     bool ghost_debounce_waiting = false;           // Slider still being dragged — wait
@@ -969,9 +971,10 @@ struct Renderer::Impl {
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
 
-        // Start ghost cycle immediately on startup (no debounce needed)
+        // Start ghost cycle immediately on startup (burst mode — all at once)
         if (ghost_passes_enabled) {
             ghost_cycle_active = true;
+            ghost_burst_mode = true;
             ghost_current_spike = 0;
             ghost_current_frame = 0;
         }
@@ -1978,12 +1981,36 @@ void Renderer::render() {
          strategy_ == RenderStrategy::DELTA_TRACKER ||
          strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER))
     {
-        pimpl_->stepGhostFrame(
-            static_cast<int>(frameResolution.x),
-            static_cast<int>(frameResolution.y),
-            modelType,
-            strategy_,
-            pimpl_->wavefrontBuffers);
+        if (pimpl_->ghost_burst_mode) {
+            // Startup: run ALL ghost frames in one burst before the first real frame
+            while (pimpl_->ghost_cycle_active) {
+                pimpl_->stepGhostFrame(
+                    static_cast<int>(frameResolution.x),
+                    static_cast<int>(frameResolution.y),
+                    modelType,
+                    strategy_,
+                    pimpl_->wavefrontBuffers);
+            }
+            pimpl_->ghost_burst_mode = false;
+            pimpl_->resetAccumulation();
+        } else {
+            // Interactive: spread ghost frames across GHOST_INTERLEAVE_REAL_FRAMES real frames
+            int total_ghost = pimpl_->ghost_pass_count * pimpl_->ghost_frames_per_spike;
+            int per_real = (total_ghost + pimpl_->GHOST_INTERLEAVE_REAL_FRAMES - 1)
+                         / pimpl_->GHOST_INTERLEAVE_REAL_FRAMES;
+            for (int i = 0; i < per_real && pimpl_->ghost_cycle_active; ++i) {
+                pimpl_->stepGhostFrame(
+                    static_cast<int>(frameResolution.x),
+                    static_cast<int>(frameResolution.y),
+                    modelType,
+                    strategy_,
+                    pimpl_->wavefrontBuffers);
+            }
+            // Reset accumulation when ghost cycle just finished
+            if (!pimpl_->ghost_cycle_active) {
+                pimpl_->resetAccumulation();
+            }
+        }
     }
 
     // Upload launch params for the visible frame and render normally.
