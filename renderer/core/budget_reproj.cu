@@ -131,6 +131,80 @@ __global__ void histogramFromDivergenceKernel(
     atomicAdd(&histogram[bin], 1u);
 }
 
+// --------------------------------------------------------------------------
+// Accumulation buffer reprojection (warps old colors to new viewpoint)
+// --------------------------------------------------------------------------
+
+__global__ void reprojAccumBufferKernel(
+    const float4*  __restrict__ reprojWorldPos,
+    const float4*  __restrict__ accumIn,
+    float4*        __restrict__ accumOut,
+    float3 backgroundColor,
+    int width,
+    int height)
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+
+    int idx = y * width + x;
+    float4 bg = make_float4(backgroundColor.x, backgroundColor.y, backgroundColor.z, 1.0f);
+
+    float4 stored = reprojWorldPos[idx];
+    if (stored.w <= 0.0f) {
+        accumOut[idx] = bg;  // miss / invalid → background
+        return;
+    }
+
+    float3 wp = make_float3(stored.x, stored.y, stored.z);
+    float2 curr = budgetProjToScreen(wp, *launchParams.camera, width, height);
+    if (curr.x < 0.0f) {
+        accumOut[idx] = bg;  // behind camera
+        return;
+    }
+
+    // Motion vector: where this pixel's content moved
+    float pxCX = x + 0.5f;
+    float pxCY = y + 0.5f;
+    float dx = curr.x - pxCX;
+    float dy = curr.y - pxCY;
+
+    // Backward gather: source pixel in old frame
+    float srcX = pxCX - dx;
+    float srcY = pxCY - dy;
+
+    if (srcX < 0.0f || srcX >= (float)width || srcY < 0.0f || srcY >= (float)height) {
+        accumOut[idx] = bg;  // source off-screen → disoccluded
+        return;
+    }
+
+    // Bilinear sample from old accumulation buffer
+    float fx = srcX - 0.5f;
+    float fy = srcY - 0.5f;
+    int x0 = (int)floorf(fx);
+    int y0 = (int)floorf(fy);
+    float wx = fx - x0;
+    float wy = fy - y0;
+
+    int x1 = min(x0 + 1, width  - 1);
+    int y1 = min(y0 + 1, height - 1);
+    x0 = max(x0, 0);
+    y0 = max(y0, 0);
+
+    float4 s00 = accumIn[y0 * width + x0];
+    float4 s10 = accumIn[y0 * width + x1];
+    float4 s01 = accumIn[y1 * width + x0];
+    float4 s11 = accumIn[y1 * width + x1];
+
+    float4 result;
+    result.x = (1-wx)*(1-wy)*s00.x + wx*(1-wy)*s10.x + (1-wx)*wy*s01.x + wx*wy*s11.x;
+    result.y = (1-wx)*(1-wy)*s00.y + wx*(1-wy)*s10.y + (1-wx)*wy*s01.y + wx*wy*s11.y;
+    result.z = (1-wx)*(1-wy)*s00.z + wx*(1-wy)*s10.z + (1-wx)*wy*s01.z + wx*wy*s11.z;
+    result.w = (1-wx)*(1-wy)*s00.w + wx*(1-wy)*s10.w + (1-wx)*wy*s01.w + wx*wy*s11.w;
+
+    accumOut[idx] = result;
+}
+
 // ---- host launch wrappers ------------------------------------------------
 
 namespace renderer::launch::core {
@@ -161,6 +235,21 @@ void launch_histogram_from_divergence(
     int block = 256;
     int grid = (pixelCount + block - 1) / block;
     histogramFromDivergenceKernel<<<grid, block>>>(divergence, reprojWorldPos, histogram, pixelCount);
+}
+
+void launch_reproj_accum_buffer(
+    const float4* reprojWorldPos,
+    const float4* accumIn,
+    float4* accumOut,
+    float3 backgroundColor,
+    int width,
+    int height)
+{
+    dim3 block(16, 16);
+    dim3 grid((width + block.x - 1) / block.x,
+              (height + block.y - 1) / block.y);
+    reprojAccumBufferKernel<<<grid, block>>>(
+        reprojWorldPos, accumIn, accumOut, backgroundColor, width, height);
 }
 
 } // namespace renderer::launch::core

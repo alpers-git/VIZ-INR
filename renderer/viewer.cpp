@@ -1177,6 +1177,34 @@ void Viewer::DrawGUI()
         }
     }
 
+    // Ghost passes (macrocell bound correction on timestep change)
+    {
+        bool ghostEnabled = renderer->getGhostPassesEnabled();
+        if (ImGui::Checkbox("Ghost Passes", &ghostEnabled)) {
+            renderer->setGhostPassesEnabled(ghostEnabled);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Run correctional render passes with spike TFs\nafter each timestep change to tighten macrocell bounds");
+        if (ghostEnabled) {
+            ImGui::SameLine();
+            int ghostCount = renderer->getGhostPassCount();
+            ImGui::SetNextItemWidth(80);
+            if (ImGui::InputInt("##ghostP", &ghostCount, 1, 4)) {
+                renderer->setGhostPassCount(ghostCount);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Number of TF spike pieces (P)");
+            ImGui::SameLine();
+            int ghostFrames = renderer->getGhostFramesPerSpike();
+            ImGui::SetNextItemWidth(60);
+            if (ImGui::InputInt("##ghostF", &ghostFrames, 1, 1)) {
+                renderer->setGhostFramesPerSpike(ghostFrames);
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Frames per spike (at 50%% resolution)");
+        }
+    }
+
     if (ImGui::CollapsingHeader("Renderer", ImGuiTreeNodeFlags_DefaultOpen))
     {
         // Display current rendering mode with color coding

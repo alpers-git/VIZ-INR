@@ -146,16 +146,13 @@ float rayBudgetComputeDivergence(const float4& finalColor, int ray_idx)
         !launchParams.accumBuffer)
         return 0.0f;
 
-    // After budget reprojection the divergence buffer holds motion-based
-    // values with useful spatial variation, but accumBuffer still contains
-    // stale pre-camera-change colors.  Computing |new − stale| would give
-    // uniformly high divergence and destroy the reprojected pattern.
-    // Preserve the reprojected divergence this frame; next frame accumBuffer
-    // will be fresh and normal computation resumes.
-    if (launchParams.budgetDivergenceReprojected)
-        return launchParams.rayBudgetDivergenceBuffer[ray_idx];
-
-    if (launchParams.accumID == 0)
+    // accumID == 0 with no reprojection: no baseline to compare against.
+    // During reprojection (budgetDivergenceReprojected=true), accumID is
+    // also 0, but accumBuffer still has meaningful old-viewpoint colors.
+    // Computing |fresh − old| for RENDERED pixels keeps the divergence
+    // buffer alive during continuous camera movement.  Skipped pixels
+    // never call this function, so their reprojected values stay intact.
+    if (launchParams.accumID == 0 && !launchParams.budgetDivergenceReprojected)
         return 0.0f;
 
     float4 prev = launchParams.accumBuffer[ray_idx];
@@ -438,12 +435,15 @@ bool stbnAntiStarvation(bool shouldRender, int ray_idx)
         return true;
     }
 
-    // During reprojected interaction the budget pattern comes from
-    // reprojection — don't override it with forced updates.
+    unsigned char age = launchParams.rayBudgetBuffer[ray_idx];
+
+    // During reprojected interaction: skip anti-starvation entirely.
+    // Starvation during camera movement is acceptable; the reprojected
+    // budget pattern drives decisions.  No counter writes = less
+    // global-memory pressure during interaction.
     if (launchParams.budgetDivergenceReprojected)
         return false;
 
-    unsigned char age = launchParams.rayBudgetBuffer[ray_idx];
     unsigned int maxAge = launchParams.rayBudgetMaxSkipFrames;
     // Ramp max-age with budgetAge just like mode 0 does, so the
     // first few frames after a reset don't aggressively force-render.

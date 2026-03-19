@@ -297,6 +297,14 @@ public:
     void setNumWaves(int numWaves);  // Number of look-ahead waves (1-32)
     int getNumWaves() const;
     
+    // Ghost passes (macrocell bound correction after timestep change)
+    void setGhostPassesEnabled(bool enabled);
+    bool getGhostPassesEnabled() const;
+    void setGhostPassCount(int count);          // Number of spike pieces (default 12)
+    int  getGhostPassCount() const;
+    void setGhostFramesPerSpike(int frames);    // Render passes per spike (default 2)
+    int  getGhostFramesPerSpike() const;
+
     // Point light control
     void setPointLightEnabled(bool enabled) override;
     void setPointLightPosition(const float3& position) override;

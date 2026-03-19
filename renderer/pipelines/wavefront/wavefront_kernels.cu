@@ -469,15 +469,13 @@ __global__ void unified_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            // All modes: use reprojection gather when available (properly warps
-            // old colors to new viewpoint).  Falls back to accumBuffer at this
-            // pixel if projection fails (ghosted but visible).
-            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
-                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
-            } else if (launchParams.rayBudgetMode >= 1) {
-                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
-            } else {
+            // accumBuffer is pre-warped when reprojection is active, so a
+            // direct read gives correctly view-aligned colors.  Without
+            // reprojection, STBN modes use their own display-color path.
+            if (launchParams.enableReprojection || launchParams.rayBudgetMode == 0) {
                 set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
+            } else {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             }
         }
         return;
@@ -928,12 +926,10 @@ __global__ void wf_shadow_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
-                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
-            } else if (launchParams.rayBudgetMode >= 1) {
-                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
-            } else {
+            if (launchParams.enableReprojection || launchParams.rayBudgetMode == 0) {
                 set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
+            } else {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             }
         }
         return;

@@ -218,12 +218,10 @@ __global__ void rt_finalize_kernel(
     // Ray budgeting: handle skipped pixels
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
-                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
-            } else if (launchParams.rayBudgetMode >= 1) {
-                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
-            } else {
+            if (launchParams.enableReprojection || launchParams.rayBudgetMode == 0) {
                 set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
+            } else {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             }
         }
         return;
@@ -321,12 +319,10 @@ __global__ void rt_shadow_finalize_kernel(
 
     if (state.is_budget_skipped()) {
         if (launchParams.accumBuffer) {
-            if (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera) {
-                set_pixel(framebuffer, x, y, width, reprojGatherColor(x, y, ray_idx, width, height));
-            } else if (launchParams.rayBudgetMode >= 1) {
-                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
-            } else {
+            if (launchParams.enableReprojection || launchParams.rayBudgetMode == 0) {
                 set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[ray_idx]);
+            } else {
+                set_pixel(framebuffer, x, y, width, stbnGetDisplayColor(ray_idx));
             }
         }
         return;

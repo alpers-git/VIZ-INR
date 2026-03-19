@@ -349,10 +349,9 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
         if (launchParams.rayBudgetMode == 1) {
             // STBN Thresholding: active from frame 0 (no baseline needed)
             if (!stbnShouldRender(x, y, launchParams.frameID)) {
-                // Display reprojected or last known color from shared accumBuffer
                 if (launchParams.accumBuffer) {
-                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                    float4 display = launchParams.enableReprojection
+                        ? launchParams.accumBuffer[pixel_idx]
                         : stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
@@ -363,8 +362,8 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
             if (!stbnAntiStarvation(
                     stbnShouldRenderWeighted(x, y, launchParams.frameID, pixel_idx), pixel_idx)) {
                 if (launchParams.accumBuffer) {
-                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                    float4 display = launchParams.enableReprojection
+                        ? launchParams.accumBuffer[pixel_idx]
                         : stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
@@ -375,8 +374,8 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
             if (!stbnAntiStarvation(
                     stbnShouldRenderQuantile(x, y, launchParams.frameID, pixel_idx), pixel_idx)) {
                 if (launchParams.accumBuffer) {
-                    float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                        ? reprojGatherColor(x, y, pixel_idx, width, height)
+                    float4 display = launchParams.enableReprojection
+                        ? launchParams.accumBuffer[pixel_idx]
                         : stbnGetDisplayColor(pixel_idx);
                     set_pixel(framebuffer, x, y, width, display);
                 }
@@ -388,10 +387,7 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
             unsigned char skip = launchParams.rayBudgetBuffer[pixel_idx];
             if (skip > 0) {
                 launchParams.rayBudgetBuffer[pixel_idx] = skip - 1;
-                float4 display = (launchParams.enableReprojection && launchParams.reprojWorldPos && launchParams.prevCamera)
-                    ? reprojGatherColor(x, y, pixel_idx, width, height)
-                    : launchParams.accumBuffer[pixel_idx];
-                set_pixel(framebuffer, x, y, width, display);
+                set_pixel(framebuffer, x, y, width, launchParams.accumBuffer[pixel_idx]);
                 return;
             }
         }

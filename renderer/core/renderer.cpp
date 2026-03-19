@@ -29,6 +29,9 @@
 // stb_image for loading STBN textures (implementation linked from imtfn)
 #include "stb_image.h"
 
+// // DEBUG: stb_image_write for ghost pass debug snapshots (to be removed)
+// #include "submodules/ImTFN/util/stb_image_write.h"
+
 // Factory function (defined in core/render_pipeline_factory.cu)
 std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
     RenderStrategy strategy, INR::ModelType modelType);
@@ -59,6 +62,7 @@ struct Renderer::Impl {
     
     // Accumulation buffer for Monte Carlo denoising
     float4* d_accumulation_buffer;          // Device accumulation buffer (float4)
+    float4* d_accumulation_buffer_back;     // Back-buffer for accumBuffer reprojection (allocated when reprojection enabled)
 
     // Ray budgeting buffer (per-pixel skip countdown)
     unsigned char* d_ray_budget_buffer;     // Device buffer (1 byte per pixel)
@@ -159,6 +163,23 @@ struct Renderer::Impl {
     // Track time changes for grid reset
     float lastTimeStep = 0.0f;
 
+    // Ghost passes: correctional passes after timestep change (interleaved with real frames)
+    unsigned char* d_ghost_framebuffer = nullptr;
+    uint2 ghost_framebuffer_resolution = {0, 0};
+    TransferFunction* d_ghost_tf = nullptr;
+    TransferFunction  h_ghost_tf;
+    int  ghost_pass_count = 16;                    // P: number of spike pieces
+    int  ghost_frames_per_spike = 2;               // Render passes per spike
+    bool ghost_passes_enabled = true;              // Master toggle
+
+    // Ghost pass interleaving state machine
+    bool ghost_cycle_active = false;               // Currently stepping one ghost frame per real frame
+    int  ghost_current_spike = 0;
+    int  ghost_current_frame = 0;
+    bool ghost_debounce_waiting = false;           // Slider still being dragged — wait
+    std::chrono::steady_clock::time_point ghost_last_change_time;
+    static constexpr double GHOST_DEBOUNCE_SECONDS = 0.4;
+
 #ifdef ENABLE_OPTIX
     // OptiX RT-core tracker (for RT_WAVEFRONT_TRACKER strategy)
     std::unique_ptr<OptiXRTTracker> optixTracker;
@@ -168,6 +189,7 @@ struct Renderer::Impl {
              d_display_framebuffer(nullptr),
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
+             d_accumulation_buffer_back(nullptr),
              d_ray_budget_buffer(nullptr),
              d_ray_budget_buffer_back(nullptr),
              d_ray_budget_divergence(nullptr),
@@ -291,6 +313,10 @@ struct Renderer::Impl {
 
         // Default CDF: linear ramp (used until first valid histogram frame).
         for (int i = 0; i < 256; ++i) h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
+
+        // Allocate device memory for ghost pass TF struct
+        CUDA_CHECK(cudaMalloc(&d_ghost_tf, sizeof(TransferFunction)));
+        h_ghost_tf = TransferFunction();
     }
     
     ~Impl() {
@@ -313,6 +339,10 @@ struct Renderer::Impl {
         if (d_accumulation_buffer) {
             CUDA_CHECK(cudaFree(d_accumulation_buffer));
             d_accumulation_buffer = nullptr;
+        }
+        if (d_accumulation_buffer_back) {
+            CUDA_CHECK(cudaFree(d_accumulation_buffer_back));
+            d_accumulation_buffer_back = nullptr;
         }
         if (d_ray_budget_buffer) {
             CUDA_CHECK(cudaFree(d_ray_budget_buffer));
@@ -451,6 +481,19 @@ struct Renderer::Impl {
             d_reservoir_cache = nullptr;
         }
         launchParams.reservoirCache = nullptr;
+
+        // Free ghost pass resources
+        if (d_ghost_framebuffer) {
+            CUDA_CHECK(cudaFree(d_ghost_framebuffer));
+            d_ghost_framebuffer = nullptr;
+        }
+        if (h_ghost_tf.colormapTexture != 0) {
+            TransferFunctionManager::destroy(h_ghost_tf);
+        }
+        if (d_ghost_tf) {
+            CUDA_CHECK(cudaFree(d_ghost_tf));
+            d_ghost_tf = nullptr;
+        }
 
         // Free host-side transfer function cache
         delete h_transferFunction;
@@ -758,6 +801,16 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMemset(d_accumulation_buffer, 0, new_accum_size));
             launchParams.accumBuffer = d_accumulation_buffer;
 
+            // Allocate accumulation back-buffer for reprojection (only when enabled)
+            if (d_accumulation_buffer_back) {
+                CUDA_CHECK(cudaFree(d_accumulation_buffer_back));
+                d_accumulation_buffer_back = nullptr;
+            }
+            if (launchParams.enableReprojection) {
+                CUDA_CHECK(cudaMalloc(&d_accumulation_buffer_back, new_accum_size));
+                CUDA_CHECK(cudaMemset(d_accumulation_buffer_back, 0, new_accum_size));
+            }
+
             // Allocate ray budget buffer (1 byte per pixel)
             if (d_ray_budget_buffer) {
                 CUDA_CHECK(cudaFree(d_ray_budget_buffer));
@@ -912,9 +965,16 @@ struct Renderer::Impl {
         lastTimeStep = temporalRange.x;
         
         std::cout << "Macrocell grid initialized successfully!" << std::endl;
-        
+
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
+
+        // Start ghost cycle immediately on startup (no debounce needed)
+        if (ghost_passes_enabled) {
+            ghost_cycle_active = true;
+            ghost_current_spike = 0;
+            ghost_current_frame = 0;
+        }
     }
     
     void updateMacrocellMajorants() {
@@ -1366,16 +1426,235 @@ struct Renderer::Impl {
     }
 
     void checkTimeStepChange(float currentTimeStep) {
-        if (!launchParams.macrocellGrid || numTemporalGrids <= 1) {
+        if (!launchParams.macrocellGrid) {
             return;
         }
-        
+
         // Check if time changed significantly
         if (std::abs(currentTimeStep - lastTimeStep) > 1e-6f) {
-            // Reset current grid to interpolated state at new time
-            renderer::launch::macrocell::launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
+            // printf("[GhostPass] timestep changed %.6f -> %.6f (numTemporalGrids=%u, ghostEnabled=%d)\n",
+            //        lastTimeStep, currentTimeStep, numTemporalGrids, (int)ghost_passes_enabled);
+            // Reset current grid to interpolated state at new time (only meaningful for temporal grids)
+            if (numTemporalGrids > 1) {
+                renderer::launch::macrocell::launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
+            }
             lastTimeStep = currentTimeStep;
             majorants_need_update = true;
+            if (ghost_passes_enabled) {
+                // Cancel any active cycle and (re)start debounce timer
+                ghost_cycle_active = false;
+                ghost_debounce_waiting = true;
+                ghost_last_change_time = std::chrono::steady_clock::now();
+            }
+        }
+    }
+
+    void checkGhostDebounce() {
+        if (!ghost_debounce_waiting) return;
+        double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - ghost_last_change_time).count();
+        if (elapsed >= GHOST_DEBOUNCE_SECONDS) {
+            ghost_debounce_waiting = false;
+            ghost_cycle_active = true;
+            ghost_current_spike = 0;
+            ghost_current_frame = 0;
+        }
+    }
+
+    // // ── DEBUG: save ghost frame + spike TF bar as PNG (to be removed) ──
+    // void saveGhostDebugFrame(unsigned char* d_framebuffer, int w, int h,
+    //                          const std::vector<float4>& spikeMap, int spike, int frame)
+    // {
+    //     size_t fbBytes = static_cast<size_t>(w) * h * 4;
+    //     std::vector<unsigned char> fb(fbBytes);
+    //     cudaMemcpy(fb.data(), d_framebuffer, fbBytes, cudaMemcpyDeviceToHost);
+    //     constexpr int BAR_H = 32;
+    //     int totalH = h + BAR_H;
+    //     std::vector<unsigned char> img(static_cast<size_t>(w) * totalH * 4);
+    //     memcpy(img.data(), fb.data(), fbBytes);
+    //     int tfWidth = static_cast<int>(spikeMap.size());
+    //     for (int y = 0; y < BAR_H; ++y) {
+    //         for (int x = 0; x < w; ++x) {
+    //             int bin = x * tfWidth / w;
+    //             bin = std::min(bin, tfWidth - 1);
+    //             float4 c = spikeMap[bin];
+    //             bool checker = ((x / 4) + (y / 4)) & 1;
+    //             float bg = checker ? 0.3f : 0.15f;
+    //             float a = c.w;
+    //             unsigned char r = static_cast<unsigned char>(std::min(255.0f, (c.x * a + bg * (1.0f - a)) * 255.0f));
+    //             unsigned char g = static_cast<unsigned char>(std::min(255.0f, (c.y * a + bg * (1.0f - a)) * 255.0f));
+    //             unsigned char b = static_cast<unsigned char>(std::min(255.0f, (c.z * a + bg * (1.0f - a)) * 255.0f));
+    //             size_t off = (static_cast<size_t>(h + y) * w + x) * 4;
+    //             img[off + 0] = r; img[off + 1] = g; img[off + 2] = b; img[off + 3] = 255;
+    //         }
+    //     }
+    //     char filename[256];
+    //     snprintf(filename, sizeof(filename), "ghost_spike%02d_f%d.png", spike, frame);
+    //     stbi_write_png(filename, w, totalH, 4, img.data(), w * 4);
+    //     printf("  [GhostDebug] saved %s (%dx%d)\n", filename, w, totalH);
+    // }
+
+    /**
+     * @brief Step one ghost frame per call (interleaved with real renders).
+     *
+     * Each call renders a single ghost frame with the current spike TF,
+     * then advances the (spike, frame) cursor.  When all spikes are done
+     * the cycle ends.  The real TF majorants are restored before returning
+     * so the subsequent real render uses correct extinction coefficients.
+     */
+    void stepGhostFrame(int renderWidth, int renderHeight, int modelType,
+                        RenderStrategy strategy, WavefrontBuffers* wfBufs)
+    {
+        if (!ghost_cycle_active || !launchParams.macrocellGrid) return;
+
+        // 75% resolution
+        int ghostW = renderWidth  * 3 / 4;
+        int ghostH = renderHeight * 3 / 4;
+        size_t ghostFBSize = static_cast<size_t>(ghostW) * ghostH * 4;
+
+        // Ensure ghost framebuffer
+        if (!d_ghost_framebuffer ||
+            ghost_framebuffer_resolution.x != (unsigned)ghostW ||
+            ghost_framebuffer_resolution.y != (unsigned)ghostH)
+        {
+            if (d_ghost_framebuffer) CUDA_CHECK(cudaFree(d_ghost_framebuffer));
+            CUDA_CHECK(cudaMalloc(&d_ghost_framebuffer, ghostFBSize));
+            ghost_framebuffer_resolution = {(unsigned)ghostW, (unsigned)ghostH};
+        }
+
+        // ── Build spike TF when starting a new spike ──
+        if (ghost_current_frame == 0) {
+            TransferFunction realTF;
+            CUDA_CHECK(cudaMemcpy(&realTF, launchParams.transferFunction,
+                                  sizeof(TransferFunction), cudaMemcpyDeviceToHost));
+
+            constexpr int TF_WIDTH = 256;
+            float4 spikeMap[TF_WIDTH];
+            const int P = ghost_pass_count;
+            float center = (static_cast<float>(ghost_current_spike) + 0.5f) / static_cast<float>(P);
+            float halfWidth = 1.0f / static_cast<float>(P);
+
+            for (int i = 0; i < TF_WIDTH; ++i) {
+                float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(TF_WIDTH);
+                float dist = std::abs(t - center);
+                float alpha = (dist < halfWidth)
+                    ? 0.5f * (1.0f + std::cos(3.14159265f * dist / halfWidth))
+                    : 0.0f;
+                spikeMap[i] = make_float4(1.0f, 1.0f, 1.0f, alpha);
+            }
+
+            TransferFunctionManager::update(h_ghost_tf, spikeMap, TF_WIDTH);
+            h_ghost_tf.valueRange   = realTF.valueRange;
+            h_ghost_tf.opacityScale = realTF.opacityScale;
+            CUDA_CHECK(cudaMemcpy(d_ghost_tf, &h_ghost_tf,
+                                  sizeof(TransferFunction), cudaMemcpyHostToDevice));
+        }
+
+        // ── Save & neutralize launchParams ──
+        float4*         saved_accumBuffer     = launchParams.accumBuffer;
+        bool            saved_enableAccum     = launchParams.enableAccumulation;
+        unsigned char*  saved_budgetBuffer    = launchParams.rayBudgetBuffer;
+        bool            saved_enableBudget    = launchParams.enableRayBudgeting;
+        bool            saved_forceFullFrame  = launchParams.forceFullFrame;
+        int             saved_cacheStrategy   = launchParams.cacheStrategy;
+        float4*         saved_reprojWorldPos  = launchParams.reprojWorldPos;
+        int*            saved_stbnSampleCount = launchParams.stbnSampleCount;
+        unsigned char*  saved_stbnData        = launchParams.stbnData;
+        TransferFunction* saved_tf            = launchParams.transferFunction;
+        unsigned int    saved_accumID         = launchParams.accumID;
+        unsigned int    saved_frameID         = launchParams.frameID;
+        unsigned int    saved_rngSeed         = launchParams.rngSeed;
+        float*          saved_divBuffer       = launchParams.rayBudgetDivergenceBuffer;
+        bool            saved_pointLight      = launchParams.enablePointLight;
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        unsigned int*   saved_rayCountBuffer  = launchParams.rayBudgetRayCountBuffer;
+        launchParams.rayBudgetRayCountBuffer  = nullptr;
+#endif
+
+        launchParams.accumBuffer              = nullptr;
+        launchParams.enableAccumulation       = false;
+        launchParams.accumID                  = 0;
+        launchParams.rayBudgetBuffer          = nullptr;
+        launchParams.enableRayBudgeting       = false;
+        launchParams.forceFullFrame           = true;
+        launchParams.cacheStrategy            = 0;
+        launchParams.reprojWorldPos           = nullptr;
+        launchParams.stbnSampleCount          = nullptr;
+        launchParams.stbnData                 = nullptr;
+        launchParams.rayBudgetDivergenceBuffer = nullptr;
+        launchParams.enablePointLight         = false;
+        launchParams.transferFunction         = d_ghost_tf;
+
+        // Majorants from spike TF
+        renderer::launch::macrocell::launch_update_majorants(
+            launchParams.macrocellGrid, &h_ghost_tf);
+
+        // Unique frameID for this (spike, frame) pair
+        constexpr unsigned int GHOST_FRAME_STRIDE = 7919u;
+        unsigned int ghostFrameBase = saved_frameID + 100000u;
+        launchParams.frameID = ghostFrameBase
+            + static_cast<unsigned int>(ghost_current_spike) * GHOST_FRAME_STRIDE * ghost_frames_per_spike
+            + static_cast<unsigned int>(ghost_current_frame) * GHOST_FRAME_STRIDE;
+        launchParams.rngSeed = saved_rngSeed ^ (launchParams.frameID * 2654435761u);
+
+        renderer::launch::core::upload_launch_params(&launchParams);
+
+        // ── Dispatch one ghost render ──
+        if ((strategy == RenderStrategy::WAVEFRONT_TRACKER ||
+             strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+             strategy == RenderStrategy::RT_WAVEFRONT_TRACKER) && wfBufs)
+        {
+            wfBufs->resetForNewFrame();
+            if (strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+                renderer::launch::wavefront::launch_multi_wavefront_tracking(
+                    d_ghost_framebuffer, ghostW, ghostH,
+                    launchParams.macrocellGrid, wfBufs, modelType, 0, false);
+            } else {
+                renderer::launch::wavefront::launch_wavefront_tracking(
+                    d_ghost_framebuffer, ghostW, ghostH,
+                    launchParams.macrocellGrid, wfBufs, modelType, 0, false);
+            }
+        } else {
+            renderer::launch::standard::launch_render_2D(
+                d_ghost_framebuffer, ghostW, ghostH,
+                static_cast<int>(strategy), modelType, 0,
+                launchParams.macrocellGrid);
+        }
+
+        // ── Restore launchParams ──
+        launchParams.accumBuffer              = saved_accumBuffer;
+        launchParams.enableAccumulation       = saved_enableAccum;
+        launchParams.accumID                  = saved_accumID;
+        launchParams.frameID                  = saved_frameID;
+        launchParams.rngSeed                  = saved_rngSeed;
+        launchParams.rayBudgetBuffer          = saved_budgetBuffer;
+        launchParams.enableRayBudgeting       = saved_enableBudget;
+        launchParams.forceFullFrame           = saved_forceFullFrame;
+        launchParams.cacheStrategy            = saved_cacheStrategy;
+        launchParams.reprojWorldPos           = saved_reprojWorldPos;
+        launchParams.stbnSampleCount          = saved_stbnSampleCount;
+        launchParams.stbnData                 = saved_stbnData;
+        launchParams.transferFunction         = saved_tf;
+        launchParams.rayBudgetDivergenceBuffer = saved_divBuffer;
+        launchParams.enablePointLight         = saved_pointLight;
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+        launchParams.rayBudgetRayCountBuffer  = saved_rayCountBuffer;
+#endif
+
+        // Restore real TF majorants so the real render uses correct extinction
+        renderer::launch::macrocell::launch_update_majorants(
+            launchParams.macrocellGrid, h_transferFunction);
+        renderer::launch::macrocell::launch_reset_correction_count(
+            launchParams.macrocellGrid);
+
+        // ── Advance state ──
+        ghost_current_frame++;
+        if (ghost_current_frame >= ghost_frames_per_spike) {
+            ghost_current_frame = 0;
+            ghost_current_spike++;
+            if (ghost_current_spike >= ghost_pass_count) {
+                ghost_cycle_active = false;
+            }
         }
     }
 
@@ -1543,6 +1822,21 @@ void Renderer::render() {
                       pimpl_->d_ray_budget_buffer_back);
             pimpl_->launchParams.rayBudgetBuffer = pimpl_->d_ray_budget_buffer;
 
+            // Reproject the accumulation buffer so skipped pixels show
+            // correctly warped colors instead of ghosted old-viewpoint data.
+            if (pimpl_->d_accumulation_buffer && pimpl_->d_accumulation_buffer_back) {
+                renderer::launch::core::launch_reproj_accum_buffer(
+                    pimpl_->d_reproj_world_pos,
+                    pimpl_->d_accumulation_buffer,
+                    pimpl_->d_accumulation_buffer_back,
+                    pimpl_->launchParams.backgroundColor,
+                    w, h);
+
+                std::swap(pimpl_->d_accumulation_buffer,
+                          pimpl_->d_accumulation_buffer_back);
+                pimpl_->launchParams.accumBuffer = pimpl_->d_accumulation_buffer;
+            }
+
             // Do NOT restore accumID here.  resetAccumulation zeroed it, so
             // the first frame gets accumID=0 → 100% weight on fresh colors,
             // no blending with stale pre-camera-change accumBuffer.
@@ -1675,6 +1969,23 @@ void Renderer::render() {
 #endif
     }
     
+    // Check ghost pass debounce timer and step one ghost frame if cycle is active.
+    // Interleaved: one ghost frame per real frame, so the cost is spread out.
+    pimpl_->checkGhostDebounce();
+    if (pimpl_->ghost_cycle_active &&
+        (strategy_ == RenderStrategy::WAVEFRONT_TRACKER ||
+         strategy_ == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+         strategy_ == RenderStrategy::DELTA_TRACKER ||
+         strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER))
+    {
+        pimpl_->stepGhostFrame(
+            static_cast<int>(frameResolution.x),
+            static_cast<int>(frameResolution.y),
+            modelType,
+            strategy_,
+            pimpl_->wavefrontBuffers);
+    }
+
     // Upload launch params for the visible frame and render normally.
     renderer::launch::core::upload_launch_params(&pimpl_->launchParams);
     dispatchRenderPass(pimpl_->d_render_framebuffer,
@@ -2248,6 +2559,17 @@ void Renderer::setEnableRayBudgeting(bool enable) {
     // useful for preserving budget state during camera moves.  When budgeting
     // is off, reprojection just causes accumID restoration artifacts.
     pimpl_->launchParams.enableReprojection = enable;
+    // Allocate / free accumulation back-buffer alongside reprojection toggle
+    if (enable && !pimpl_->d_accumulation_buffer_back && pimpl_->d_accumulation_buffer) {
+        size_t npix = static_cast<size_t>(pimpl_->current_render_resolution.x) * pimpl_->current_render_resolution.y;
+        if (npix > 0) {
+            CUDA_CHECK(cudaMalloc(&pimpl_->d_accumulation_buffer_back, npix * sizeof(float4)));
+            CUDA_CHECK(cudaMemset(pimpl_->d_accumulation_buffer_back, 0, npix * sizeof(float4)));
+        }
+    } else if (!enable && pimpl_->d_accumulation_buffer_back) {
+        CUDA_CHECK(cudaFree(pimpl_->d_accumulation_buffer_back));
+        pimpl_->d_accumulation_buffer_back = nullptr;
+    }
     pimpl_->resetRayBudgetSchedulingState(true);
 #ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
     if (!enable) {
@@ -2318,6 +2640,15 @@ float Renderer::getSTBNAdaptivity() const {
 
 void Renderer::setEnableReprojection(bool enable) {
     pimpl_->launchParams.enableReprojection = enable;
+    // Allocate / free accumulation back-buffer on toggle
+    if (enable && !pimpl_->d_accumulation_buffer_back && pimpl_->d_accumulation_buffer) {
+        size_t npix = static_cast<size_t>(pimpl_->current_render_resolution.x) * pimpl_->current_render_resolution.y;
+        CUDA_CHECK(cudaMalloc(&pimpl_->d_accumulation_buffer_back, npix * sizeof(float4)));
+        CUDA_CHECK(cudaMemset(pimpl_->d_accumulation_buffer_back, 0, npix * sizeof(float4)));
+    } else if (!enable && pimpl_->d_accumulation_buffer_back) {
+        CUDA_CHECK(cudaFree(pimpl_->d_accumulation_buffer_back));
+        pimpl_->d_accumulation_buffer_back = nullptr;
+    }
     pimpl_->resetRayBudgetSchedulingState(false);
     resetFrameTime();
 }
@@ -2442,6 +2773,34 @@ void Renderer::setDistanceCullBias(float bias) {
 
 float Renderer::getDistanceCullBias() const {
     return pimpl_->launchParams.distanceCullBias;
+}
+
+void Renderer::setGhostPassesEnabled(bool enabled) {
+    pimpl_->ghost_passes_enabled = enabled;
+    if (!enabled) {
+        pimpl_->ghost_cycle_active = false;
+        pimpl_->ghost_debounce_waiting = false;
+    }
+}
+
+bool Renderer::getGhostPassesEnabled() const {
+    return pimpl_->ghost_passes_enabled;
+}
+
+void Renderer::setGhostPassCount(int count) {
+    pimpl_->ghost_pass_count = std::max(1, std::min(64, count));
+}
+
+int Renderer::getGhostPassCount() const {
+    return pimpl_->ghost_pass_count;
+}
+
+void Renderer::setGhostFramesPerSpike(int frames) {
+    pimpl_->ghost_frames_per_spike = std::max(1, std::min(8, frames));
+}
+
+int Renderer::getGhostFramesPerSpike() const {
+    return pimpl_->ghost_frames_per_spike;
 }
 
 int Renderer::getCacheSizeMB() const {

@@ -26,4 +26,15 @@ void launch_histogram_from_divergence(
     unsigned int* histogram,
     int pixelCount);
 
+// Reproject accumulation buffer (color warping) on camera change.
+// Reads reprojWorldPos + old accumBuffer, writes to back-buffer; caller swaps.
+// Invalid / disoccluded pixels receive backgroundColor.
+void launch_reproj_accum_buffer(
+    const float4* reprojWorldPos,
+    const float4* accumIn,
+    float4* accumOut,
+    float3 backgroundColor,
+    int width,
+    int height);
+
 } // namespace renderer::launch::core
