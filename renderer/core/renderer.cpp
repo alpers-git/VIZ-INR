@@ -946,27 +946,32 @@ struct Renderer::Impl {
         CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
         
         std::cout << "Initializing macrocell grid..." << std::endl;
-        std::cout << "  Spatial dimensions: " << macrocellGridDims.x << " x " 
+        std::cout << "  Spatial dimensions: " << macrocellGridDims.x << " x "
                   << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
-        
+
         if (numTemporalGrids > 1) {
             std::cout << "  Temporal grids: " << numTemporalGrids << std::endl;
             std::cout << "  Time range: [" << temporalRange.x << ", " << temporalRange.y << "]" << std::endl;
         }
-        
+
+        auto t_grid_start = std::chrono::steady_clock::now();
+
         // Allocate unified macrocell grid (handles both single and temporal modes)
         launchParams.macrocellGrid = renderer::launch::macrocell::allocate_macrocell_grid(
             macrocellGridDims, h_bounds.min, h_bounds.max,
             numTemporalGrids, temporalRange
         );
-        
+
         // Compute grids (temporal or single based on numTemporalGrids)
         renderer::launch::macrocell::launch_compute_macrocells(
             launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f);
-        
+
         lastTimeStep = temporalRange.x;
-        
-        std::cout << "Macrocell grid initialized successfully!" << std::endl;
+
+        auto t_grid_end = std::chrono::steady_clock::now();
+        std::cout << "Macrocell grid initialized successfully! ("
+                  << std::chrono::duration<float, std::milli>(t_grid_end - t_grid_start).count()
+                  << " ms)" << std::endl;
 
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
@@ -984,21 +989,28 @@ struct Renderer::Impl {
         if (!majorants_need_update) {
             return;
         }
-        
+
         if (!launchParams.macrocellGrid) {
             return;
         }
-        
+
+        auto t_maj_start = std::chrono::steady_clock::now();
+
         // Copy transfer function from device to host
-        CUDA_CHECK(cudaMemcpy(h_transferFunction, launchParams.transferFunction, 
+        CUDA_CHECK(cudaMemcpy(h_transferFunction, launchParams.transferFunction,
                              sizeof(TransferFunction), cudaMemcpyDeviceToHost));
-        
+
         // Update majorants (unified call works for both single and temporal modes)
         renderer::launch::macrocell::launch_update_majorants(launchParams.macrocellGrid, h_transferFunction);
-        
+
         // Reset correction counter since majorants are now up-to-date
         renderer::launch::macrocell::launch_reset_correction_count(launchParams.macrocellGrid);
-        
+
+        auto t_maj_end = std::chrono::steady_clock::now();
+        std::cout << "[Timing] Majorant update: "
+                  << std::chrono::duration<float, std::milli>(t_maj_end - t_maj_start).count()
+                  << " ms" << std::endl;
+
         majorants_need_update = false;
     }
     
@@ -1439,7 +1451,12 @@ struct Renderer::Impl {
             //        lastTimeStep, currentTimeStep, numTemporalGrids, (int)ghost_passes_enabled);
             // Reset current grid to interpolated state at new time (only meaningful for temporal grids)
             if (numTemporalGrids > 1) {
+                auto t_reset_start = std::chrono::steady_clock::now();
                 renderer::launch::macrocell::launch_reset_to_time(launchParams.macrocellGrid, currentTimeStep);
+                auto t_reset_end = std::chrono::steady_clock::now();
+                std::cout << "[Timing] Grid reset-to-time (t=" << currentTimeStep << "): "
+                          << std::chrono::duration<float, std::milli>(t_reset_end - t_reset_start).count()
+                          << " ms" << std::endl;
             }
             lastTimeStep = currentTimeStep;
             majorants_need_update = true;
@@ -1966,7 +1983,12 @@ void Renderer::render() {
         // Rebuild OptiX BVH when majorants change (or on first use)
         if (strategy_ == RenderStrategy::RT_WAVEFRONT_TRACKER && pimpl_->optixTracker) {
             if (!pimpl_->optixTracker->isReady() || need_bvh_rebuild) {
+                auto t_bvh_start = std::chrono::steady_clock::now();
                 pimpl_->optixTracker->buildAccelStructure(pimpl_->launchParams.macrocellGrid);
+                auto t_bvh_end = std::chrono::steady_clock::now();
+                std::cout << "[Timing] OptiX BVH build: "
+                          << std::chrono::duration<float, std::milli>(t_bvh_end - t_bvh_start).count()
+                          << " ms" << std::endl;
             }
         }
 #endif
@@ -1992,6 +2014,7 @@ void Renderer::render() {
                     pimpl_->wavefrontBuffers);
             }
             pimpl_->ghost_burst_mode = false;
+            pimpl_->majorants_need_update = true;
             pimpl_->resetAccumulation();
         } else {
             // Interactive: spread ghost frames across GHOST_INTERLEAVE_REAL_FRAMES real frames
@@ -2008,6 +2031,7 @@ void Renderer::render() {
             }
             // Reset accumulation when ghost cycle just finished
             if (!pimpl_->ghost_cycle_active) {
+                pimpl_->majorants_need_update = true;
                 pimpl_->resetAccumulation();
             }
         }

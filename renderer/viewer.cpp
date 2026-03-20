@@ -145,6 +145,7 @@ private:
 
 #if OFFLINE_VIEWER
     unsigned int numFrames = 100;
+    bool heatmapEnabled = false;
 #endif
 };
 
@@ -252,6 +253,13 @@ void Viewer::AddArguments()
         .help("Number of frames to render (offline mode only)");
     program->add_argument("--snapshot")
         .help("Path to save a snapshot of the first rendered frame (offline mode only)");
+    program->add_argument("--heatmap")
+        .default_value(false)
+        .implicit_value(true)
+        .help("Enable ray-budget diagnostics heatmap. Saves both rendered frame and heatmap PNG, prints min/max ray counts.");
+    program->add_argument("-t", "--timestep")
+        .scan<'g', float>()
+        .help("Set the initial timestep value for temporal rendering");
 #endif
 }
 
@@ -453,6 +461,11 @@ void Viewer::Run()
 
 #if OFFLINE_VIEWER
     numFrames = program->get<unsigned int>("--num-frames");
+    heatmapEnabled = program->get<bool>("--heatmap");
+    if (program->is_used("--timestep")) {
+        renderer->getTimeStep() = program->get<float>("--timestep");
+        std::cout << "Initial timestep set to: " << renderer->getTimeStep() << std::endl;
+    }
 #endif
 
     // Set cache parameters from command line
@@ -668,14 +681,32 @@ void Viewer::Run()
     renderer->setPointLightIntensity(pointLightIntensity);
     renderer->setAmbientTerm(ambientTerm);
 
+    // Enable ray-budget heatmap if requested
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    if (heatmapEnabled) {
+        if (!renderer->isRayBudgetingEnabled()) {
+            std::cerr << "Warning: --heatmap requires ray budgeting (--ray-budget). Ignoring." << std::endl;
+            heatmapEnabled = false;
+        } else {
+            renderer->setRayBudgetDiagnosticsViewEnabled(true);
+            std::cout << "Ray-budget heatmap enabled" << std::endl;
+        }
+    }
+#else
+    if (heatmapEnabled) {
+        std::cerr << "Warning: --heatmap requires VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS. Ignoring." << std::endl;
+        heatmapEnabled = false;
+    }
+#endif
+
     std::cout << "\nStarting offline rendering (" << numFrames << " frames)..." << std::endl;
-    
+
     // Warm-up render (first frame often slower due to initialization)
     renderer->render();
     renderer->resetAccumulation(); // Clear any cached data to ensure fair timing
     std::cout << "Warm-up frame complete." << std::endl;
-    
-    
+
+
     for (unsigned int frame = 0; frame < numFrames; ++frame)
     {
         renderer->render();
@@ -691,10 +722,37 @@ void Viewer::Run()
     std::cout << "Average frame time: " << avgFrameTime << " ms" << std::endl;
     std::cout << "Average FPS: " << avgFPS << std::endl;
     std::cout << "===================================" << std::endl;
-    
+
     std::string snapshotPath = program->get<std::string>("--snapshot");
     if (!snapshotPath.empty()) {
-        TakeSnapshot(snapshotPath);
+        if (heatmapEnabled) {
+            // Save the rendered frame (without heatmap overlay)
+            renderer->setRayBudgetDiagnosticsViewEnabled(false);
+            renderer->render();
+            TakeSnapshot(snapshotPath);
+
+            // Save heatmap version with _heatmap suffix
+            renderer->setRayBudgetDiagnosticsViewEnabled(true);
+            renderer->render();
+            std::string ext = ".png";
+            std::string base = snapshotPath;
+            size_t dotPos = snapshotPath.rfind('.');
+            if (dotPos != std::string::npos) {
+                base = snapshotPath.substr(0, dotPos);
+                ext = snapshotPath.substr(dotPos);
+            }
+            std::string heatmapPath = base + "_heatmap" + ext;
+            TakeSnapshot(heatmapPath);
+
+            // Print heatmap stats
+            const RayBudgetDiagnosticsStats stats = renderer->getRayBudgetDiagnosticsStats();
+            if (stats.valid) {
+                std::cout << "Ray-budget heatmap: min=" << stats.minRayCount
+                          << ", max=" << stats.maxRayCount << std::endl;
+            }
+        } else {
+            TakeSnapshot(snapshotPath);
+        }
     }
 #else
     while (!glfw->windowShouldClose())
@@ -1197,7 +1255,6 @@ void Viewer::DrawGUI()
             renderer->clearCache();
         }
     }
-
     // Ghost passes (macrocell bound correction on timestep change)
     {
         bool ghostEnabled = renderer->getGhostPassesEnabled();
