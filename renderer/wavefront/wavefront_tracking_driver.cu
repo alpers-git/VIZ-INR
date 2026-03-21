@@ -14,6 +14,78 @@
 #include "wavefront/wavefront_tracking_api.h"
 #include "wavefront/wavefront_types.cuh"
 
+//=============================================================================
+// PROFILING INFRASTRUCTURE (compile with -DVIZINR_PROFILE)
+//=============================================================================
+#ifdef VIZINR_PROFILE
+
+struct WavefrontProfileStats {
+    // Frame-level events
+    cudaEvent_t ev_start, ev_after_init, ev_before_finalize, ev_after_finalize;
+    // Per-iteration events (reused each iteration)
+    cudaEvent_t ev_iter_start, ev_after_traverse, ev_after_inr;
+
+    double accum_init_ms       = 0.0;
+    double accum_traverse_ms   = 0.0;  // sum of all traverse calls
+    double accum_inr_ms        = 0.0;  // sum of all INR eval calls
+    double accum_finalize_ms   = 0.0;
+    double accum_total_ms      = 0.0;
+    double accum_iterations    = 0.0;
+    int    frame_count         = 0;
+    bool   events_created      = false;
+
+    // Per-frame temporaries (accumulated across iterations within one frame)
+    double frame_traverse_ms   = 0.0;
+    double frame_inr_ms        = 0.0;
+
+    void ensureEvents() {
+        if (!events_created) {
+            cudaEventCreate(&ev_start);
+            cudaEventCreate(&ev_after_init);
+            cudaEventCreate(&ev_iter_start);
+            cudaEventCreate(&ev_after_traverse);
+            cudaEventCreate(&ev_after_inr);
+            cudaEventCreate(&ev_before_finalize);
+            cudaEventCreate(&ev_after_finalize);
+            events_created = true;
+        }
+    }
+
+    void resetFrameAccum() {
+        frame_traverse_ms = 0.0;
+        frame_inr_ms      = 0.0;
+    }
+
+    void report(const char* label, int interval) {
+        frame_count++;
+        if (frame_count >= interval) {
+            double inv = 1.0 / frame_count;
+            printf("[PROFILE] %s avg over %d frames: "
+                   "init=%.2f ms, traverse=%.2f ms, INR=%.2f ms, finalize=%.2f ms, "
+                   "total=%.2f ms, iters=%.1f\n",
+                   label, frame_count,
+                   accum_init_ms     * inv,
+                   accum_traverse_ms * inv,
+                   accum_inr_ms      * inv,
+                   accum_finalize_ms * inv,
+                   accum_total_ms    * inv,
+                   accum_iterations  * inv);
+            fflush(stdout);
+            accum_init_ms = accum_traverse_ms = accum_inr_ms = 0.0;
+            accum_finalize_ms = accum_total_ms = accum_iterations = 0.0;
+            frame_count = 0;
+        }
+    }
+};
+
+// One stats object per pipeline (static lifetime)
+static WavefrontProfileStats s_wf_profile;
+static WavefrontProfileStats s_mwf_profile;
+
+static constexpr int PROFILE_REPORT_INTERVAL = 50;
+
+#endif // VIZINR_PROFILE
+
 // Lightweight NVTX helpers ---------------------------------------------------------------------------------- push a named+colored range, pop on scope exit
 #define NVTX_PUSH(msg, rgb) /*do { \
     nvtxEventAttributes_t _a = {}; \
@@ -131,6 +203,12 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
 
+#ifdef VIZINR_PROFILE
+    s_wf_profile.ensureEvents();
+    s_wf_profile.resetFrameAccum();
+    cudaEventRecord(s_wf_profile.ev_start);
+#endif
+
     // Cast void* to typed pointers for CUDA calls
     TraversalState* ray_states = reinterpret_cast<TraversalState*>(wavefront_buffers->d_ray_states);
     int* active_ray_count = reinterpret_cast<int*>(wavefront_buffers->d_active_ray_count);
@@ -147,10 +225,18 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
     );
     // No sync needed ---------------------------------------------------------------------------------- traverse is on the same stream and will naturally follow.
 
+#ifdef VIZINR_PROFILE
+    cudaEventRecord(s_wf_profile.ev_after_init);
+#endif
+
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
     while (iteration < WAVEFRONT_MAX_ITERATIONS) {
         iteration++;
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_wf_profile.ev_iter_start);
+#endif
 
         // Reset sample counter for this iteration (async cudaMemset, same stream).
         wavefront_buffers->resetSampleCounter();
@@ -165,6 +251,10 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
             width, height, grid
         );
 
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_wf_profile.ev_after_traverse);
+#endif
+
         // D2H copy ---------------------------------------------------------------------------------- this is the ONE necessary sync point per iteration.
         // cudaMemcpy(DeviceToHost) blocks until all prior stream-0 work completes,
         // so no explicit cudaDeviceSynchronize() is needed before or after traverse.
@@ -172,8 +262,15 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
         int sample_count = wavefront_buffers->h_sample_count;
 
         // If no samples needed, all rays are done
-        if (sample_count == 0)
+        if (sample_count == 0) {
+#ifdef VIZINR_PROFILE
+            cudaEventSynchronize(s_wf_profile.ev_after_traverse);
+            float t_ms = 0;
+            cudaEventElapsedTime(&t_ms, s_wf_profile.ev_iter_start, s_wf_profile.ev_after_traverse);
+            s_wf_profile.frame_traverse_ms += t_ms;
+#endif
             break;
+        }
 
         // Stage 2: Wavefront INR evaluation using WMMA tensor cores
         float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
@@ -186,6 +283,18 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
             modelType,
             cacheStrategy
         );
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_wf_profile.ev_after_inr);
+        cudaEventSynchronize(s_wf_profile.ev_after_inr);
+        {
+            float t_ms = 0, i_ms = 0;
+            cudaEventElapsedTime(&t_ms, s_wf_profile.ev_iter_start,     s_wf_profile.ev_after_traverse);
+            cudaEventElapsedTime(&i_ms, s_wf_profile.ev_after_traverse, s_wf_profile.ev_after_inr);
+            s_wf_profile.frame_traverse_ms += t_ms;
+            s_wf_profile.frame_inr_ms      += i_ms;
+        }
+#endif
         // No sync ---------------------------------------------------------------------------------- next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
@@ -234,18 +343,42 @@ void renderer::launch::wavefront::launch_wavefront_tracking(
 
         // Final: Apply shadow shading and write to framebuffer
         NVTX_PUSH("WF: shadow finalize", 0xE91E63);  // pink
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_wf_profile.ev_before_finalize);
+#endif
         launch_wavefront_shadow_finalize(
             framebuffer, ray_states, width, height
         );
     } else {
         // No shadows: Write results to framebuffer directly
         NVTX_PUSH("WF: finalize", 0xF44336);  // red
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_wf_profile.ev_before_finalize);
+#endif
         launch_wavefront_finalize(
             framebuffer, ray_states, width, height
         );
     }
     cudaDeviceSynchronize();
     NVTX_POP();  // finalize or shadow finalize
+
+#ifdef VIZINR_PROFILE
+    cudaEventRecord(s_wf_profile.ev_after_finalize);
+    cudaEventSynchronize(s_wf_profile.ev_after_finalize);
+    {
+        float init_ms = 0, finalize_ms = 0, total_ms = 0;
+        cudaEventElapsedTime(&init_ms,     s_wf_profile.ev_start,           s_wf_profile.ev_after_init);
+        cudaEventElapsedTime(&finalize_ms, s_wf_profile.ev_before_finalize, s_wf_profile.ev_after_finalize);
+        cudaEventElapsedTime(&total_ms,    s_wf_profile.ev_start,           s_wf_profile.ev_after_finalize);
+        s_wf_profile.accum_init_ms       += init_ms;
+        s_wf_profile.accum_traverse_ms   += s_wf_profile.frame_traverse_ms;
+        s_wf_profile.accum_inr_ms        += s_wf_profile.frame_inr_ms;
+        s_wf_profile.accum_finalize_ms   += finalize_ms;
+        s_wf_profile.accum_total_ms      += total_ms;
+        s_wf_profile.accum_iterations    += iteration;
+    }
+    s_wf_profile.report("WF", PROFILE_REPORT_INTERVAL);
+#endif
 
     // Check for errors
     cudaError_t err = cudaGetLastError();
@@ -271,6 +404,12 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
     if (!wavefront_buffers || !wavefront_buffers->d_ray_states)
         return;
 
+#ifdef VIZINR_PROFILE
+    s_mwf_profile.ensureEvents();
+    s_mwf_profile.resetFrameAccum();
+    cudaEventRecord(s_mwf_profile.ev_start);
+#endif
+
     // Cast void* to typed pointers
     TraversalState* ray_states = reinterpret_cast<TraversalState*>(wavefront_buffers->d_ray_states);
     MultiWaveExtras* mw_extras = reinterpret_cast<MultiWaveExtras*>(wavefront_buffers->d_mw_extras);
@@ -288,7 +427,7 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
     float* sample_tau = reinterpret_cast<float*>(wavefront_buffers->d_sample_tau);
     float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
     int* sample_count_ptr = reinterpret_cast<int*>(wavefront_buffers->d_sample_count);
-    
+
     // Stage 0: Initialize all ray states
     launch_multiwave_init_rays(
         ray_states,
@@ -297,10 +436,18 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
     );
     // No sync ---------------------------------------------------------------------------------- traverse is on the same stream and will naturally follow.
 
+#ifdef VIZINR_PROFILE
+    cudaEventRecord(s_mwf_profile.ev_after_init);
+#endif
+
     // Main rendering loop - iterate until all rays terminate
     int iteration = 0;
     while (iteration < WAVEFRONT_MAX_ITERATIONS) {
         iteration++;
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_mwf_profile.ev_iter_start);
+#endif
 
         // Reset sample counter (async cudaMemset, same stream).
         wavefront_buffers->resetSampleCounter();
@@ -319,12 +466,23 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
             width, height, grid
         );
 
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_mwf_profile.ev_after_traverse);
+#endif
+
         // D2H copy ---------------------------------------------------------------------------------- only necessary sync point per iteration.
         wavefront_buffers->syncSampleCount();
         int sample_count = wavefront_buffers->h_sample_count;
 
-        if (sample_count == 0)
+        if (sample_count == 0) {
+#ifdef VIZINR_PROFILE
+            cudaEventSynchronize(s_mwf_profile.ev_after_traverse);
+            float t_ms = 0;
+            cudaEventElapsedTime(&t_ms, s_mwf_profile.ev_iter_start, s_mwf_profile.ev_after_traverse);
+            s_mwf_profile.frame_traverse_ms += t_ms;
+#endif
             break;
+        }
 
 #if 0  // DISABLED: multiwave Morton sort ---------------------------------------------------------------------------------- measuring overhead vs benefit
         // Stage 2a: Morton-code sort for spatial coherence (same stream, no sync needed)
@@ -363,6 +521,18 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
             ray_states, mw_extras,
             width, height
         );
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_mwf_profile.ev_after_inr);
+        cudaEventSynchronize(s_mwf_profile.ev_after_inr);
+        {
+            float t_ms = 0, i_ms = 0;
+            cudaEventElapsedTime(&t_ms, s_mwf_profile.ev_iter_start,     s_mwf_profile.ev_after_traverse);
+            cudaEventElapsedTime(&i_ms, s_mwf_profile.ev_after_traverse, s_mwf_profile.ev_after_inr);
+            s_mwf_profile.frame_traverse_ms += t_ms;
+            s_mwf_profile.frame_inr_ms      += i_ms;
+        }
+#endif
         // No sync ---------------------------------------------------------------------------------- next iteration's resetSampleCounter + traverse follow on same stream.
     }
 
@@ -410,18 +580,42 @@ void renderer::launch::wavefront::launch_multi_wavefront_tracking(
 
         // Final: Apply shadow shading and write to framebuffer
         NVTX_PUSH("MWF: shadow finalize", 0xE91E63);  // pink
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_mwf_profile.ev_before_finalize);
+#endif
         launch_wavefront_shadow_finalize(
             framebuffer, ray_states, width, height
         );
     } else {
         // No shadows: Write results to framebuffer using MIS-weighted value
         NVTX_PUSH("MWF: finalize", 0xF44336);  // red
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(s_mwf_profile.ev_before_finalize);
+#endif
         launch_multiwave_finalize(
             framebuffer, ray_states, mw_extras, width, height
         );
     }
     cudaDeviceSynchronize();
     NVTX_POP();  // finalize or shadow finalize
+
+#ifdef VIZINR_PROFILE
+    cudaEventRecord(s_mwf_profile.ev_after_finalize);
+    cudaEventSynchronize(s_mwf_profile.ev_after_finalize);
+    {
+        float init_ms = 0, finalize_ms = 0, total_ms = 0;
+        cudaEventElapsedTime(&init_ms,     s_mwf_profile.ev_start,            s_mwf_profile.ev_after_init);
+        cudaEventElapsedTime(&finalize_ms, s_mwf_profile.ev_before_finalize,  s_mwf_profile.ev_after_finalize);
+        cudaEventElapsedTime(&total_ms,    s_mwf_profile.ev_start,            s_mwf_profile.ev_after_finalize);
+        s_mwf_profile.accum_init_ms       += init_ms;
+        s_mwf_profile.accum_traverse_ms   += s_mwf_profile.frame_traverse_ms;
+        s_mwf_profile.accum_inr_ms        += s_mwf_profile.frame_inr_ms;
+        s_mwf_profile.accum_finalize_ms   += finalize_ms;
+        s_mwf_profile.accum_total_ms      += total_ms;
+        s_mwf_profile.accum_iterations    += iteration;
+    }
+    s_mwf_profile.report("MWF", PROFILE_REPORT_INTERVAL);
+#endif
 
     // Check for errors
     cudaError_t err = cudaGetLastError();

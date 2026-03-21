@@ -409,10 +409,21 @@ void launch_rt_wavefront_tracking(
     const LaunchParameters& lp)
 {
 #ifdef VIZINR_PROFILE
-    static double accum_primary_iters = 0.0;
-    static double accum_shadow_iters  = 0.0;
-    static int    profile_frame_count = 0;
+    static cudaEvent_t ev_start, ev_after_init, ev_iter_start, ev_after_traverse, ev_after_inr, ev_before_finalize, ev_after_finalize;
+    static bool events_created = false;
+    static double accum_init_ms = 0, accum_traverse_ms = 0, accum_inr_ms = 0;
+    static double accum_finalize_ms = 0, accum_total_ms = 0, accum_iters = 0;
+    static int profile_frame_count = 0;
     constexpr int PROFILE_REPORT_INTERVAL = 50;
+    if (!events_created) {
+        cudaEventCreate(&ev_start); cudaEventCreate(&ev_after_init);
+        cudaEventCreate(&ev_iter_start); cudaEventCreate(&ev_after_traverse);
+        cudaEventCreate(&ev_after_inr); cudaEventCreate(&ev_before_finalize);
+        cudaEventCreate(&ev_after_finalize);
+        events_created = true;
+    }
+    double frame_traverse_ms = 0, frame_inr_ms = 0;
+    cudaEventRecord(ev_start);
 #endif
 
     if (!wavefront_buffers || !wavefront_buffers->d_rt_ray_states || !rt_tracker)
@@ -430,10 +441,18 @@ void launch_rt_wavefront_tracking(
         rt_init_rays_kernel<<<grid_size, block>>>(ray_states, width, height);
     }
 
+#ifdef VIZINR_PROFILE
+    cudaEventRecord(ev_after_init);
+#endif
+
     // Primary traversal loop
     int iteration = 0;
     while (iteration < WAVEFRONT_MAX_ITERATIONS) {
         iteration++;
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(ev_iter_start);
+#endif
 
         wavefront_buffers->resetSampleCounter();
 
@@ -443,15 +462,39 @@ void launch_rt_wavefront_tracking(
             width, height, lp, grid
         );
 
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(ev_after_traverse);
+#endif
+
         wavefront_buffers->syncSampleCount();
         int sample_count = wavefront_buffers->h_sample_count;
-        if (sample_count == 0) break;
+        if (sample_count == 0) {
+#ifdef VIZINR_PROFILE
+            cudaEventSynchronize(ev_after_traverse);
+            float t_ms = 0;
+            cudaEventElapsedTime(&t_ms, ev_iter_start, ev_after_traverse);
+            frame_traverse_ms += t_ms;
+#endif
+            break;
+        }
 
         float* sample_values = reinterpret_cast<float*>(wavefront_buffers->d_sample_values);
         launch_rt_inr_evaluate(
             sample_coords, sample_ray_indices, ray_states,
             sample_values, sample_count, modelType, cacheStrategy
         );
+
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(ev_after_inr);
+        cudaEventSynchronize(ev_after_inr);
+        {
+            float t_ms = 0, i_ms = 0;
+            cudaEventElapsedTime(&t_ms, ev_iter_start,     ev_after_traverse);
+            cudaEventElapsedTime(&i_ms, ev_after_traverse, ev_after_inr);
+            frame_traverse_ms += t_ms;
+            frame_inr_ms      += i_ms;
+        }
+#endif
     }
 
     // Shadow ray phase
@@ -485,6 +528,9 @@ void launch_rt_wavefront_tracking(
             );
         }
 
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(ev_before_finalize);
+#endif
         {
             dim3 block(16, 16);
             dim3 grid_size((width + 15) / 16, (height + 15) / 16);
@@ -492,28 +538,51 @@ void launch_rt_wavefront_tracking(
                 framebuffer, ray_states, width, height);
         }
     } else {
+#ifdef VIZINR_PROFILE
+        cudaEventRecord(ev_before_finalize);
+#endif
         dim3 block(16, 16);
         dim3 grid_size((width + 15) / 16, (height + 15) / 16);
         rt_finalize_kernel<<<grid_size, block>>>(
             framebuffer, ray_states, width, height);
     }
 
+    cudaDeviceSynchronize();
+
 #ifdef VIZINR_PROFILE
-    accum_primary_iters += iteration;
-    accum_shadow_iters  += (enablePointLight ? shadow_iteration : 0);
+    cudaEventRecord(ev_after_finalize);
+    cudaEventSynchronize(ev_after_finalize);
+    {
+        float init_ms = 0, finalize_ms = 0, total_ms = 0;
+        cudaEventElapsedTime(&init_ms,     ev_start,           ev_after_init);
+        cudaEventElapsedTime(&finalize_ms, ev_before_finalize, ev_after_finalize);
+        cudaEventElapsedTime(&total_ms,    ev_start,           ev_after_finalize);
+        accum_init_ms     += init_ms;
+        accum_traverse_ms += frame_traverse_ms;
+        accum_inr_ms      += frame_inr_ms;
+        accum_finalize_ms += finalize_ms;
+        accum_total_ms    += total_ms;
+        accum_iters       += iteration;
+    }
     profile_frame_count++;
     if (profile_frame_count >= PROFILE_REPORT_INTERVAL) {
-        printf("[PROFILE] Avg over %d frames: primary iters=%.1f, shadow iters=%.1f\n",
+        double inv = 1.0 / profile_frame_count;
+        printf("[PROFILE] RT avg over %d frames: "
+               "init=%.2f ms, traverse=%.2f ms, INR=%.2f ms, finalize=%.2f ms, "
+               "total=%.2f ms, iters=%.1f\n",
                profile_frame_count,
-               accum_primary_iters / profile_frame_count,
-               accum_shadow_iters  / profile_frame_count);
-        accum_primary_iters = 0.0;
-        accum_shadow_iters  = 0.0;
+               accum_init_ms     * inv,
+               accum_traverse_ms * inv,
+               accum_inr_ms      * inv,
+               accum_finalize_ms * inv,
+               accum_total_ms    * inv,
+               accum_iters       * inv);
+        fflush(stdout);
+        accum_init_ms = accum_traverse_ms = accum_inr_ms = 0;
+        accum_finalize_ms = accum_total_ms = accum_iters = 0;
         profile_frame_count = 0;
     }
 #endif
-
-    cudaDeviceSynchronize();
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
