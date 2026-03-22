@@ -217,9 +217,9 @@ void Viewer::AddArguments()
         .scan<'g', float>()
         .help("Point light: position XYZ and intensity (enables shadows when specified)");
     program->add_argument("-hmthr","--homogeneity-threshold")
-        .default_value(0.0f)
+        .nargs(argparse::nargs_pattern::at_least_one)
         .scan<'g', float>()
-        .help("Macrocell homogeneity culling threshold (0 = disabled, try 0.01). Skips INR when cell scalar range < threshold.");
+        .help("Homogeneity culling: threshold [falloff] [expectedValOn]. threshold=skip threshold (0=off, try 0.01), falloff=stochastic falloff width (default 0), expectedValOn=1 to use expected value (default 0).");
     program->add_argument("--distance-cull")
         .nargs(argparse::nargs_pattern::at_least_one)
         .default_value(std::vector<std::string>{})
@@ -655,10 +655,19 @@ void Viewer::Run()
                   << " frames/spike" << std::endl;
     }
 
-    float homogeneityThreshold = program->get<float>("--homogeneity-threshold");
-    if (homogeneityThreshold > 0.0f) {
-        renderer->setMacrocellHomogeneityThreshold(homogeneityThreshold);
-        std::cout << "Macrocell homogeneity culling enabled: threshold = " << homogeneityThreshold << std::endl;
+    auto hmArgs = program->get<std::vector<float>>("--homogeneity-threshold");
+    if (!hmArgs.empty() && hmArgs[0] > 0.0f) {
+        renderer->setMacrocellHomogeneityThreshold(hmArgs[0]);
+        std::cout << "Macrocell homogeneity culling enabled: threshold = " << hmArgs[0];
+        if (hmArgs.size() >= 2) {
+            renderer->setHomogeneityStochasticFalloff(hmArgs[1]);
+            std::cout << ", falloff = " << hmArgs[1];
+        }
+        if (hmArgs.size() >= 3 && hmArgs[2] > 0.0f) {
+            renderer->setUseExpectedValue(true);
+            std::cout << ", expectedValue = on";
+        }
+        std::cout << std::endl;
     }
 
     auto dcArgs = program->get<std::vector<std::string>>("--distance-cull");
