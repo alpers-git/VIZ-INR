@@ -97,6 +97,8 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr")
 find_path(OptiX_INCLUDE_DIR
     NAMES optix.h
     HINTS
+        "$ENV{HOME}/Dev/NVIDIA-OptiX-SDK-9.0.0-linux64-x86_64/include"
+        /home/alpers/Dev/NVIDIA-OptiX-SDK-9.0.0-linux64-x86_64/include
         "C:/ProgramData/NVIDIA Corporation/OptiX SDK 9.0.0/include"
         "C:/ProgramData/NVIDIA Corporation/OptiX SDK 8.0.0/include"
         "C:/ProgramData/NVIDIA Corporation/OptiX SDK 7.5.0/include"

@@ -1,6 +1,7 @@
 #ifndef WAVEFRONT_TRACKER_CUH
 #define WAVEFRONT_TRACKER_CUH
 
+#include <cstdint>
 #include <cuda_runtime.h>
 #include "mathHelpers.h"
 #include "ray.cuh"
