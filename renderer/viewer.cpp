@@ -2,8 +2,10 @@
 #include "transfer_function_widget.h"
 
 #include <argparse/argparse.hpp>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <functional>
@@ -94,6 +96,7 @@ public:
     void DrawGUI();
     void printCameraParameters();
     void printLightArgs();
+    std::string buildCommandLine();
 
 private:
     // imgui
@@ -131,6 +134,10 @@ private:
     float2 temporalRange = {-0.5f, 1.0f};
     // INR model (stored here until passed to renderer)
     std::unique_ptr<INR::INRModelBase> inrModel;
+
+    // Stored paths for command-line reconstruction
+    std::string inrPath_;
+    std::string tfPath_;
 
     // Point light parameters
     bool enablePointLight = false;
@@ -246,6 +253,9 @@ void Viewer::AddArguments()
         .help("Enable ghost passes (macrocell bound correction).\n"
               "  -gp                 enable with defaults (count=16, frames=2)\n"
               "  -gp <count> <frames>  set spike count and frames per spike");
+    program->add_argument("-t", "--timestep")
+        .scan<'g', float>()
+        .help("Set the initial timestep value for temporal rendering");
 #if OFFLINE_VIEWER
     program->add_argument("-n", "--num-frames")
         .default_value(100u)
@@ -257,9 +267,6 @@ void Viewer::AddArguments()
         .default_value(false)
         .implicit_value(true)
         .help("Enable ray-budget diagnostics heatmap. Saves both rendered frame and heatmap PNG, prints min/max ray counts.");
-    program->add_argument("-t", "--timestep")
-        .scan<'g', float>()
-        .help("Set the initial timestep value for temporal rendering");
 #endif
 }
 
@@ -280,6 +287,7 @@ Viewer::Viewer(int argc, char *argv[])
     }
 
     std::string inr_path = program->get<std::string>("--inr");
+    inrPath_ = inr_path;
     auto bounds = program->get<std::vector<float>>("--bounds");
 
     // Create bounding box from command line arguments
@@ -439,6 +447,7 @@ void Viewer::Run()
     // Load transfer function state from command line if provided
     if (auto tfPath = program->present<std::string>("--transfer-function"))
     {
+        tfPath_ = *tfPath;
         if (transferFunction->LoadState(*tfPath))
         {
             std::cout << "Transfer function loaded from: " << *tfPath << std::endl;
@@ -459,13 +468,14 @@ void Viewer::Run()
         }
     }
 
-#if OFFLINE_VIEWER
-    numFrames = program->get<unsigned int>("--num-frames");
-    heatmapEnabled = program->get<bool>("--heatmap");
     if (program->is_used("--timestep")) {
         renderer->getTimeStep() = program->get<float>("--timestep");
         std::cout << "Initial timestep set to: " << renderer->getTimeStep() << std::endl;
     }
+
+#if OFFLINE_VIEWER
+    numFrames = program->get<unsigned int>("--num-frames");
+    heatmapEnabled = program->get<bool>("--heatmap");
 #endif
 
     // Set cache parameters from command line
@@ -963,6 +973,12 @@ void Viewer::ProcessInputs()
     if(glfw->key.isPressed(GLFW_KEY_L))
     {
         printLightArgs();
+    }
+    // Print full reproducible command line when '/' is pressed
+    if (glfw->key.isPressed(GLFW_KEY_SLASH))
+    {
+        std::string cmdLine = buildCommandLine();
+        std::cout << "\n" << cmdLine << "\n" << std::endl;
     }
 }
 
@@ -1825,6 +1841,198 @@ void Viewer::DrawGUI()
     }
 
     ImGui::End();
+}
+
+std::string Viewer::buildCommandLine()
+{
+    std::ostringstream cmd;
+    cmd << std::fixed;
+
+    // Helper: convert backslashes to forward slashes for Linux-style paths
+    auto toLinuxPath = [](std::string p) {
+        std::replace(p.begin(), p.end(), '\\', '/');
+        return p;
+    };
+
+    cmd << "./viewer";
+
+    // INR model path
+    cmd << " -i " << toLinuxPath(inrPath_);
+
+    // Resolution (viewport)
+    uint2 vpRes = renderer->getViewPortResolution();
+    cmd << " -r " << vpRes.x << " " << vpRes.y;
+
+    // Render scale
+    cmd << std::setprecision(1) << " -rs " << (currentRenderScale * 100.0f);
+
+    // Bounds
+    cmd << std::setprecision(6)
+        << " --bounds"
+        << " " << inrBoundingBox.min.x << " " << inrBoundingBox.min.y << " " << inrBoundingBox.min.z
+        << " " << inrBoundingBox.max.x << " " << inrBoundingBox.max.y << " " << inrBoundingBox.max.z;
+
+    // Ray step size
+    cmd << std::setprecision(6) << " -dt " << renderer->dt;
+
+    // Rendering mode
+    {
+        const char* modeStr = "marcher";
+        switch (renderer->getStrategy()) {
+            case RenderStrategy::RAY_MARCHER:              modeStr = "marcher";      break;
+            case RenderStrategy::DELTA_TRACKER:            modeStr = "tracker";      break;
+            case RenderStrategy::MAJORANT_VISUALIZER:      modeStr = "dbg_maj";      break;
+            case RenderStrategy::WAVEFRONT_TRACKER:        modeStr = "wavefront";    break;
+            case RenderStrategy::MULTI_WAVEFRONT_TRACKER:  modeStr = "multiwave";    break;
+            case RenderStrategy::RT_WAVEFRONT_TRACKER:     modeStr = "rt_wavefront"; break;
+        }
+        cmd << " -m " << modeStr;
+    }
+
+    // Camera
+    {
+        float3 pos  = renderer->camera.getPosition();
+        float3 gaze = renderer->camera.getGaze();
+        float3 up   = renderer->camera.getUp();
+        float  fov  = renderer->camera.getFov();
+        cmd << std::setprecision(6)
+            << " -c " << pos.x  << " " << pos.y  << " " << pos.z
+            << " "    << gaze.x << " " << gaze.y << " " << gaze.z
+            << " "    << up.x   << " " << up.y   << " " << up.z
+            << " "    << fov;
+    }
+
+    // Macrocell grid
+    {
+        MemoryStats stats = renderer->getMemoryStats();
+        unsigned int T = stats.numTemporalGrids > 0 ? stats.numTemporalGrids : 1;
+        cmd << " -mc " << stats.macrocellDims.x << " " << stats.macrocellDims.y
+            << " " << stats.macrocellDims.z << " " << T;
+    }
+
+    // Temporal range
+    cmd << std::setprecision(6)
+        << " -tr " << temporalRange.x << " " << temporalRange.y;
+
+    // Timestep
+    if (renderer->timeStep != 0.0f) {
+        cmd << std::setprecision(6) << " -t " << renderer->timeStep;
+    }
+
+    // Background color
+    {
+        float3 bg = renderer->backgroundColor;
+        if (bg.x != 0.0f || bg.y != 0.0f || bg.z != 0.0f) {
+            cmd << std::setprecision(4)
+                << " -bg " << bg.x << " " << bg.y << " " << bg.z;
+        }
+    }
+
+    // Transfer function
+    if (!tfPath_.empty()) {
+        cmd << " -tf " << toLinuxPath(tfPath_);
+    }
+
+    // Cache strategy
+    {
+        int cacheId = renderer->getCacheStrategy();
+        const char* cacheNames[] = {"none", "lazy", "tss", "accumulation", "restir"};
+        const char* name = (cacheId >= 0 && cacheId <= 4) ? cacheNames[cacheId] : "lazy";
+        cmd << " --cache " << name;
+        if (cacheId != 0) {
+            cmd << " " << renderer->getCacheSizeMB();
+        }
+        if (cacheId == 2) {
+            cmd << std::setprecision(4) << " " << renderer->getTemporalSensitivity();
+        }
+        if (cacheId == 3) {
+            cmd << std::setprecision(4) << " " << renderer->getAccumulationProbability();
+        }
+        if (cacheId == 4) {
+            cmd << std::setprecision(4) << " " << renderer->getReservoirRefreshProbability()
+                << " " << renderer->getReservoirMaxM();
+        }
+    }
+
+    // Waves (for multi-wavefront)
+    if (renderer->getStrategy() == RenderStrategy::MULTI_WAVEFRONT_TRACKER) {
+        cmd << " -w " << renderer->getNumWaves();
+    }
+
+    // Light
+    if (enablePointLight) {
+        cmd << std::setprecision(6)
+            << " -l " << pointLightPosition.x << " " << pointLightPosition.y
+            << " " << pointLightPosition.z << " " << pointLightIntensity;
+    }
+
+    // Homogeneity culling
+    {
+        float hmThr = renderer->getMacrocellHomogeneityThreshold();
+        if (hmThr > 0.0f) {
+            cmd << std::setprecision(4) << " -hmthr " << hmThr;
+            float falloff = renderer->getHomogeneityStochasticFalloff();
+            if (falloff > 0.0f) {
+                cmd << " " << falloff;
+            }
+            if (renderer->getUseExpectedValue()) {
+                cmd << " 1";
+            }
+        }
+    }
+
+    // Distance culling
+    {
+        float dcStart = renderer->getDistanceCullStart();
+        if (dcStart > 0.0f) {
+            cmd << std::setprecision(4) << " --distance-cull " << dcStart;
+            float dcBias = renderer->getDistanceCullBias();
+            if (dcBias > 0.0f) {
+                cmd << " " << dcBias;
+            }
+        }
+    }
+
+    // Ray budgeting
+    if (renderer->isRayBudgetingEnabled()) {
+        int mode = renderer->getRayBudgetMode();
+        switch (mode) {
+            case 0: {
+                cmd << std::setprecision(4)
+                    << " -rbgt var-thre " << renderer->getRayBudgetDivergencePercentile()
+                    << " " << renderer->getRayBudgetMaxSkipFrames();
+                break;
+            }
+            case 1: {
+                cmd << std::setprecision(4)
+                    << " -rbgt stbn-thre " << renderer->getSTBNRenderFraction();
+                break;
+            }
+            case 2: {
+                cmd << std::setprecision(4)
+                    << " -rbgt var-stbn " << renderer->getSTBNRenderFraction()
+                    << " " << renderer->getSTBNAdaptivity();
+                break;
+            }
+            case 3: {
+                cmd << std::setprecision(4)
+                    << " -rbgt quant-stbn " << renderer->getSTBNRenderFraction()
+                    << " " << renderer->getSTBNAdaptivity();
+                break;
+            }
+        }
+        if (!renderer->isReprojectionEnabled()) {
+            cmd << " --no-reproj";
+        }
+    }
+
+    // Ghost passes
+    if (renderer->getGhostPassesEnabled()) {
+        cmd << " -gp " << renderer->getGhostPassCount()
+            << " " << renderer->getGhostFramesPerSpike();
+    }
+
+    return cmd.str();
 }
 
 void Viewer::printLightArgs()
