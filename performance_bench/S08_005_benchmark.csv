@@ -1,0 +1,6 @@
+dataset,method,mc_size,shadows,fps,frame_time_ms,snapshot
+S08_005,rt_wavefront,1,False,4730.069336,0.211413,S08_005_rt_wavefront_mc1.png
+S08_005,rt_wavefront,1,True,3660.955322,0.273153,S08_005_rt_wavefront_mc1_shadow.png
+S08_005,rt_wavefront,4,False,2.93947,340.197388,S08_005_rt_wavefront_mc4.png
+S08_005,rt_wavefront,4,True,2.496443,400.569916,S08_005_rt_wavefront_mc4_shadow.png
+S08_005,rt_wavefront,16,False,11.712662,85.377693,S08_005_rt_wavefront_mc16.png
