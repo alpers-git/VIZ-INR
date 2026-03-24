@@ -1,6 +1,6 @@
 dataset,method,mc_size,shadows,fps,frame_time_ms,snapshot
-S08_005,rt_wavefront,1,False,4730.069336,0.211413,S08_005_rt_wavefront_mc1.png
-S08_005,rt_wavefront,1,True,3660.955322,0.273153,S08_005_rt_wavefront_mc1_shadow.png
+S08_005,rt_wavefront,1,False,1.069336,0.211413,S08_005_rt_wavefront_mc1.png
+S08_005,rt_wavefront,1,True,0.955322,0.273153,S08_005_rt_wavefront_mc1_shadow.png
 S08_005,rt_wavefront,4,False,2.93947,340.197388,S08_005_rt_wavefront_mc4.png
 S08_005,rt_wavefront,4,True,2.496443,400.569916,S08_005_rt_wavefront_mc4_shadow.png
 S08_005,rt_wavefront,16,False,11.712662,85.377693,S08_005_rt_wavefront_mc16.png
@@ -11,8 +11,8 @@ S08_005,rt_wavefront,64,False,35.455009,28.204758,S08_005_rt_wavefront_mc64.png
 S08_005,rt_wavefront,64,True,24.319088,41.119965,S08_005_rt_wavefront_mc64_shadow.png
 S08_005,rt_wavefront,128,False,43.993084,22.730846,S08_005_rt_wavefront_mc128.png
 S08_005,rt_wavefront,128,True,29.145645,34.310444,S08_005_rt_wavefront_mc128_shadow.png
-S08_005,wavefront,1,N/A,1664.882202,0.600643,S08_005_wavefront_mc1.png
-S08_005,wavefront,4,N/A,3.149529,317.507843,S08_005_wavefront_mc4.png
+S08_005,wavefront,1,N/A,1.882202,531.29126,S08_005_wavefront_mc1.png
+S08_005,wavefront,4,N/A,3.149529,317.50779,S08_005_wavefront_mc4.png
 S08_005,wavefront,16,N/A,11.377226,87.89489,S08_005_wavefront_mc16.png
 S08_005,wavefront,32,N/A,18.785109,53.233654,S08_005_wavefront_mc32.png
 S08_005,wavefront,64,N/A,27.921774,35.814342,S08_005_wavefront_mc64.png
