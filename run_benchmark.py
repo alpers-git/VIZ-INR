@@ -20,9 +20,11 @@ BUILD_DIR = SCRIPT_DIR / "renderer" / "build"
 EXECUTABLE = BUILD_DIR / "offline_viewer"
 OUTPUT_DIR = SCRIPT_DIR / "performance_bench"
 NUM_FRAMES = 400
+NUM_FRAMES_REDUCED = 100  # for marcher and tracker
 
 STRATEGIES = ["rt_wavefront", "wavefront", "tracker", "marcher"]
 MC_SIZES = [1, 4, 16, 32, 64, 128]
+TRACKER_MC_SIZES = [16, 32, 64, 128]  # no 1, 4 for tracker
 
 # Per-dataset settings (paths are relative to BUILD_DIR)
 DATASETS = {
@@ -116,7 +118,8 @@ def build_cmd(dataset_name, cfg, strategy, mc_size=None, shadows=False):
         cmd += ["-l", *cfg["light"].split()]
 
     cmd += ["-gp", *COMMON["gp"].split()]
-    cmd += ["-n",  str(NUM_FRAMES)]
+    n_frames = NUM_FRAMES_REDUCED if strategy in ("marcher", "tracker") else NUM_FRAMES
+    cmd += ["-n",  str(n_frames)]
     cmd += ["--snapshot", snap_path]
 
     return cmd, snap
@@ -165,91 +168,97 @@ def run_one(cmd, label):
 # Main
 # ---------------------------------------------------------------------------
 
-def count_total_runs():
-    total = 0
-    for _ in DATASETS:
-        for s in STRATEGIES:
-            if s == "marcher":
-                total += 1
-            elif s == "rt_wavefront":
-                total += len(MC_SIZES) * 2
+def build_all_runs():
+    """Build the complete ordered list of (dataset, strategy, mc_size, shadows) tuples."""
+    runs = []
+    for ds_name in DATASETS:
+        for strategy in STRATEGIES:
+            if strategy == "marcher":
+                runs.append((ds_name, strategy, None, False))
+            elif strategy == "rt_wavefront":
+                for mc in MC_SIZES:
+                    for shadows in (False, True):
+                        runs.append((ds_name, strategy, mc, shadows))
+            elif strategy == "tracker":
+                for mc in TRACKER_MC_SIZES:
+                    runs.append((ds_name, strategy, mc, False))
             else:
-                total += len(MC_SIZES)
-    return total
+                for mc in MC_SIZES:
+                    runs.append((ds_name, strategy, mc, False))
+    return runs
 
 
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    total = count_total_runs()
+    all_runs = build_all_runs()
+    total = len(all_runs)
+
+    # Resumption mode: pass a 1-based run index to start from
+    start_idx = 0
+    if len(sys.argv) > 1:
+        start_idx = int(sys.argv[1]) - 1
+        if start_idx < 0 or start_idx >= total:
+            print(f"Error: run index must be between 1 and {total}")
+            sys.exit(1)
+        print(f"Resuming from run {start_idx + 1}/{total}")
+
     print(f"VIZ-INR Performance Benchmark")
     print(f"  Executable : {EXECUTABLE}")
-    print(f"  Frames/run : {NUM_FRAMES}")
+    print(f"  Frames/run : {NUM_FRAMES} (marcher/tracker: {NUM_FRAMES_REDUCED})")
     print(f"  Strategies : {STRATEGIES}")
-    print(f"  MC sizes   : {MC_SIZES}")
+    print(f"  MC sizes   : {MC_SIZES} (tracker: {TRACKER_MC_SIZES})")
     print(f"  Datasets   : {list(DATASETS.keys())}")
     print(f"  Total runs : {total}")
     print()
 
-    idx = 0
     CSV_FIELDS = ["dataset", "method", "mc_size", "shadows", "fps", "frame_time_ms", "snapshot"]
 
-    for ds_name, ds_cfg in DATASETS.items():
+    # In resumption mode, load existing CSV data so we don't lose prior results
+    dataset_rows = {}
+    for ds_name in DATASETS:
         csv_path = OUTPUT_DIR / f"{ds_name}_benchmark.csv"
-        rows = []
+        if start_idx > 0 and csv_path.exists():
+            with open(csv_path, newline="") as f:
+                reader = csv.DictReader(f)
+                dataset_rows[ds_name] = list(reader)
+        else:
+            dataset_rows[ds_name] = []
 
-        print(f"\n{'#'*60}")
-        print(f"# Dataset: {ds_name}")
-        print(f"{'#'*60}")
+    for idx, (ds_name, strategy, mc, shadows) in enumerate(all_runs):
+        if idx < start_idx:
+            continue
 
-        for strategy in STRATEGIES:
-            if strategy == "marcher":
-                idx += 1
-                label = f"[{idx}/{total}] {ds_name} | {strategy}"
-                cmd, snap = build_cmd(ds_name, ds_cfg, strategy)
-                fps, ft = run_one(cmd, label)
-                rows.append({
-                    "dataset": ds_name, "method": strategy,
-                    "mc_size": "N/A", "shadows": "N/A",
-                    "fps": fps or "", "frame_time_ms": ft or "",
-                    "snapshot": snap,
-                })
+        ds_cfg = DATASETS[ds_name]
 
-            elif strategy == "rt_wavefront":
-                for mc in MC_SIZES:
-                    for shadows in (False, True):
-                        idx += 1
-                        stag = "shadow" if shadows else "no_shadow"
-                        label = f"[{idx}/{total}] {ds_name} | {strategy} | mc={mc} | {stag}"
-                        cmd, snap = build_cmd(ds_name, ds_cfg, strategy, mc, shadows)
-                        fps, ft = run_one(cmd, label)
-                        rows.append({
-                            "dataset": ds_name, "method": strategy,
-                            "mc_size": mc, "shadows": shadows,
-                            "fps": fps or "", "frame_time_ms": ft or "",
-                            "snapshot": snap,
-                        })
-            else:
-                for mc in MC_SIZES:
-                    idx += 1
-                    label = f"[{idx}/{total}] {ds_name} | {strategy} | mc={mc}"
-                    cmd, snap = build_cmd(ds_name, ds_cfg, strategy, mc)
-                    fps, ft = run_one(cmd, label)
-                    rows.append({
-                        "dataset": ds_name, "method": strategy,
-                        "mc_size": mc, "shadows": "N/A",
-                        "fps": fps or "", "frame_time_ms": ft or "",
-                        "snapshot": snap,
-                    })
+        if strategy == "marcher":
+            label = f"[{idx+1}/{total}] {ds_name} | {strategy}"
+        elif strategy == "rt_wavefront":
+            stag = "shadow" if shadows else "no_shadow"
+            label = f"[{idx+1}/{total}] {ds_name} | {strategy} | mc={mc} | {stag}"
+        else:
+            label = f"[{idx+1}/{total}] {ds_name} | {strategy} | mc={mc}"
 
-        # Write this dataset's CSV
+        cmd, snap = build_cmd(ds_name, ds_cfg, strategy, mc, shadows)
+        fps, ft = run_one(cmd, label)
+
+        mc_val = mc if mc is not None else "N/A"
+        shadows_val = shadows if strategy == "rt_wavefront" else "N/A"
+        dataset_rows[ds_name].append({
+            "dataset": ds_name, "method": strategy,
+            "mc_size": mc_val, "shadows": shadows_val,
+            "fps": fps or "", "frame_time_ms": ft or "",
+            "snapshot": snap,
+        })
+
+        # Write CSV after each run so results are saved incrementally
+        csv_path = OUTPUT_DIR / f"{ds_name}_benchmark.csv"
         with open(csv_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
-            writer.writerows(rows)
-        print(f"\nSaved: {csv_path}")
+            writer.writerows(dataset_rows[ds_name])
 
-    print(f"\nBenchmark complete. {idx} runs finished.")
+    print(f"\nBenchmark complete.")
     print(f"Results in: {OUTPUT_DIR}")
 
 
