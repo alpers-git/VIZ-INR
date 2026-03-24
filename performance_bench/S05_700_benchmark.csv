@@ -22,3 +22,7 @@ S05_700,tracker,32,N/A,0.818047,1222.42334,S05_700_tracker_mc32.png
 S05_700,tracker,64,N/A,0.784561,1274.598022,S05_700_tracker_mc64.png
 S05_700,tracker,128,N/A,0.707918,1412.592651,S05_700_tracker_mc128.png
 S05_700,marcher,N/A,N/A,0.220083,4543.739258,S05_700_marcher.png
+S05_700,rt_wavefront,256,False,49.736866,20.10581,S05_700_rt_wavefront_mc256.png
+S05_700,rt_wavefront,256,True,32.889759,30.4046,S05_700_rt_wavefront_mc256_shadow.png
+S05_700,wavefront,256,N/A,19.2792,51.869373,S05_700_wavefront_mc256.png
+S05_700,tracker,256,N/A,0.602759,1659.039062,S05_700_tracker_mc256.png
