@@ -749,6 +749,37 @@ void Viewer::Run()
     renderer->resetAccumulation(); // Clear any cached data to ensure fair timing
     std::cout << "Warm-up frame complete." << std::endl;
 
+    // When homogeneity culling with expected value is enabled, the EV grid
+    // starts with naive (min+max)/2 estimates.  Run extra warm-up frames so
+    // the per-macrocell EMA converges before the measured run begins.
+    // During warm-up we must disable the culling threshold — otherwise culled
+    // cells skip INR evaluation entirely and their EVs never get refined.
+    if (renderer->getMacrocellHomogeneityThreshold() > 0.0f &&
+        renderer->getUseExpectedValue())
+    {
+        const unsigned int evWarmupFrames = 100;
+        const float savedThreshold = renderer->getMacrocellHomogeneityThreshold();
+        const float savedFalloff   = renderer->getHomogeneityStochasticFalloff();
+
+        // Disable culling so every cell gets full INR evaluation → EV updates
+        renderer->setMacrocellHomogeneityThreshold(0.0f);
+        renderer->setHomogeneityStochasticFalloff(0.0f);
+
+        std::cout << "Expected-value warm-up: rendering " << evWarmupFrames
+                  << " frames to build EV estimates (culling disabled)..." << std::endl;
+        for (unsigned int w = 0; w < evWarmupFrames; ++w) {
+            renderer->render();
+            if ((w + 1) % 25 == 0)
+                printf("  EV warm-up %u / %u\n", w + 1, evWarmupFrames);
+        }
+
+        // Restore culling settings and reset accumulation + metrics for the real run
+        renderer->setMacrocellHomogeneityThreshold(savedThreshold);
+        renderer->setHomogeneityStochasticFalloff(savedFalloff);
+        renderer->resetAccumulation();
+        std::cout << "Expected-value warm-up complete. Accumulation and metrics reset." << std::endl;
+    }
+
     auto wallStart = std::chrono::steady_clock::now();
 
     for (unsigned int frame = 0; frame < numFrames; ++frame)
