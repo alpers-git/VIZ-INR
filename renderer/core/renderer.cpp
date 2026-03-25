@@ -78,6 +78,8 @@ struct Renderer::Impl {
     std::vector<unsigned int> h_ray_budget_ray_count;
     bool ray_budget_diagnostics_view_enabled;
     RayBudgetDiagnosticsStats ray_budget_diagnostics_stats;
+    unsigned char turbo_lut[256][3];        // Turbo colormap LUT loaded from PNG
+    bool turbo_lut_loaded = false;
 #endif
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
@@ -685,22 +687,33 @@ struct Renderer::Impl {
         h_ray_budget_ray_count.assign(pixel_count, 0u);
     }
 
-    static float3 turboColor(float t) {
-        const float x = std::clamp(t, 0.0f, 1.0f);
-        const float x2 = x * x;
-        const float x3 = x2 * x;
-        const float x4 = x3 * x;
-        const float x5 = x4 * x;
-
-        return make_float3(
-            std::clamp(0.13572138f + 4.61539260f * x - 42.66032258f * x2 + 132.13108234f * x3 - 152.94239396f * x4 + 59.28637943f * x5, 0.0f, 1.0f),
-            std::clamp(0.09140261f + 2.19418839f * x + 4.84296658f * x2 - 14.18503333f * x3 + 4.27729857f * x4 + 2.82956604f * x5, 0.0f, 1.0f),
-            std::clamp(0.10667330f + 12.64194608f * x - 60.58204836f * x2 + 110.36276771f * x3 - 89.90310912f * x4 + 27.34824973f * x5, 0.0f, 1.0f)
-        );
+    void loadTurboLUT() {
+        if (turbo_lut_loaded) return;
+        std::string path = std::string(RENDERER_SOURCE_DIR) + "/assets/turbo_colormap.png";
+        int w, h, ch;
+        unsigned char* img = stbi_load(path.c_str(), &w, &h, &ch, 3);
+        if (img && w == 256) {
+            memcpy(turbo_lut, img, 256 * 3);
+            turbo_lut_loaded = true;
+            stbi_image_free(img);
+        } else {
+            if (img) stbi_image_free(img);
+            std::cerr << "Warning: failed to load turbo colormap from " << path
+                      << ", using fallback grayscale" << std::endl;
+            // Fallback: grayscale ramp
+            for (int i = 0; i < 256; ++i) {
+                turbo_lut[i][0] = turbo_lut[i][1] = turbo_lut[i][2] = static_cast<unsigned char>(i);
+            }
+            turbo_lut_loaded = true;
+        }
     }
 
-    static unsigned char heatmapByte(float x) {
-        return static_cast<unsigned char>(std::clamp(x, 0.0f, 1.0f) * 255.0f);
+    void turboColor(float t, unsigned char& r, unsigned char& g, unsigned char& b) {
+        if (!turbo_lut_loaded) loadTurboLUT();
+        const int idx = std::clamp(static_cast<int>(t * 255.0f), 0, 255);
+        r = turbo_lut[idx][0];
+        g = turbo_lut[idx][1];
+        b = turbo_lut[idx][2];
     }
 
     bool shouldDisplayRayBudgetDiagnostics() const {
@@ -754,11 +767,11 @@ struct Renderer::Impl {
             for (unsigned int x = 0; x < dst_w; ++x) {
                 const unsigned int src_x = std::min(static_cast<unsigned int>((static_cast<unsigned long long>(x) * src_w) / dst_w), src_w - 1u);
                 const unsigned int count = h_ray_budget_ray_count[src_y * src_w + src_x];
-                const float3 color = turboColor(static_cast<float>(count) * inv_max);
                 const size_t idx = (static_cast<size_t>(y) * dst_w + x) * 4u;
-                h_display_framebuffer[idx + 0] = heatmapByte(color.x);
-                h_display_framebuffer[idx + 1] = heatmapByte(color.y);
-                h_display_framebuffer[idx + 2] = heatmapByte(color.z);
+                turboColor(static_cast<float>(count) * inv_max,
+                           h_display_framebuffer[idx + 0],
+                           h_display_framebuffer[idx + 1],
+                           h_display_framebuffer[idx + 2]);
                 h_display_framebuffer[idx + 3] = 255u;
             }
         }
@@ -2728,6 +2741,22 @@ RayBudgetDiagnosticsStats Renderer::getRayBudgetDiagnosticsStats() const {
     return pimpl_->ray_budget_diagnostics_stats;
 #else
     return {};
+#endif
+}
+
+std::vector<unsigned int> Renderer::getRayBudgetRayCounts() const {
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    return pimpl_->h_ray_budget_ray_count;
+#else
+    return {};
+#endif
+}
+
+uint2 Renderer::getRayBudgetRayCountResolution() const {
+#ifdef VIZINR_ENABLE_RAY_BUDGET_DIAGNOSTICS
+    return pimpl_->ray_budget_diagnostics_stats.sourceResolution;
+#else
+    return {0, 0};
 #endif
 }
 

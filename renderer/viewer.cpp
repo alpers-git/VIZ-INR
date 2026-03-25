@@ -152,6 +152,7 @@ private:
 
 #if OFFLINE_VIEWER
     unsigned int numFrames = 100;
+    unsigned int snapshotInterval = 0; // 0 = disabled, >0 = dump every N frames
     bool heatmapEnabled = false;
 #endif
 };
@@ -267,6 +268,10 @@ void Viewer::AddArguments()
         .default_value(false)
         .implicit_value(true)
         .help("Enable ray-budget diagnostics heatmap. Saves both rendered frame and heatmap PNG, prints min/max ray counts.");
+    program->add_argument("-nt", "--snapshot-interval")
+        .default_value(0u)
+        .scan<'u', unsigned int>()
+        .help("Dump a snapshot every N frames (e.g. -nt 50 dumps at frame 0, 50, 100, ...). Requires --snapshot.");
 #endif
 }
 
@@ -476,6 +481,7 @@ void Viewer::Run()
 #if OFFLINE_VIEWER
     numFrames = program->get<unsigned int>("--num-frames");
     heatmapEnabled = program->get<bool>("--heatmap");
+    snapshotInterval = program->get<unsigned int>("--snapshot-interval");
 #endif
 
     // Set cache parameters from command line
@@ -718,13 +724,32 @@ void Viewer::Run()
     }
 #endif
 
+    std::string snapshotPath = program->get<std::string>("--snapshot");
+
+    // Derive base and extension from snapshot path for interval naming
+    std::string snapBase, snapExt;
+    if (!snapshotPath.empty()) {
+        size_t dotPos = snapshotPath.rfind('.');
+        if (dotPos != std::string::npos) {
+            snapBase = snapshotPath.substr(0, dotPos);
+            snapExt = snapshotPath.substr(dotPos);
+        } else {
+            snapBase = snapshotPath;
+            snapExt = ".png";
+        }
+    }
+
     std::cout << "\nStarting offline rendering (" << numFrames << " frames)..." << std::endl;
+    if (snapshotInterval > 0 && !snapshotPath.empty()) {
+        std::cout << "Snapshot interval: every " << snapshotInterval << " frames" << std::endl;
+    }
 
     // Warm-up render (first frame often slower due to initialization)
     renderer->render();
     renderer->resetAccumulation(); // Clear any cached data to ensure fair timing
     std::cout << "Warm-up frame complete." << std::endl;
 
+    auto wallStart = std::chrono::steady_clock::now();
 
     for (unsigned int frame = 0; frame < numFrames; ++frame)
     {
@@ -732,6 +757,56 @@ void Viewer::Run()
         if ((frame + 1) % 10 == 0 || frame == 0)
         {
             printf("\rRendered frame %u / %u\n", frame + 1, numFrames);
+        }
+
+        // Dump snapshot at interval (frame 0, interval, 2*interval, ...)
+        if (snapshotInterval > 0 && !snapshotPath.empty() && (frame % snapshotInterval == 0))
+        {
+            // Print parseable per-interval stats
+            auto wallNow = std::chrono::steady_clock::now();
+            float wallElapsed = std::chrono::duration<float>(wallNow - wallStart).count();
+            float intervalAvgFT = renderer->getAvgFrameTime();
+            float intervalAvgFPS = (intervalAvgFT > 0.0f) ? 1000.0f / intervalAvgFT : 0.0f;
+            std::cout << "[INTERVAL] frame=" << frame
+                      << " avg_fps=" << intervalAvgFPS
+                      << " avg_frame_time=" << intervalAvgFT
+                      << " wall_elapsed=" << wallElapsed << std::endl;
+
+            std::string frameSnap = snapBase + "_frame" + std::to_string(frame) + snapExt;
+            if (heatmapEnabled) {
+                renderer->setRayBudgetDiagnosticsViewEnabled(false);
+                renderer->render();
+                TakeSnapshot(frameSnap);
+                renderer->setRayBudgetDiagnosticsViewEnabled(true);
+                renderer->render();
+                std::string heatmapSnap = snapBase + "_frame" + std::to_string(frame) + "_heatmap" + snapExt;
+                TakeSnapshot(heatmapSnap);
+
+                const RayBudgetDiagnosticsStats stats = renderer->getRayBudgetDiagnosticsStats();
+                if (stats.valid) {
+                    std::cout << "[HEATMAP_STATS] frame=" << frame
+                              << " min_rays=" << stats.minRayCount
+                              << " max_rays=" << stats.maxRayCount << std::endl;
+                }
+
+                // Save raw ray counts as binary file for offline normalization
+                const auto rayCounts = renderer->getRayBudgetRayCounts();
+                const uint2 rcRes = renderer->getRayBudgetRayCountResolution();
+                if (!rayCounts.empty()) {
+                    std::string rawPath = snapBase + "_frame" + std::to_string(frame) + "_raycounts.bin";
+                    std::ofstream rawFile(rawPath, std::ios::binary);
+                    // Header: width, height as uint32
+                    rawFile.write(reinterpret_cast<const char*>(&rcRes.x), sizeof(unsigned int));
+                    rawFile.write(reinterpret_cast<const char*>(&rcRes.y), sizeof(unsigned int));
+                    // Data: uint32 per pixel
+                    rawFile.write(reinterpret_cast<const char*>(rayCounts.data()),
+                                  rayCounts.size() * sizeof(unsigned int));
+                    std::cout << "Raw ray counts saved: " << rawPath
+                              << " (" << rcRes.x << "x" << rcRes.y << ")" << std::endl;
+                }
+            } else {
+                TakeSnapshot(frameSnap);
+            }
         }
     }
     const float avgFrameTime = renderer->getAvgFrameTime();
@@ -742,7 +817,6 @@ void Viewer::Run()
     std::cout << "Average FPS: " << avgFPS << std::endl;
     std::cout << "===================================" << std::endl;
 
-    std::string snapshotPath = program->get<std::string>("--snapshot");
     if (!snapshotPath.empty()) {
         if (heatmapEnabled) {
             // Save the rendered frame (without heatmap overlay)
@@ -753,14 +827,7 @@ void Viewer::Run()
             // Save heatmap version with _heatmap suffix
             renderer->setRayBudgetDiagnosticsViewEnabled(true);
             renderer->render();
-            std::string ext = ".png";
-            std::string base = snapshotPath;
-            size_t dotPos = snapshotPath.rfind('.');
-            if (dotPos != std::string::npos) {
-                base = snapshotPath.substr(0, dotPos);
-                ext = snapshotPath.substr(dotPos);
-            }
-            std::string heatmapPath = base + "_heatmap" + ext;
+            std::string heatmapPath = snapBase + "_heatmap" + snapExt;
             TakeSnapshot(heatmapPath);
 
             // Print heatmap stats

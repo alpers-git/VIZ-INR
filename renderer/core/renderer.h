@@ -266,6 +266,8 @@ public:
     void setRayBudgetDiagnosticsViewEnabled(bool enable);
     bool isRayBudgetDiagnosticsViewEnabled() const;
     RayBudgetDiagnosticsStats getRayBudgetDiagnosticsStats() const;
+    std::vector<unsigned int> getRayBudgetRayCounts() const;
+    uint2 getRayBudgetRayCountResolution() const;
 
     // STBN (Spatiotemporal Blue Noise) ray budgeting
     void setSTBNRenderFraction(float fraction);           // 0-1: fraction of pixels rendered per frame
