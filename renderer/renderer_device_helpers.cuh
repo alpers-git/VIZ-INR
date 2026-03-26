@@ -241,18 +241,14 @@ unsigned char stbnSampleNoise(int x, int y, unsigned int frameID, int numTex)
     int tx = x >> 7;  // x / 128
     int ty = y >> 7;  // y / 128
 
-    // --- 1. Per-tile phase desynchronization ---
-    // Wang-hash of packed tile coords → full 32-bit dispersion, no patterns.
-    unsigned int th = (unsigned int)(tx * 2246822519u ^ ty * 3266489917u);
-    th ^= th >> 16; th *= 0x45d9f3bu; th ^= th >> 16;   // finalise
-    int phase = (int)(th & 0x7FFFFFFFu) % numTex;        // [0, numTex)
-    int tex_idx = (phase + (int)frameID) % numTex;
+    // --- 1. Per-tile phase desynchronization --- (DISABLED)
+    // All tiles use the same temporal slice — no per-tile phase offset.
+    int tex_idx = (int)frameID % numTex;
 
-    // --- 2. Per-tile dihedral-8 UV rotation / flip ---
-    // Use a different hash channel so rotation is independent of phase.
-    unsigned int rh = (unsigned int)(tx * 3266489917u ^ ty * 2246822519u);
-    rh ^= rh >> 16; rh *= 0x85ebca6bu; rh ^= rh >> 16;
-    int orient = (int)(rh & 7u);  // 0..7
+    // --- 2. Per-tile dihedral-8 UV rotation / flip --- (DISABLED)
+    // Identity transform only — no rotation or mirroring.
+    int orient = 0;
+    (void)tx; (void)ty;  // suppress unused warnings
 
     // Local pixel within tile, centred at (63.5, 63.5)
     int lx = x & 127;

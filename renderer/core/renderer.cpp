@@ -2816,7 +2816,7 @@ float Renderer::getAmbientTerm() const {
 }
 
 void Renderer::setMacrocellHomogeneityThreshold(float threshold) {
-    pimpl_->launchParams.macrocellHomogeneityThreshold = std::max(0.0f, std::min(0.1f, threshold));
+    pimpl_->launchParams.macrocellHomogeneityThreshold = std::max(0.0f, std::min(0.25f, threshold));
 }
 
 float Renderer::getMacrocellHomogeneityThreshold() const {
