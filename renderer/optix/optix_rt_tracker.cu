@@ -107,17 +107,31 @@ OptiXRTTracker::~OptiXRTTracker() { cleanup(); }
 // Initialize
 // ─────────────────────────────────────────────────────────────────────────────
 
+static void printGpuMemUsage(const char* label) {
+    size_t free_bytes = 0, total_bytes = 0;
+    cudaMemGetInfo(&free_bytes, &total_bytes);
+    float used_MiB = (total_bytes - free_bytes) / (1024.f * 1024.f);
+    printf("[OptiX mem] %-30s  GPU used: %.1f MiB\n", label, used_MiB);
+}
+
 void OptiXRTTracker::initialize()
 {
     if (initialized_) return;
+    printGpuMemUsage("before optixInit");
     OPTIX_CHECK(optixInit());
+    printGpuMemUsage("after optixInit");
     createContext();
+    printGpuMemUsage("after createContext");
     createModule();
+    printGpuMemUsage("after createModule");
     createPipeline();
+    printGpuMemUsage("after createPipeline");
     buildSBT();
+    printGpuMemUsage("after buildSBT");
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_launch_params_),
                           sizeof(RTLaunchParams)));
     initialized_ = true;
+    printGpuMemUsage("after full init");
     printf("[OptiXRTTracker] Initialized successfully\n");
 }
 
@@ -239,6 +253,7 @@ void OptiXRTTracker::buildSBT()
 void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
 {
     if (!initialized_ || !d_grid) return;
+    printGpuMemUsage("before buildAccelStructure");
 #ifdef VIZINR_PROFILE
     auto bvh_t0 = std::chrono::high_resolution_clock::now();
 #endif
@@ -376,6 +391,7 @@ void OptiXRTTracker::buildAccelStructure(MacrocellGrid* d_grid)
     printf("[OptiXRTTracker] BVH: %.2f MB (compacted from %.2f MB)\n",
            gas_output_size_ / (1024.f*1024.f),
            buf_sizes.outputSizeInBytes / (1024.f*1024.f));
+    printGpuMemUsage("after buildAccelStructure");
 #ifdef VIZINR_PROFILE
     auto bvh_t1 = std::chrono::high_resolution_clock::now();
     double bvh_ms = std::chrono::duration<double, std::milli>(bvh_t1 - bvh_t0).count();

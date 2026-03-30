@@ -132,7 +132,7 @@ extern "C" __global__ void __raygen__rt_traverse()
 
     if (!state.is_active()) return;
 
-    constexpr int MAX_INNER = 16;
+    constexpr int MAX_INNER = 64;
 
     for (int inner = 0; inner < MAX_INNER; ++inner) {
 
@@ -261,7 +261,7 @@ extern "C" __global__ void __intersection__delta_track()
     const int cell_linear = cellLinear(cell);
 
     float t = t_enter;
-    constexpr int MAX_STEPS = 64;
+    constexpr int MAX_STEPS = 1024;
 
     for (int step = 0; step < MAX_STEPS && t < t_exit; ++step) {
         // Precompute distance factor for confidence-weighted culling

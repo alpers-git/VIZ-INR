@@ -241,6 +241,14 @@ struct Renderer::Impl {
              current_display_resolution({0, 0}),
              render_framebuffer_size(0),
              display_framebuffer_size(0){
+        // GPU memory probe helper
+        auto gpuUsedMiB = []() -> float {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            return (total_b - free_b) / (1024.f * 1024.f);
+        };
+        printf("[Mem probe] Impl() start:                    %.1f MiB\n", gpuUsedMiB());
+
         // Allocate host-side transfer function cache
         h_transferFunction = new TransferFunction();
         
@@ -321,6 +329,7 @@ struct Renderer::Impl {
         // Allocate device memory for ghost pass TF struct
         CUDA_CHECK(cudaMalloc(&d_ghost_tf, sizeof(TransferFunction)));
         h_ghost_tf = TransferFunction();
+        printf("[Mem probe] Impl() end:                      %.1f MiB\n", gpuUsedMiB());
     }
     
     ~Impl() {
@@ -780,6 +789,8 @@ struct Renderer::Impl {
     
     // Allocate or reallocate framebuffers only if size changed
     void ensureFramebuffers(uint2 renderRes, uint2 displayRes) {
+        {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+            printf("[Mem probe] ensureFramebuffers enter:        %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         bool render_changed = (renderRes.x != current_render_resolution.x || 
                               renderRes.y != current_render_resolution.y);
         bool display_changed = (displayRes.x != current_display_resolution.x || 
@@ -923,8 +934,10 @@ struct Renderer::Impl {
             int wavefront_capacity = std::max(num_pixels, DEFAULT_BATCH_CAPACITY);
             wavefrontBuffers->allocate(num_pixels, wavefront_capacity);
             // Note: Global cache is allocated once in constructor and reused across frames
-            std::cout << "Allocated wavefront tracking buffers for " << num_pixels 
+            std::cout << "Allocated wavefront tracking buffers for " << num_pixels
                       << " pixels (capacity: " << wavefront_capacity << " samples)" << std::endl;
+            {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+                printf("[Mem probe] after wavefront+reproj alloc:    %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         }
         
         // Reallocate display framebuffer if needed
@@ -951,13 +964,17 @@ struct Renderer::Impl {
             current_display_resolution = displayRes;
             display_framebuffer_size = new_display_size;
         }
+        {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+            printf("[Mem probe] ensureFramebuffers exit:         %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
     }
 
     void initializeMacrocellGrid(void* d_model, bool useBatchedModel) {
+        {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+            printf("[Mem probe] before macrocellGrid init:       %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         // Get bounds from device
         AABox<float3> h_bounds;
         CUDA_CHECK(cudaMemcpy(&h_bounds, launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
-        
+
         std::cout << "Initializing macrocell grid..." << std::endl;
         std::cout << "  Spatial dimensions: " << macrocellGridDims.x << " x "
                   << macrocellGridDims.y << " x " << macrocellGridDims.z << std::endl;
@@ -986,6 +1003,8 @@ struct Renderer::Impl {
                   << std::chrono::duration<float, std::milli>(t_grid_end - t_grid_start).count()
                   << " ms)" << std::endl;
 
+        {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+            printf("[Mem probe] after macrocellGrid init:        %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         // Mark majorants for update after transfer function is initialized
         majorants_need_update = true;
 
@@ -2301,25 +2320,31 @@ float Renderer::getAvgFrameTime() const {
 MemoryStats Renderer::getMemoryStats() const {
     MemoryStats stats;
     
-    // INR Model - using standard architecture sizes
-    // 4 inputs, 128 Gaussian columns, 256 hidden dim, 5 hidden layers, 1 output
+    // INR Model — FP32 only
+    // Architecture: 4 inputs → 128 Gaussian cols → cos+sin encoding (256) →
+    //               5 hidden Linear(256,256) + Swish → 1 output Linear(256,1)
+    //               = 6 total Linear layers (5 hidden + 1 output)
     constexpr int kInputDim = 4;
     constexpr int kGaussCols = 128;
     constexpr int kHiddenDim = 256;
     constexpr int kNumHiddenLayers = 5;
     constexpr int kOutputDim = 1;
     constexpr int kEncodedDim = kGaussCols * 2;  // cos + sin
-    
+
     // Store architecture info
     stats.inrHiddenLayerCount = kNumHiddenLayers;
     stats.inrHiddenLayerSize = kHiddenDim;
-    
+
+    // Gaussian encoding matrix: [kInputDim × kGaussCols]
     constexpr size_t gaussParams = kInputDim * kGaussCols;
+    // Layer 0 (encoded→hidden): weight [kEncodedDim × kHiddenDim] + bias [kHiddenDim]
     constexpr size_t layer0Params = kEncodedDim * kHiddenDim + kHiddenDim;
+    // Layers 1‥4 (hidden→hidden): weight [kHiddenDim × kHiddenDim] + bias [kHiddenDim] each
     constexpr size_t hiddenParams = (kNumHiddenLayers - 1) * (kHiddenDim * kHiddenDim + kHiddenDim);
+    // Layer 5 (hidden→output): weight [kHiddenDim × kOutputDim] + bias [kOutputDim]
     constexpr size_t outputParams = kHiddenDim * kOutputDim + kOutputDim;
     constexpr size_t totalParams = gaussParams + layer0Params + hiddenParams + outputParams;
-    stats.inrModelBytes = totalParams * sizeof(float);
+    stats.inrModelBytes = totalParams * sizeof(float);  // FP32 only, excludes FP16 TC copies
     
     // Macrocell Grid
     stats.macrocellDims = pimpl_->macrocellGridDims;
@@ -2444,19 +2469,23 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
 
 void Renderer::loadINRModel(const std::string& weightsPath) {
     std::cout << "Loading INR model weights from: " << weightsPath << std::endl;
-    
+    {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+        printf("[Mem probe] before loadINRModel:             %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
+
     // Get bounds from device to create the model with proper bounding box
     AABox<float3> h_bounds;
     CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
-    
+
     // Create and initialize the INR model using the interface
     auto model = INR::createINRModel(weightsPath, h_bounds);
     if (!model) {
         throw std::runtime_error("Failed to create INR model from: " + weightsPath);
     }
-    
+
     // Use the new interface method
     setINRModel(std::move(model));
+    {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+        printf("[Mem probe] after loadINRModel:              %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
 }
 
 INR::ModelType Renderer::getModelType() const {
@@ -2521,10 +2550,12 @@ void Renderer::setCacheSize(int sizeMB) {
     if (sizeMB <= 0) {
         return;
     }
-    
+    {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+        printf("[Mem probe] before setCacheSize(%d MB):       %.1f MiB\n",sizeMB,(t-f)/(1024.f*1024.f)); }
+
     AABox<float3> h_bounds;
     CUDA_CHECK(cudaMemcpy(&h_bounds, pimpl_->launchParams.inrBounds, sizeof(AABox<float3>), cudaMemcpyDeviceToHost));
-    
+
     if (pimpl_->cache_strategy == 1) {
         // Lazy cache
         pimpl_->allocateLazyCache(sizeMB, h_bounds.min, h_bounds.max);
@@ -2539,6 +2570,8 @@ void Renderer::setCacheSize(int sizeMB) {
         pimpl_->allocateReservoirCache(sizeMB, h_bounds.min, h_bounds.max,
                                        pimpl_->reservoir_refresh_probability, pimpl_->reservoir_max_M);
     }
+    {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
+        printf("[Mem probe] after setCacheSize:               %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
 }
 
 void Renderer::setTemporalSensitivity(float sensitivity) {
