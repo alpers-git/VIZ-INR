@@ -5,6 +5,8 @@
 #include "core/launch_parameters.h"
 #include "inr/fcnn_model.cuh"
 #include "inr/fcnn_model_tc.cuh"
+#include "inr/siren_model.cuh"
+#include "inr/siren_model_tc.cuh"
 
 /**
  * @file batched_sampler.cuh
@@ -399,6 +401,27 @@ __device__ __noinline__ static float do_evaluate_scalar(
     return model->evaluate(coord);
 }
 
+// --- SIREN parallels ------------------------------------------------------
+// Separate non-inlined wrappers so each model's heavy code is compiled once
+// and shared across all cache-strategy kernel variants (same trick as FCNN).
+__device__ __noinline__ static void do_evaluate_batch_siren(
+    const SIRENModelDeviceBatched* __restrict__ model,
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    TCSharedMemory& tc_smem,
+    int batch_size,
+    int lane)
+{
+    model->evaluate_batch(coords, values, tc_smem, batch_size, lane);
+}
+
+__device__ __noinline__ static float do_evaluate_scalar_siren(
+    const SIRENModelDevice* __restrict__ model,
+    float4 coord)
+{
+    return model->evaluate(coord);
+}
+
 // ============================================================================
 // BATCHED SAMPLE FUNCTION (Warp-Cooperative)
 // ============================================================================
@@ -523,7 +546,7 @@ __device__ void sample_batch_warp(
 
 /**
  * @brief Simplified batch sampling for scalar model (no TC, per-thread evaluation)
- * 
+ *
  * Fallback path when batched model is not available.
  * Still respects cache strategy.
  */
@@ -538,18 +561,110 @@ __device__ void sample_batch_scalar(
     unsigned int seed)
 {
     bool has_sample = (lane < batch_size);
-    
+
     if (has_sample) {
         float4 coord = coords[lane];
         float cached_value;
         unsigned int lane_seed = seed ^ (lane * 0x9E3779B9u);
-        
+
         bool cache_hit = cache_lookup(CacheTagType{}, coord, cached_value, cache_ptr, lane_seed);
-        
+
         if (cache_hit) {
             values[lane] = cached_value;
         } else {
             float evaluated = do_evaluate_scalar(model, coord);
+            values[lane] = evaluated;
+            cache_update(CacheTagType{}, coord, evaluated, cache_ptr);
+        }
+    }
+}
+
+// ============================================================================
+// SIREN VARIANTS (parallel to FCNN versions above; identical control flow,
+// only the model type and the do_evaluate_* dispatch differ).
+// ============================================================================
+
+template<typename CacheTagType>
+__device__ void sample_batch_warp_siren(
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    int batch_size,
+    const SIRENModelDeviceBatched* __restrict__ model,
+    void* cache_ptr,
+    BatchEvalWorkspace& workspace,
+    int lane,
+    unsigned int seed)
+{
+    float cached_value = 0.0f;
+    bool has_sample = (lane < batch_size);
+    bool cache_hit = false;
+    float4 my_coord;
+
+    if (has_sample) {
+        my_coord = coords[lane];
+        unsigned int lane_seed = seed ^ (lane * 0x9E3779B9u);
+        cache_hit = cache_lookup(CacheTagType{}, my_coord, cached_value, cache_ptr, lane_seed);
+    }
+
+    unsigned int active_mask = __ballot_sync(0xFFFFFFFF, has_sample);
+    unsigned int hit_mask    = __ballot_sync(0xFFFFFFFF, cache_hit);
+    unsigned int miss_mask   = active_mask & (~hit_mask);
+    int num_misses = popc_warp(miss_mask);
+
+    if (num_misses == 0) {
+        if (has_sample) values[lane] = cached_value;
+        return;
+    }
+
+    int compact_idx;
+    int total_misses = compact_misses(miss_mask, lane, compact_idx);
+
+    bool is_miss = has_sample && !cache_hit;
+    if (is_miss) {
+        workspace.miss_coords[compact_idx]  = my_coord;
+        workspace.miss_indices[compact_idx] = lane;
+    }
+    __syncwarp();
+
+    do_evaluate_batch_siren(
+        model,
+        workspace.miss_coords,
+        workspace.miss_values,
+        workspace.tc_smem,
+        total_misses,
+        lane);
+
+    __syncwarp();
+
+    if (has_sample && cache_hit) values[lane] = cached_value;
+    if (is_miss) {
+        float evaluated = workspace.miss_values[compact_idx];
+        values[lane] = evaluated;
+        cache_update(CacheTagType{}, my_coord, evaluated, cache_ptr);
+    }
+    __syncwarp();
+}
+
+template<typename CacheTagType>
+__device__ void sample_batch_scalar_siren(
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    int batch_size,
+    const SIRENModelDevice* __restrict__ model,
+    void* cache_ptr,
+    int lane,
+    unsigned int seed)
+{
+    bool has_sample = (lane < batch_size);
+    if (has_sample) {
+        float4 coord = coords[lane];
+        float cached_value;
+        unsigned int lane_seed = seed ^ (lane * 0x9E3779B9u);
+        bool cache_hit = cache_lookup(CacheTagType{}, coord, cached_value, cache_ptr, lane_seed);
+        if (cache_hit) {
+            values[lane] = cached_value;
+        } else {
+            float evaluated = do_evaluate_scalar_siren(model, coord);
             values[lane] = evaluated;
             cache_update(CacheTagType{}, coord, evaluated, cache_ptr);
         }
@@ -621,8 +736,13 @@ void batched_inr_evaluate_kernel(
     const float4* batch_coords = sample_coords + batch_start;
     float* batch_values = sample_values + batch_start;
 
-    if (use_tc) {
-        // Tensor core path with batched evaluation
+    // Model-type uniform across grid (read once from constant memory).
+    const int model_type = launchParams.inrModelType;
+    const bool is_siren = (model_type == (int)INRModelType::SIREN_BATCHED
+                        || model_type == (int)INRModelType::SIREN_SCALAR);
+
+    if (use_tc && !is_siren) {
+        // Tensor core path with batched evaluation (FCNN)
         BatchEvalWorkspace* workspace = reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
         const FCNNModelDeviceBatched* model =
             reinterpret_cast<const FCNNModelDeviceBatched*>(launchParams.inrModelBatched);
@@ -636,8 +756,21 @@ void batched_inr_evaluate_kernel(
             case 3:  sample_batch_warp<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
             default: sample_batch_warp<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
         }
-    } else {
-        // Scalar fallback path
+    } else if (use_tc && is_siren) {
+        // Tensor core path with batched evaluation (SIREN)
+        BatchEvalWorkspace* workspace = reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
+        const SIRENModelDeviceBatched* model =
+            reinterpret_cast<const SIRENModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp_siren<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp_siren<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp_siren<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp_siren<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp_siren<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
+    } else if (!is_siren) {
+        // Scalar fallback path (FCNN)
         const FCNNModelDevice* model =
             reinterpret_cast<const FCNNModelDevice*>(launchParams.inrModel);
 
@@ -647,6 +780,18 @@ void batched_inr_evaluate_kernel(
             case 2:  sample_batch_scalar<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
             case 3:  sample_batch_scalar<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
             default: sample_batch_scalar<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
+    } else {
+        // Scalar fallback path (SIREN)
+        const SIRENModelDevice* model =
+            reinterpret_cast<const SIRENModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar_siren<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar_siren<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar_siren<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar_siren<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar_siren<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
         }
     }
 }

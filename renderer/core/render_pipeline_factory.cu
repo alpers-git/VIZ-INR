@@ -1,6 +1,7 @@
 #include "core/render_pipeline.h"
 #include "inr/inr.h"
 #include "inr/fcnn_model.cuh"
+#include "inr/siren_model.cuh"
 #include "wavefront/wavefront_tracking_api.h"
 #include "launch/standard_launch.h"
 #include "launch/wavefront_launch.h"
@@ -100,6 +101,19 @@ template class MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>;
 template class RTWavefrontTrackerPipeline<neural::FCNNModelDevice>;
 #endif
 
+// Explicit template instantiations for SIREN model.
+// The pipeline templates only carry the model type as a tag; the kernels read
+// the actual device pointers from launchParams, so this is essentially a
+// compile-time selector that lets the factory hand out SIREN-typed pipelines.
+template class RayMarchPipeline<neural::SIRENModelDevice>;
+template class DeltaTrackingPipeline<neural::SIRENModelDevice>;
+template class MajorantVisPipeline<neural::SIRENModelDevice>;
+template class WavefrontTrackerPipeline<neural::SIRENModelDevice>;
+template class MultiWavefrontTrackerPipeline<neural::SIRENModelDevice>;
+#ifdef ENABLE_OPTIX
+template class RTWavefrontTrackerPipeline<neural::SIRENModelDevice>;
+#endif
+
 } // namespace renderer
 
 //=============================================================================
@@ -118,32 +132,44 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
         case RenderStrategy::RAY_MARCHER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::RayMarchPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::RayMarchPipeline<neural::SIRENModelDevice>>();
             break;
-            
+
         case RenderStrategy::DELTA_TRACKER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::DeltaTrackingPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::DeltaTrackingPipeline<neural::SIRENModelDevice>>();
             break;
-            
+
         case RenderStrategy::MAJORANT_VISUALIZER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::MajorantVisPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::MajorantVisPipeline<neural::SIRENModelDevice>>();
             break;
-            
+
         case RenderStrategy::WAVEFRONT_TRACKER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::WavefrontTrackerPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::WavefrontTrackerPipeline<neural::SIRENModelDevice>>();
             break;
-            
+
         case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::SIRENModelDevice>>();
             break;
 
 #ifdef ENABLE_OPTIX
         case RenderStrategy::RT_WAVEFRONT_TRACKER:
             if (modelType == INR::ModelType::FCNN)
                 return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
+            if (modelType == INR::ModelType::SIREN)
+                return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::SIRENModelDevice>>();
             break;
 #endif
     }

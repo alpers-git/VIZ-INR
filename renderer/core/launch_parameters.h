@@ -11,11 +11,15 @@ struct MacrocellGrid;
 namespace neural {
     struct FCNNModelDevice;
     struct FCNNModelDeviceBatched;
-    
+    struct SIRENModelDevice;
+    struct SIRENModelDeviceBatched;
+
     // INR Model type enum for runtime dispatch
     enum class INRModelType : int {
-        FCNN_SCALAR = 0,    // Per-sample FCNN evaluation (default)
-        FCNN_BATCHED = 1    // Tensor-core batched FCNN evaluation
+        FCNN_SCALAR  = 0,   // Per-sample FCNN evaluation (default)
+        FCNN_BATCHED = 1,   // Tensor-core batched FCNN evaluation
+        SIREN_SCALAR  = 2,  // Per-sample SIREN evaluation
+        SIREN_BATCHED = 3   // Tensor-core batched SIREN evaluation
     };
 }
 

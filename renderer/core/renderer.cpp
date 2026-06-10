@@ -968,7 +968,7 @@ struct Renderer::Impl {
             printf("[Mem probe] ensureFramebuffers exit:         %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
     }
 
-    void initializeMacrocellGrid(void* d_model, bool useBatchedModel) {
+    void initializeMacrocellGrid(void* d_model, bool useBatchedModel, bool isSirenModel = false) {
         {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
             printf("[Mem probe] before macrocellGrid init:       %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         // Get bounds from device
@@ -994,7 +994,7 @@ struct Renderer::Impl {
 
         // Compute grids (temporal or single based on numTemporalGrids)
         renderer::launch::macrocell::launch_compute_macrocells(
-            launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f);
+            launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f, isSirenModel);
 
         lastTimeStep = temporalRange.x;
 
@@ -2452,7 +2452,21 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
     // Also set batched model pointer for tensor core rendering
     void* d_model_batched = pimpl_->inrModel->getDeviceModelBatched();
     pimpl_->launchParams.inrModelBatched = d_model_batched;
-    pimpl_->launchParams.inrModelType = (d_model_batched != nullptr) ? 1 : 0;  // 1 = batched available
+    // 0 = FCNN scalar, 1 = FCNN batched, 2 = SIREN scalar, 3 = SIREN batched.
+    // The wavefront kernels use this to pick the right __noinline__ wrapper
+    // and reinterpret the inrModel / inrModelBatched pointer accordingly.
+    {
+        const bool is_siren = (pimpl_->inrModel->getModelType() == INR::ModelType::SIREN);
+        if (is_siren) {
+            pimpl_->launchParams.inrModelType = (d_model_batched != nullptr)
+                ? (int)neural::INRModelType::SIREN_BATCHED
+                : (int)neural::INRModelType::SIREN_SCALAR;
+        } else {
+            pimpl_->launchParams.inrModelType = (d_model_batched != nullptr)
+                ? (int)neural::INRModelType::FCNN_BATCHED
+                : (int)neural::INRModelType::FCNN_SCALAR;
+        }
+    }
     
     std::cout << "INR model set: " << pimpl_->inrModel->getModelInfo() << std::endl;
     if (d_model_batched) {
@@ -2462,9 +2476,10 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
     // Prefer the batched/tensor-core model for macrocell construction when available.
     void* d_model_for_macrocell = d_model_batched ? d_model_batched : d_model;
     bool use_batched_macrocell_model = (d_model_batched != nullptr);
+    bool is_siren_macrocell_model    = (pimpl_->inrModel->getModelType() == INR::ModelType::SIREN);
 
     // Initialize macrocell grid with the loaded model
-    pimpl_->initializeMacrocellGrid(d_model_for_macrocell, use_batched_macrocell_model);
+    pimpl_->initializeMacrocellGrid(d_model_for_macrocell, use_batched_macrocell_model, is_siren_macrocell_model);
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {
@@ -2946,10 +2961,9 @@ std::unique_ptr<RendererBase> createRenderer(
     // Runtime dispatch - this is the ONLY place branching happens
     // All subsequent render() calls are branchless
     
-    // For now, only FCNN model is supported
-    // When adding new model types, expand this switch
-    if (modelType != INR::ModelType::FCNN) {
-        std::cerr << "Warning: Only FCNN model type is currently supported, using FCNN" << std::endl;
+    // Supported model types: FCNN, SIREN.
+    if (modelType != INR::ModelType::FCNN && modelType != INR::ModelType::SIREN) {
+        std::cerr << "Warning: Unsupported model type, falling back to FCNN" << std::endl;
     }
     
     // Create the legacy Renderer which handles all strategies

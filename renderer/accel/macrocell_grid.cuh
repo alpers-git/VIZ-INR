@@ -7,6 +7,9 @@
 // Forward declarations for neural model
 namespace neural {
     struct FCNNModelDevice;
+    struct FCNNModelDeviceBatched;
+    struct SIRENModelDevice;
+    struct SIRENModelDeviceBatched;
 }
 
 // Forward declare MacrocellGrid (definition follows)
@@ -200,18 +203,21 @@ struct MacrocellGrid {
      * @param useBatchedModel True when model points to FCNNModelDeviceBatched
      * @param time Time value for model evaluation
      */
-    __host__ void computeGridForTime(float2* output, float* evOutput, void* model, bool useBatchedModel, float time=0.0f);
-    
+    __host__ void computeGridForTime(float2* output, float* evOutput, void* model,
+                                      bool useBatchedModel, float time = 0.0f,
+                                      bool isSirenModel = false);
+
     /**
      * @brief Compute all grids based on configuration
-     * 
+     *
      * If numTemporalGrids > 1: computes M temporal grids across temporalRange
      * If numTemporalGrids <= 1: computes single grid at specified time
-     * 
+     *
      * @param model Device pointer to INR model (void* for type erasure, cast internally)
      * @param useBatchedModel True when model points to FCNNModelDeviceBatched
+     * @param isSirenModel    True when model is a SIREN model (FCNN otherwise)
      */
-    __host__ void computeGrids(void* model, bool useBatchedModel);
+    __host__ void computeGrids(void* model, bool useBatchedModel, bool isSirenModel = false);
     
     /**
      * @brief Reset current grid to interpolated state at given time

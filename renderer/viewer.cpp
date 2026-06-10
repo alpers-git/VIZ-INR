@@ -130,6 +130,11 @@ private:
     float currentRenderScale = 1.0f;
     // INR model bounding box
     AABox<float3> inrBoundingBox;
+    // World-space domain the INR considers its [-1,1]^4 input.  Defaults to
+    // (--bounds + -tr); overridden by --inr-domain.  Only consumed by SIREN.
+    float4 inrInputMin_ = make_float4(-1.f, -1.f, -1.f, -1.f);
+    float4 inrInputMax_ = make_float4( 1.f,  1.f,  1.f,  1.f);
+    bool   inrInputDomainOverridden_ = false;
     // Temporal range for time slider
     float2 temporalRange = {-0.5f, 1.0f};
     // INR model (stored here until passed to renderer)
@@ -202,6 +207,15 @@ void Viewer::AddArguments()
         .default_value(std::vector<float>{-0.5f, 1.0f})
         .scan<'g', float>()
         .help("Time range for temporal macrocell grids (default: -0.5 1.0)");
+    program->add_argument("--inr-domain")
+        .nargs(8)
+        .scan<'g', float>()
+        .help("World-space domain that maps to the INR's expected [-1,1]^4 input "
+              "space, in the order:  xmin ymin zmin tmin xmax ymax zmax tmax. "
+              "If omitted, defaults to (--bounds + -tr), i.e. the rendered AABB "
+              "and temporal range are also treated as the INR input domain. "
+              "Only consumed by models that support input remapping (currently SIREN); "
+              "ignored by FCNN.");
     program->add_argument("-c", "--camera")
         .nargs(10)
         .scan<'g', float>()
@@ -300,6 +314,24 @@ Viewer::Viewer(int argc, char *argv[])
         make_float3(bounds[0], bounds[1], bounds[2]),
         make_float3(bounds[3], bounds[4], bounds[5])};
 
+    // ---- INR input-space domain --------------------------------------------
+    // Models that accept an input remap (currently only SIREN) need to know
+    // which world-space box maps to their expected [-1,1]^4 input.  Default
+    // = (--bounds + -tr) so that "render this AABB" also means "the INR was
+    // trained on this AABB."  This makes  --bounds -1 -1 -1 1 1 1 -tr -1 1
+    // the identity transform, preserving every existing run's behaviour.
+    {
+        auto trArgs = program->get<std::vector<float>>("--temporal-range");
+        inrInputMin_ = make_float4(bounds[0], bounds[1], bounds[2], trArgs[0]);
+        inrInputMax_ = make_float4(bounds[3], bounds[4], bounds[5], trArgs[1]);
+        if (auto domain = program->present<std::vector<float>>("--inr-domain")) {
+            const auto& d = *domain;
+            inrInputMin_ = make_float4(d[0], d[1], d[2], d[3]);
+            inrInputMax_ = make_float4(d[4], d[5], d[6], d[7]);
+            inrInputDomainOverridden_ = true;
+        }
+    }
+
     // Use the withFile utility function for safe file handling
     bool fileProcessed = withFile(inr_path, [&](std::ifstream &file)
                                   {
@@ -307,7 +339,13 @@ Viewer::Viewer(int argc, char *argv[])
         // The actual file reading will be done by the INR model loader
         std::cout << "Loading INR model: " << inr_path << std::endl;
         inrModel = INR::createINRModel(inr_path, inrBoundingBox);
-        
+
+        // Inform the model of the world-space input domain BEFORE upload.
+        // Models that don't care (FCNN) override the virtual to a no-op.
+        if (inrModel) {
+            inrModel->setInputDomain(inrInputMin_, inrInputMax_);
+        }
+
         // Initialize the model - loads weights from file to GPU
         if (inrModel && inrModel->initialize()) {
             std::cout << "\n" << inrModel->getModelInfo() << std::endl;
@@ -2011,6 +2049,16 @@ std::string Viewer::buildCommandLine()
     // Temporal range
     cmd << std::setprecision(6)
         << " -tr " << temporalRange.x << " " << temporalRange.y;
+
+    // INR input domain — only emit when explicitly overridden so the default
+    // (= --bounds + -tr) keeps the printed command tidy and back-compat.
+    if (inrInputDomainOverridden_) {
+        cmd << std::setprecision(6)
+            << " --inr-domain "
+            << inrInputMin_.x << " " << inrInputMin_.y << " " << inrInputMin_.z << " " << inrInputMin_.w
+            << " "
+            << inrInputMax_.x << " " << inrInputMax_.y << " " << inrInputMax_.z << " " << inrInputMax_.w;
+    }
 
     // Timestep
     if (renderer->timeStep != 0.0f) {

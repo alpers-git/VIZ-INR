@@ -8,6 +8,8 @@
 #include "transferFunction.h"
 #include "inr/fcnn_model.cuh"
 #include "inr/fcnn_model_tc.cuh"
+#include "inr/siren_model.cuh"
+#include "inr/siren_model_tc.cuh"
 
 // ─── Macrocell Construction Mode ─────────────────────────────────────
 // MACROCELL_CONSTRUCTION_MODE selects the min/max builder strategy:
@@ -912,7 +914,8 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
 /**
  * @brief Compute a single grid slice at the specified time
  */
-void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* model, bool useBatchedModel, float time) {
+void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* model,
+                                       bool useBatchedModel, float time, bool isSirenModel) {
     if (!output || !model) {
         printf("ERROR: Output buffer or model is null\n");
         return;
@@ -930,24 +933,45 @@ void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* 
         constexpr int WARPS_PER_BLOCK = (4 * 4 * 4) / 32;
         dynamic_shared_bytes = WARPS_PER_BLOCK * sizeof(neural::TCSharedMemory);
 
-        static bool smem_configured = false;
-        if (!smem_configured) {
-            CUDA_CHECK(cudaFuncSetAttribute(
-                computeMacrocellGridKernel<neural::FCNNModelDeviceBatched>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(dynamic_shared_bytes)));
-            smem_configured = true;
+        if (isSirenModel) {
+            static bool smem_configured_siren = false;
+            if (!smem_configured_siren) {
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    computeMacrocellGridKernel<neural::SIRENModelDeviceBatched>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(dynamic_shared_bytes)));
+                smem_configured_siren = true;
+            }
+            computeMacrocellGridKernel<<<grid_size, block_size, dynamic_shared_bytes>>>(
+                output, meanOutput, dims, bounds, cellSize,
+                reinterpret_cast<neural::SIRENModelDeviceBatched*>(model), time
+            );
+        } else {
+            static bool smem_configured = false;
+            if (!smem_configured) {
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    computeMacrocellGridKernel<neural::FCNNModelDeviceBatched>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    static_cast<int>(dynamic_shared_bytes)));
+                smem_configured = true;
+            }
+            computeMacrocellGridKernel<<<grid_size, block_size, dynamic_shared_bytes>>>(
+                output, meanOutput, dims, bounds, cellSize,
+                reinterpret_cast<neural::FCNNModelDeviceBatched*>(model), time
+            );
         }
-
-        computeMacrocellGridKernel<<<grid_size, block_size, dynamic_shared_bytes>>>(
-            output, meanOutput, dims, bounds, cellSize,
-            reinterpret_cast<neural::FCNNModelDeviceBatched*>(model), time
-        );
     } else {
-        computeMacrocellGridKernel<<<grid_size, block_size>>>(
-            output, meanOutput, dims, bounds, cellSize,
-            reinterpret_cast<neural::FCNNModelDevice*>(model), time
-        );
+        if (isSirenModel) {
+            computeMacrocellGridKernel<<<grid_size, block_size>>>(
+                output, meanOutput, dims, bounds, cellSize,
+                reinterpret_cast<neural::SIRENModelDevice*>(model), time
+            );
+        } else {
+            computeMacrocellGridKernel<<<grid_size, block_size>>>(
+                output, meanOutput, dims, bounds, cellSize,
+                reinterpret_cast<neural::FCNNModelDevice*>(model), time
+            );
+        }
     }
 
     cudaError_t err = cudaDeviceSynchronize();
@@ -961,7 +985,7 @@ void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* 
 /**
  * @brief Compute all grids based on configuration
  */
-void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
+void MacrocellGrid::computeGrids(void* model, bool useBatchedModel, bool isSirenModel) {
     if (!d_minmax || !model) {
         printf("ERROR: Grid not allocated or model is null\n");
         return;
@@ -985,7 +1009,7 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
 
             float2* d_slice = d_temporal_minmax + t * spatialCells;
 
-            computeGridForTime(d_slice, nullptr, model, useBatchedModel, timestamp);
+            computeGridForTime(d_slice, nullptr, model, useBatchedModel, timestamp, isSirenModel);
 
             printf("  Grid %u/%u at t=%.4f complete\n", t + 1, numTemporalGrids, timestamp);
         }
@@ -1042,7 +1066,7 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel) {
         printf("  Construction mode: CONSERVATIVE (lattice + curvature padding, 27 samples/cell)\n");
 #endif
 
-        computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f);
+        computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f, isSirenModel);
 
         printf("Macrocell grid computation complete!\n");
     }
@@ -1237,17 +1261,18 @@ void renderer::launch::macrocell::launch_compute_macrocells(
     MacrocellGrid* d_grid,
     void* d_model,
     bool use_batched_model,
-    float time) {
+    float time,
+    bool is_siren_model) {
     if (!d_grid) return;
     (void)time;
-    
+
     // Copy grid from device to host
     MacrocellGrid h_grid;
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
-    
+
     // Compute grids (time parameter is used internally based on temporal config)
-    h_grid.computeGrids(d_model, use_batched_model);
-    
+    h_grid.computeGrids(d_model, use_batched_model, is_siren_model);
+
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
 }

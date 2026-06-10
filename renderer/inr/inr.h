@@ -13,10 +13,10 @@ namespace INR {
  */
 enum class ModelType {
     FCNN,           // Fully Connected Neural Network with Gaussian Fourier Features
+    SIREN,          // Sinusoidal Representation Network (no encoding, sin activations)
     // Future model types can be added here:
     // TRIPLANE,    // Triplane-based representation
     // HASHGRID,    // Hash grid encoding (InstantNGP style)
-    // SIREN,       // Sinusoidal representation networks
 };
 
 /**
@@ -98,6 +98,22 @@ public:
      */
     virtual void* getDeviceModelBatched() const { return nullptr; }
 
+    /**
+     * Set the world-space input domain that should map to the INR's expected
+     * input space ([-1,1]^4 for SIREN).  The default (passing no override) is
+     * the identity transform, which preserves existing behaviour for models
+     * that don't need stretching (e.g. FCNN, or SIREN run on a unit cube).
+     *
+     * The min/max vectors are (x, y, z, t).  Implementations that don't need
+     * a transform are free to ignore the call (the default below does so).
+     *
+     * Must be called BEFORE initialize() so the device upload picks up the
+     * resulting affine remap.
+     */
+    virtual void setInputDomain(float4 /*min_xyzt*/, float4 /*max_xyzt*/) {
+        /* default: ignored (e.g. FCNN passes raw coords to the encoder). */
+    }
+
 protected:
     std::string model_path_;
 };
@@ -153,6 +169,75 @@ private:
     AABox<float3> bounding_box_;
     void* device_model_ = nullptr;          // Opaque pointer to neural::FCNNModelDevice on GPU
     void* device_model_batched_ = nullptr;  // Opaque pointer to neural::FCNNModelDeviceBatched on GPU
+};
+
+/**
+ * Sinusoidal Representation Network (SIREN) INR implementation
+ *
+ * Architecture (per `D:/Data/INR/tangaroa/query.py`):
+ * - net[0]      : Linear(4   -> H) + sin(omega_0 * .)
+ * - net[1..L-1] : Linear(H   -> H) + sin(omega_0 * .)    (L-1 more sine layers)
+ * - net[L]      : Linear(H   -> 1)
+ * - output denormalised: u = (out+1) * 0.5 * (u_max - u_min) + u_min
+ *
+ * Binary file format (little-endian, packed):
+ *   [magic:int32 = 'SIRN' = 0x4E524953]
+ *   [version:int32 = 1]
+ *   [num_hidden:int32]      (= 5 for tangaroa)
+ *   [in_dim:int32]          (= 4)
+ *   [hidden_dim:int32]      (= 256)
+ *   [out_dim:int32]         (= 1)
+ *   [omega_0:float32]
+ *   [u_min:float32]
+ *   [u_max:float32]
+ *   [T:int32, Z:int32, Y:int32, X:int32]
+ *   For each layer in [0 .. num_hidden]   (num_hidden + 1 layers in total):
+ *     [out_features:int32, in_features:int32]
+ *     [weight:float32 * out * in]   (PyTorch native row-major [out, in])
+ *     [bias:float32 * out]
+ */
+class SIRENModel : public INRModelBase {
+public:
+    static constexpr int kInDim     = 4;
+    static constexpr int kHiddenDim = 256;
+    static constexpr int kNumHidden = 5;   // net[0..4] are sine; net[5] is linear
+
+    explicit SIRENModel(const std::string& binPath,
+        AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)})
+        : INRModelBase(binPath), bounding_box_(bbox) {}
+    ~SIRENModel() override;
+
+    ModelType getModelType() const override { return ModelType::SIREN; }
+    bool initialize() override;
+    bool isReady() const override { return device_model_ != nullptr; }
+    AABox<float3> getBoundingBox() const override { return bounding_box_; }
+    std::string getModelInfo() const override {
+        return "SIRENModel: 4D SIREN (256 hidden dim, 5 sine layers, omega_0=30)";
+    }
+
+    float evaluate(float4 coords) const override;
+    float* evaluate(const float4* d_coordinates, size_t count) const override;
+    void* getDeviceModel() const override { return device_model_; }
+    void* getDeviceModelBatched() const override { return device_model_batched_; }
+
+    /**
+     * Set the world-space domain that maps to the SIREN's [-1,1]^4 input space.
+     * min_xyzt = (xmin, ymin, zmin, tmin); same for max.  Default is identity
+     * (i.e., world coord IS INR coord).  Must be called before initialize().
+     */
+    void setInputDomain(float4 min_xyzt, float4 max_xyzt) override;
+
+private:
+    AABox<float3> bounding_box_;
+    void* device_model_         = nullptr; // neural::SIRENModelDevice on GPU
+    void* device_model_batched_ = nullptr; // neural::SIRENModelDeviceBatched on GPU
+
+    // World->INR input-space affine map.  Defaults below give identity.
+    // The renderer's evaluate(world_coord) does:
+    //     inr_coord = world_coord * input_scale_ + input_offset_
+    // computed from min/max at initialize() time and uploaded with the model.
+    float4 input_min_ = make_float4(-1.f, -1.f, -1.f, -1.f);
+    float4 input_max_ = make_float4( 1.f,  1.f,  1.f,  1.f);
 };
 
 /**
