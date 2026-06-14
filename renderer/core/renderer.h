@@ -215,6 +215,7 @@ public:
     void setTemporalMacrocellParams(unsigned int numGrids, float2 timeRange) override;
     void setINRModel(std::unique_ptr<INR::INRModelBase> model) override;
     void loadINRModel(const std::string& weightsPath) override;
+    bool loadSurfaceMesh(const std::string& objPath);
     
     void SetTFColormap(const std::vector<float4>& colormap) override;
     void SetTFOpacityScale(float opacityScale) override;

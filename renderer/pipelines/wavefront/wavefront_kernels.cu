@@ -20,6 +20,7 @@
 #include "accel/macrocell_grid.cuh"
 #include "dda.h"
 #include "wavefront/wavefront_types.cuh"
+#include "surface/surface_bvh.cuh"
 
 // launchParams is DEFINED in renderer.cu -------------------------------------- declare extern here.
 extern __constant__ LaunchParameters launchParams;
@@ -27,6 +28,121 @@ extern __constant__ LaunchParameters launchParams;
 // Include headers that require launchParams to be declared/defined first.
 #include "renderer_device_helpers.cuh"
 #include "ray_coherence.cuh"  // uses morton_utils.cuh (lightweight, no CUB kernels)
+
+constexpr float kSurfaceShadowEps = 1e-4f;
+
+static __device__ __forceinline__
+const surface::SurfaceScene* getSurfaceScene()
+{
+    return reinterpret_cast<const surface::SurfaceScene*>(launchParams.surfaceScene);
+}
+
+static __device__ __forceinline__
+bool surfaceOccludesLight(const Ray& shadow_ray)
+{
+    if (!launchParams.surfaceScene) return false;
+    const auto* scene = getSurfaceScene();
+    float light_dist = length_f3(launchParams.pointLightPosition - shadow_ray.origin);
+    if (light_dist <= kSurfaceShadowEps * 2.0f) return false;
+    return surface::surface_any_hit(scene,
+                                    shadow_ray.origin,
+                                    shadow_ray.direction,
+                                    kSurfaceShadowEps,
+                                    light_dist - kSurfaceShadowEps);
+}
+
+static __device__ __forceinline__
+void writeSurfaceHitForPixel(int ray_idx, bool hit, float t, float3 n)
+{
+    if (!launchParams.surfHitBuffer) return;
+    launchParams.surfHitBuffer[ray_idx] = hit
+        ? make_float4(t, n.x, n.y, n.z)
+        : make_float4(FLT_MAX, 0.0f, 0.0f, 0.0f);
+}
+
+static __device__ __forceinline__
+bool getSurfaceHitForPixel(int ray_idx, float& t, float3& n)
+{
+    t = FLT_MAX;
+    n = make_float3(0.0f, 0.0f, 0.0f);
+    if (!launchParams.surfaceScene || !launchParams.surfHitBuffer) return false;
+
+    float4 hit = launchParams.surfHitBuffer[ray_idx];
+    t = hit.x;
+    if (isnan(t) || t >= FLT_MAX) return false;
+
+    n = make_float3(hit.y, hit.z, hit.w);
+    return true;
+}
+
+static __device__ __forceinline__
+float4 surfaceFlatColor(const surface::SurfaceScene* scene)
+{
+    float3 color = scene ? scene->diffuse_color : make_float3(0.70f, 0.70f, 0.70f);
+    return make_float4(color.x, color.y, color.z, 1.0f);
+}
+
+// Lambertian + self-shadow surface shading.  This is what paints visible mesh
+// surfaces; without it the pixels coming from the surface are a flat
+// `scene->diffuse_color` which makes them indistinguishable from any
+// similar-luminance background color the user might pick (the symptom the
+// user reported).  Replaces every `surfaceFlatColor(...)` site previously
+// used for primary-surface pixels.
+//
+// Behaviour:
+//   - No point light: surface keeps its diffuse color (no shading source).
+//   - Point light on: c = base * (ambient + (1-ambient)*intensity*NdotL*(1-shadow))
+//   - Self-shadow:  any-hit ray from hit_point+eps*L toward the light hits
+//                   another triangle of the same mesh -> surface in shadow.
+static __device__ __forceinline__
+float4 shadeSurfaceAt(const surface::SurfaceScene* scene,
+                       float3 hit_point, float3 normal)
+{
+    if (!scene) return make_float4(0.70f, 0.70f, 0.70f, 1.0f);
+    float3 base = scene->diffuse_color;
+
+    if (!launchParams.enablePointLight) {
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    }
+
+    float3 to_light = launchParams.pointLightPosition - hit_point;
+    float light_dist = length_f3(to_light);
+    if (light_dist <= kSurfaceShadowEps * 2.0f) {
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    }
+    float3 light_dir = to_light * (1.0f / light_dist);
+    float NdotL = fmaxf(dot(normal, light_dir), 0.0f);
+
+    bool occluded = surface::surface_any_hit(
+        scene,
+        hit_point + light_dir * kSurfaceShadowEps,
+        light_dir,
+        0.0f,
+        light_dist - kSurfaceShadowEps);
+
+    float intensity = launchParams.pointLightIntensity;
+    float ambient   = launchParams.ambientTerm;
+    float diffuse_term = (occluded ? 0.0f : 1.0f) * NdotL * intensity * (1.0f - ambient);
+
+    float3 c = make_float3(
+        base.x * (ambient + diffuse_term),
+        base.y * (ambient + diffuse_term),
+        base.z * (ambient + diffuse_term));
+    return make_float4(c.x, c.y, c.z, 1.0f);
+}
+
+// Convenience: shade the surface for a given pixel using the stored surf hit.
+// Returns false if the pixel had no surface hit (caller should use bg).
+static __device__ __forceinline__
+bool shadeSurfaceForPixel(int ray_idx, const Ray& primary_ray, float4& out_color)
+{
+    float surfT;
+    float3 surfN;
+    if (!getSurfaceHitForPixel(ray_idx, surfT, surfN)) return false;
+    float3 hp = primary_ray.origin + surfT * primary_ray.direction;
+    out_color = shadeSurfaceAt(getSurfaceScene(), hp, surfN);
+    return true;
+}
 
 //=============================================================================
 // Wavefront DELTA TRACKING KERNELS
@@ -103,9 +219,30 @@ __global__ void wf_init_rays_kernel(
     float2 jitter = make_float2(randf(seed), randf(seed));
     Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y), make_uint2(width, height), jitter);
 
+    // Surface mesh intersection (optional, --obj). The surface clamps volume
+    // traversal, and the primary hit is kept separately for final surface color.
+    float surf_t = FLT_MAX;
+    float3 surf_n = make_float3(0.0f, 0.0f, 0.0f);
+    bool surface_hit = false;
+    if (launchParams.surfaceScene) {
+        const auto* scene = getSurfaceScene();
+        float st;
+        float3 sn;
+        if (surface::surface_closest_hit(scene, ray.origin, ray.direction,
+                                          0.0f, FLT_MAX, st, sn)) {
+            surf_t = st;
+            surf_n = sn;
+            surface_hit = true;
+        }
+    }
+    writeSurfaceHitForPixel(ray_idx, surface_hit, surf_t, surf_n);
+
     float t_light = 0.0f;
     bool light_hit = launchParams.enablePointLight &&
                      intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
+    if (light_hit && surf_t < t_light) {
+        light_hit = false;
+    }
     if (light_hit) {
         ray.range.y = t_light;
     }
@@ -124,12 +261,15 @@ __global__ void wf_init_rays_kernel(
     t_near = fmaxf(t_near, 0.0f);
     if (light_hit) {
         t_far = fminf(t_far, t_light);
-        if (t_far <= t_near) {
-            TraversalState state(ray, seed);
-            state.set_light_hit(light_hit);
-            ray_states[ray_idx] = state;
-            return;
-        }
+    }
+    // Surface clamps the far edge of the volume range. If the surface sits
+    // entirely in front of the volume, finalize still sees the stored mesh hit.
+    t_far = fminf(t_far, surf_t);
+    if (t_far <= t_near) {
+        TraversalState state(ray, seed);
+        state.set_light_hit(light_hit);
+        ray_states[ray_idx] = state;
+        return;
     }
     ray.range = make_float2(t_near, t_far);
     // printf("Ray [%d, %d]: t_near = %f, t_far = %f, light_hit = %d\n", x, y, t_near, t_far, light_hit);
@@ -481,9 +621,23 @@ __global__ void unified_finalize_kernel(
         return;
     }
 
-    // Composite volume color over background
+    // Composite volume color over the configured background, preserving the
+    // renderer's original background-color semantics.  When a surface mesh is
+    // loaded and the ray hit it, the surface (Lambertian-shaded with self-
+    // shadow) replaces the background BEHIND the volume — so the user's bg
+    // color still shows wherever the surface was NOT hit.
     float3 bgColor = launchParams.backgroundColor;
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float surfaceT = FLT_MAX;
+    float3 surfaceN;
+    bool surface_hit = getSurfaceHitForPixel(ray_idx, surfaceT, surfaceN);
+    float4 surface_color = bg;
+    if (surface_hit) {
+        float3 hp = state.ray.origin + surfaceT * state.ray.direction;
+        surface_color = shadeSurfaceAt(getSurfaceScene(), hp, surfaceN);
+    }
+    // Volume composites over surface_color (= shaded surface or bg).
+    float4 backColor = surface_color;
     float4 finalColor;
 
     if constexpr (Mode == FinalizeMode::SINGLE_HIT) {
@@ -491,11 +645,11 @@ __global__ void unified_finalize_kernel(
         if (!isnan(state.sample)) {
             float4 hit_color = applyTransferFunction(state.sample);
             hit_color.w = 1.0f;
-            finalColor = over(hit_color, bg);
+            finalColor = over(hit_color, backColor);
         } else {
             finalColor = (launchParams.enablePointLight && state.is_light_hit())
                 ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
-                : bg;
+                : backColor;   // surface (shaded) or bg
         }
     } else {
         // MIS-weighted mode: use accumulated weighted colors in RGB space
@@ -509,16 +663,16 @@ __global__ void unified_finalize_kernel(
                 extras.mis_weighted_color.z * inv_weight,
                 1.0f
             );
-            finalColor = over(hit_color, bg);
+            finalColor = over(hit_color, backColor);
         } else if (!isnan(extras.best_hit_value)) {
             // Fallback to closest hit if MIS weights degenerate
             float4 hit_color = applyTransferFunction(extras.best_hit_value);
             hit_color.w = 1.0f;
-            finalColor = over(hit_color, bg);
+            finalColor = over(hit_color, backColor);
         } else {
             finalColor = (launchParams.enablePointLight && state.is_light_hit())
                 ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
-                : bg;
+                : backColor;
         }
     }
 
@@ -544,6 +698,10 @@ __global__ void unified_finalize_kernel(
                 hitT_world = ext.best_hit_t;
                 validHit = true;
             }
+        }
+        if (!validHit && surface_hit) {
+            hitT_world = surfaceT;
+            validHit = true;
         }
         if (validHit) {
             float3 hp = state.ray.origin + hitT_world * state.ray.direction;
@@ -773,13 +931,14 @@ __global__ void wf_shadow_init_kernel(
     int ray_idx = y * width + x;
     TraversalState& state = ray_states[ray_idx];
 
-    // Determine if primary hit occurred and compute hitT for reprojection
-    bool had_hit = false;
+    bool had_volume_hit = false;
     float hitT = 0.0f;
+    float primary_scalar = nanf("");
 
     if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
         if (!isnan(state.sample)) {
-            had_hit = true;
+            had_volume_hit = true;
+            primary_scalar = state.sample;
             // Reconstruct hitT from DDA state: t_world = range.x + t_grid / grid_dir_length
             float3 world_bounds_size = grid_ptr->bounds.max - grid_ptr->bounds.min;
             float3 world_to_grid_scale = make_float3(
@@ -797,10 +956,24 @@ __global__ void wf_shadow_init_kernel(
         // MIS-weighted multi-wavefront
         MultiWaveExtras& extras = mw_extras[ray_idx];
         if (extras.mis_weight_sum > 1e-10f || !isnan(extras.best_hit_value)) {
-            had_hit = true;
+            had_volume_hit = true;
             hitT = extras.best_hit_t;
+            primary_scalar = extras.best_hit_value;
         }
     }
+
+    float surfaceT = FLT_MAX;
+    float3 surfaceN;
+    bool surface_hit = !state.is_budget_skipped() &&
+                       getSurfaceHitForPixel(ray_idx, surfaceT, surfaceN);
+    bool primary_is_surface = !had_volume_hit &&
+                              surface_hit &&
+                              !(launchParams.enablePointLight && state.is_light_hit());
+    if (primary_is_surface) {
+        hitT = surfaceT;
+    }
+
+    bool had_hit = had_volume_hit || primary_is_surface;
 
     // Store primary results
     state.set_had_primary_hit(had_hit);
@@ -820,41 +993,67 @@ __global__ void wf_shadow_init_kernel(
         }
     }
 
-    // Setup shadow ray if we had a primary hit and point light is enabled
-    if (!had_hit || !launchParams.enablePointLight || !grid_ptr) {
+    if (primary_is_surface) {
+        state.ray.t = nanf("");
+        state.sample = nanf("");
         state.set_active(false);
         return;
     }
 
-    // Capture primary scalar before ray gets overwritten
-    float primary_scalar;
-    if constexpr (Mode == ShadowInitMode::SINGLE_HIT) {
-        primary_scalar = state.sample;
-    } else {
-        primary_scalar = mw_extras[ray_idx].best_hit_value;
+    // Setup shadow ray if we had a primary hit and point light is enabled
+    if (!had_hit || !launchParams.enablePointLight) {
+        state.set_active(false);
+        return;
     }
 
     // Construct shadow ray: from hit point toward the light
     float3 hit_point = state.ray.origin + hitT * state.ray.direction;
-    float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
+    float3 base_to_light = launchParams.pointLightPosition - hit_point;
+    float base_light_dist = length_f3(base_to_light);
+    if (base_light_dist <= kSurfaceShadowEps) {
+        state.set_active(false);
+        return;
+    }
+    float3 base_light_dir = base_to_light * (1.0f / base_light_dist);
+    float3 shadow_origin = hit_point + base_light_dir * kSurfaceShadowEps;
+    float3 to_light = launchParams.pointLightPosition - shadow_origin;
+    float light_dist = length_f3(to_light);
+    if (light_dist <= kSurfaceShadowEps) {
+        state.set_active(false);
+        return;
+    }
+    float3 light_dir = to_light * (1.0f / light_dist);
 
     Ray shadow_ray;
-    shadow_ray.origin = hit_point;
+    shadow_ray.origin = shadow_origin;
     shadow_ray.direction = light_dir;
+    shadow_ray.range = make_float2(0.0f, light_dist);
+    shadow_ray.t = primary_scalar;
+
+    state.ray = shadow_ray;
+    state.t_grid = 0.0f;
+    state.set_active(false);
+    state.sample = nanf("");
+    state.collision_product = randf(state.seed);
 
     // Intersect shadow ray with volume bounds
     float t_near, t_far;
-    bool box_hit = intersect_box(shadow_ray,
+    bool box_hit = grid_ptr && intersect_box(shadow_ray,
         launchParams.inrBounds->min, launchParams.inrBounds->max,
         t_near, t_far);
 
     if (!box_hit) {
-        state.set_active(false);
         return;
     }
 
     t_near = fmaxf(t_near, 0.0f);
+    t_far = fminf(t_far, light_dist);
+    if (t_far <= t_near) {
+        return;
+    }
     shadow_ray.range = make_float2(t_near, t_far);
+    shadow_ray.t = state.ray.t;
+    state.ray = shadow_ray;
 
     // Setup DDA for shadow ray
     const MacrocellGrid& grid = *grid_ptr;
@@ -881,18 +1080,13 @@ __global__ void wf_shadow_init_kernel(
     dda::DDAState dda_state;
     dda::uint3_dda gridSize = {grid.dims.x, grid.dims.y, grid.dims.z};
     if (!dda::dda_init(dda_state, grid_start, grid_direction, t_max_grid, gridSize)) {
-        state.set_active(false);
         return;
     }
 
     // Reinitialize traversal state for shadow ray
-    state.ray = shadow_ray;
     state.dda = dda_state;
     state.t_grid = 0.0f;
     state.set_active(true);
-    state.sample = nanf("");
-    state.collision_product = randf(state.seed);  // Safe default (majorant=1.0 for shadow)
-    state.ray.t = primary_scalar;  // Stash primary scalar for shadow_finalize to recompute color
 }
 
 // Explicit template instantiation for shadow init kernel
@@ -940,17 +1134,27 @@ __global__ void wf_shadow_finalize_kernel(
     float4 finalColor;
 
     if (state.is_had_primary_hit()) {
-        // Recompute primary color from scalar stashed in ray.t during shadow_init
-        float4 color = applyTransferFunction(state.ray.t);
-        color.w = 1.0f;
+        if (isnan(state.ray.t)) {
+            // Surface primary.  state.ray still holds the *primary* ray (it
+            // wasn't overwritten with a shadow ray in this branch), so we can
+            // re-fetch the hit point and shade with Lambertian + self-shadow.
+            float surfT;
+            float3 surfN;
+            (void)getSurfaceHitForPixel(ray_idx, surfT, surfN);
+            float3 hp = state.ray.origin + surfT * state.ray.direction;
+            finalColor = shadeSurfaceAt(getSurfaceScene(), hp, surfN);
+        } else {
+            // Check if shadow ray found a hit (same as delta tracker shading)
+            // Shadow hit is indicated by a non-NaN sample value after shadow traversal
+            bool shadow_hit = !isnan(state.sample);
+            shadow_hit = shadow_hit || surfaceOccludesLight(state.ray);
 
-        // Check if shadow ray found a hit (same as delta tracker shading)
-        // Shadow hit is indicated by a non-NaN sample value after shadow traversal
-        bool shadow_hit = !isnan(state.sample);
-
-        calculateAttenuation(color, shadow_hit);
-
-        finalColor = color;
+            // Recompute primary volume color from scalar stashed in ray.t during shadow_init.
+            float4 color = applyTransferFunction(state.ray.t);
+            color.w = 1.0f;
+            calculateAttenuation(color, shadow_hit);
+            finalColor = color;
+        }
     } else {
         finalColor = (launchParams.enablePointLight && state.is_light_hit())
             ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)

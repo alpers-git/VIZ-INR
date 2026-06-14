@@ -23,12 +23,106 @@
 #include "wavefront/wavefront_tracking_api.h"
 #include "optix/optix_rt_tracker.h"
 #include "rt_utils.cuh"
+#include "surface/surface_bvh.cuh"
 
 // launchParams is DEFINED in core/launch_params.cu — declare extern here.
 extern __constant__ LaunchParameters launchParams;
 
 // Include device helpers (needs launchParams declared first)
 #include "renderer_device_helpers.cuh"
+
+constexpr float kSurfaceShadowEps = 1e-4f;
+
+static __device__ __forceinline__
+const surface::SurfaceScene* getSurfaceScene()
+{
+    return reinterpret_cast<const surface::SurfaceScene*>(launchParams.surfaceScene);
+}
+
+static __device__ __forceinline__
+bool surfaceOccludesLight(const Ray& shadow_ray)
+{
+    if (!launchParams.surfaceScene) return false;
+    const auto* scene = getSurfaceScene();
+    float light_dist = length_f3(launchParams.pointLightPosition - shadow_ray.origin);
+    if (light_dist <= kSurfaceShadowEps * 2.0f) return false;
+    return surface::surface_any_hit(scene,
+                                    shadow_ray.origin,
+                                    shadow_ray.direction,
+                                    kSurfaceShadowEps,
+                                    light_dist - kSurfaceShadowEps);
+}
+
+static __device__ __forceinline__
+void writeSurfaceHitForPixel(int ray_idx, bool hit, float t, float3 n)
+{
+    if (!launchParams.surfHitBuffer) return;
+    launchParams.surfHitBuffer[ray_idx] = hit
+        ? make_float4(t, n.x, n.y, n.z)
+        : make_float4(FLT_MAX, 0.0f, 0.0f, 0.0f);
+}
+
+static __device__ __forceinline__
+bool getSurfaceHitForPixel(int ray_idx, float& t, float3& n)
+{
+    t = FLT_MAX;
+    n = make_float3(0.0f, 0.0f, 0.0f);
+    if (!launchParams.surfaceScene || !launchParams.surfHitBuffer) return false;
+
+    float4 hit = launchParams.surfHitBuffer[ray_idx];
+    t = hit.x;
+    if (isnan(t) || t >= FLT_MAX) return false;
+
+    n = make_float3(hit.y, hit.z, hit.w);
+    return true;
+}
+
+static __device__ __forceinline__
+float4 surfaceFlatColor(const surface::SurfaceScene* scene)
+{
+    float3 color = scene ? scene->diffuse_color : make_float3(0.70f, 0.70f, 0.70f);
+    return make_float4(color.x, color.y, color.z, 1.0f);
+}
+
+// Lambertian + self-shadow surface shading.  Mirrors the helper in
+// pipelines/wavefront/wavefront_kernels.cu so that the rt-wavefront path
+// renders the mesh as a properly shaded grey surface (not a flat blob).
+static __device__ __forceinline__
+float4 shadeSurfaceAt(const surface::SurfaceScene* scene,
+                       float3 hit_point, float3 normal)
+{
+    if (!scene) return make_float4(0.70f, 0.70f, 0.70f, 1.0f);
+    float3 base = scene->diffuse_color;
+
+    if (!launchParams.enablePointLight) {
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    }
+
+    float3 to_light = launchParams.pointLightPosition - hit_point;
+    float light_dist = length_f3(to_light);
+    if (light_dist <= kSurfaceShadowEps * 2.0f) {
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    }
+    float3 light_dir = to_light * (1.0f / light_dist);
+    float NdotL = fmaxf(dot(normal, light_dir), 0.0f);
+
+    bool occluded = surface::surface_any_hit(
+        scene,
+        hit_point + light_dir * kSurfaceShadowEps,
+        light_dir,
+        0.0f,
+        light_dist - kSurfaceShadowEps);
+
+    float intensity = launchParams.pointLightIntensity;
+    float ambient   = launchParams.ambientTerm;
+    float diffuse_term = (occluded ? 0.0f : 1.0f) * NdotL * intensity * (1.0f - ambient);
+
+    float3 c = make_float3(
+        base.x * (ambient + diffuse_term),
+        base.y * (ambient + diffuse_term),
+        base.z * (ambient + diffuse_term));
+    return make_float4(c.x, c.y, c.z, 1.0f);
+}
 
 //=============================================================================
 // RT-SPECIFIC KERNELS (TraversalStateRT — no DDA)
@@ -93,10 +187,31 @@ __global__ void rt_init_rays_kernel(
     Ray ray = generate_camera_ray(*launchParams.camera, make_uint2(x, y),
                                   make_uint2(width, height), jitter);
 
+    // Surface mesh intersection (optional, --obj). The surface clamps volume
+    // traversal, and the primary hit is kept separately for final surface color.
+    float surf_t = FLT_MAX;
+    float3 surf_n = make_float3(0.0f, 0.0f, 0.0f);
+    bool surface_hit = false;
+    if (launchParams.surfaceScene) {
+        const auto* scene = getSurfaceScene();
+        float st;
+        float3 sn;
+        if (surface::surface_closest_hit(scene, ray.origin, ray.direction,
+                                          0.0f, FLT_MAX, st, sn)) {
+            surf_t = st;
+            surf_n = sn;
+            surface_hit = true;
+        }
+    }
+    writeSurfaceHitForPixel(ray_idx, surface_hit, surf_t, surf_n);
+
     float t_light = 0.0f;
     bool light_hit = launchParams.enablePointLight &&
                      intersect_sphere(ray, launchParams.pointLightPosition,
                                       kLightMarkerRadius, t_light);
+    if (light_hit && surf_t < t_light) {
+        light_hit = false;
+    }
     if (light_hit) ray.range.y = t_light;
 
     float t_near, t_far;
@@ -113,12 +228,13 @@ __global__ void rt_init_rays_kernel(
     t_near = fmaxf(t_near, 0.0f);
     if (light_hit) {
         t_far = fminf(t_far, t_light);
-        if (t_far <= t_near) {
-            TraversalStateRT state(ray, seed);
-            state.set_light_hit(light_hit);
-            ray_states[ray_idx] = state;
-            return;
-        }
+    }
+    t_far = fminf(t_far, surf_t);   // clamp by surface mesh
+    if (t_far <= t_near) {
+        TraversalStateRT state(ray, seed);
+        state.set_light_hit(light_hit);
+        ray_states[ray_idx] = state;
+        return;
     }
     ray.range = make_float2(t_near, t_far);
 
@@ -146,9 +262,22 @@ __global__ void rt_shadow_init_kernel(
     TraversalStateRT& state = ray_states[ray_idx];
 
     // In RT mode, ray.range.x was advanced to the hit t by closest-hit.
-    // A real hit leaves a non-NaN sample after the primary phase.
-    bool had_hit = !isnan(state.sample);
+    // A real volume hit leaves a non-NaN sample after the primary phase.
+    bool had_volume_hit = !isnan(state.sample);
     float hitT = state.ray.range.x;
+    float primary_scalar = state.sample;
+    float surfaceT = FLT_MAX;
+    float3 surfaceN;
+    bool surface_hit = !state.is_budget_skipped() &&
+                       getSurfaceHitForPixel(ray_idx, surfaceT, surfaceN);
+    bool primary_is_surface = !had_volume_hit &&
+                              surface_hit &&
+                              !(launchParams.enablePointLight && state.is_light_hit());
+    if (primary_is_surface) {
+        hitT = surfaceT;
+    }
+
+    bool had_hit = had_volume_hit || primary_is_surface;
 
     state.set_had_primary_hit(had_hit);
 
@@ -162,20 +291,45 @@ __global__ void rt_shadow_init_kernel(
         }
     }
 
+    if (primary_is_surface) {
+        state.ray.t = nanf("");
+        state.sample = nanf("");
+        state.set_active(false);
+        return;
+    }
+
     if (!had_hit || !launchParams.enablePointLight) {
         state.set_active(false);
         return;
     }
 
-    // Stash primary scalar in ray.t for shadow_finalize to reconstruct color
-    float primary_scalar = state.sample;
-
     float3 hit_point = state.ray.origin + hitT * state.ray.direction;
-    float3 light_dir = normalize(launchParams.pointLightPosition - hit_point);
+    float3 base_to_light = launchParams.pointLightPosition - hit_point;
+    float base_light_dist = length_f3(base_to_light);
+    if (base_light_dist <= kSurfaceShadowEps) {
+        state.set_active(false);
+        return;
+    }
+    float3 base_light_dir = base_to_light * (1.0f / base_light_dist);
+    float3 shadow_origin = hit_point + base_light_dir * kSurfaceShadowEps;
+    float3 to_light = launchParams.pointLightPosition - shadow_origin;
+    float light_dist = length_f3(to_light);
+    if (light_dist <= kSurfaceShadowEps) {
+        state.set_active(false);
+        return;
+    }
+    float3 light_dir = to_light * (1.0f / light_dist);
 
     Ray shadow_ray;
-    shadow_ray.origin = hit_point;
+    shadow_ray.origin = shadow_origin;
     shadow_ray.direction = light_dir;
+    shadow_ray.range = make_float2(0.0f, light_dist);
+    shadow_ray.t = primary_scalar;
+
+    state.ray = shadow_ray;
+    state.set_active(false);
+    state.sample = nanf("");
+    state.collision_product = randf(state.seed);
 
     float t_near, t_far;
     bool box_hit = intersect_box(shadow_ray,
@@ -183,18 +337,19 @@ __global__ void rt_shadow_init_kernel(
         t_near, t_far);
 
     if (!box_hit) {
-        state.set_active(false);
         return;
     }
 
     t_near = fmaxf(t_near, 0.0f);
+    t_far = fminf(t_far, light_dist);
+    if (t_far <= t_near) {
+        return;
+    }
     shadow_ray.range = make_float2(t_near, t_far);
     shadow_ray.t = primary_scalar;
 
     state.ray = shadow_ray;
     state.set_active(true);
-    state.sample = nanf("");
-    state.collision_product = randf(state.seed);
 }
 
 /**
@@ -229,22 +384,38 @@ __global__ void rt_finalize_kernel(
 
     float3 bgColor = launchParams.backgroundColor;
     float4 bg = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
+    float surfaceT = FLT_MAX;
+    float3 surfaceN;
+    bool surface_hit = getSurfaceHitForPixel(ray_idx, surfaceT, surfaceN);
+
+    // backColor = shaded surface (when hit) or the user's bg color.  The
+    // volume composites OVER this; surface_hit==false leaves bg intact so
+    // the -bg flag is fully respected for true background pixels.
+    float4 backColor = bg;
+    if (surface_hit) {
+        float3 hp = state.ray.origin + surfaceT * state.ray.direction;
+        backColor = shadeSurfaceAt(getSurfaceScene(), hp, surfaceN);
+    }
+
     float4 finalColor;
 
     if (!isnan(state.sample)) {
         float4 hit_color = applyTransferFunction(state.sample);
         hit_color.w = 1.0f;
-        finalColor = over(hit_color, bg);
+        finalColor = over(hit_color, backColor);
     } else {
         finalColor = (launchParams.enablePointLight && state.is_light_hit())
             ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)
-            : bg;
+            : backColor;
     }
 
     // Reprojection: ray.range.x == world-space hit t in RT mode
     if (launchParams.enableReprojection && launchParams.reprojWorldPos) {
         if (!isnan(state.sample)) {
             float3 hp = state.ray.origin + state.ray.range.x * state.ray.direction;
+            reprojStoreHit(ray_idx, hp);
+        } else if (surface_hit) {
+            float3 hp = state.ray.origin + surfaceT * state.ray.direction;
             reprojStoreHit(ray_idx, hp);
         } else {
             reprojStoreMiss(ray_idx);
@@ -333,11 +504,25 @@ __global__ void rt_shadow_finalize_kernel(
     float4 finalColor;
 
     if (state.is_had_primary_hit()) {
-        float4 color = applyTransferFunction(state.ray.t);
-        color.w = 1.0f;
-        bool shadow_hit = !isnan(state.sample);
-        calculateAttenuation(color, shadow_hit);
-        finalColor = color;
+        if (isnan(state.ray.t)) {
+            // Surface primary.  state.ray is still the primary ray here
+            // (shadow_init's surface branch does not overwrite it).  Re-fetch
+            // the stored mesh hit and shade with Lambertian + self-shadow so
+            // the user can visually distinguish surface vs the bg colour.
+            float surfT;
+            float3 surfN;
+            (void)getSurfaceHitForPixel(ray_idx, surfT, surfN);
+            float3 hp = state.ray.origin + surfT * state.ray.direction;
+            finalColor = shadeSurfaceAt(getSurfaceScene(), hp, surfN);
+        } else {
+            bool shadow_hit = !isnan(state.sample);
+            shadow_hit = shadow_hit || surfaceOccludesLight(state.ray);
+
+            float4 color = applyTransferFunction(state.ray.t);
+            color.w = 1.0f;
+            calculateAttenuation(color, shadow_hit);
+            finalColor = color;
+        }
     } else {
         finalColor = (launchParams.enablePointLight && state.is_light_hit())
             ? make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f)

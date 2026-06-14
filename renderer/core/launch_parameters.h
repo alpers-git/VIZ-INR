@@ -119,4 +119,17 @@ struct LaunchParameters {
     float3 pointLightPosition;          // World space position of point light
     float pointLightIntensity;         // Intensity of point light
     float ambientTerm;                  // Ambient light contribution factor
+
+    // ------------------------------------------------------------------
+    // Surface mesh (optional, set via --obj).
+    //
+    // surfaceScene   : device-side `surface::SurfaceScene*`  (BVH + tris).
+    //                  Null when no mesh is loaded; every fast-path read is
+    //                  a uniform null check.
+    // surfHitBuffer  : per-pixel `float4 (t, nx, ny, nz)` written by primary
+    //                  init so finalize can draw visible mesh hits without
+    //                  re-traversing the BVH. t = +inf for no surface hit.
+    // ------------------------------------------------------------------
+    void*  surfaceScene;
+    float4* surfHitBuffer;
 };

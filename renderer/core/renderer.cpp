@@ -10,6 +10,7 @@
 #include "launch/wavefront_launch.h"
 #include "launch/macrocell_launch.h"
 #include "launch/cache_launch.h"
+#include "surface/surface_scene.h"
 #ifdef ENABLE_OPTIX
 #include "optix/optix_rt_tracker.h"
 #endif
@@ -63,6 +64,7 @@ struct Renderer::Impl {
     // Accumulation buffer for Monte Carlo denoising
     float4* d_accumulation_buffer;          // Device accumulation buffer (float4)
     float4* d_accumulation_buffer_back;     // Back-buffer for accumBuffer reprojection (allocated when reprojection enabled)
+    float4* d_surface_hit_buffer;           // Optional per-pixel mesh hit (t, nx, ny, nz)
 
     // Ray budgeting buffer (per-pixel skip countdown)
     unsigned char* d_ray_budget_buffer;     // Device buffer (1 byte per pixel)
@@ -102,6 +104,8 @@ struct Renderer::Impl {
     
     // Single source of truth for all launch parameters
     LaunchParameters launchParams;
+    std::unique_ptr<SurfaceSceneHost> surfaceScene;
+    std::string surfaceMeshPath;
     
     // Wavefront tracking buffers
     WavefrontBuffers* wavefrontBuffers;
@@ -194,6 +198,7 @@ struct Renderer::Impl {
              h_display_framebuffer(nullptr),
              d_accumulation_buffer(nullptr),
              d_accumulation_buffer_back(nullptr),
+             d_surface_hit_buffer(nullptr),
              d_ray_budget_buffer(nullptr),
              d_ray_budget_buffer_back(nullptr),
              d_ray_budget_divergence(nullptr),
@@ -322,6 +327,8 @@ struct Renderer::Impl {
         launchParams.pointLightPosition = make_float3(2.0f, 2.0f, 2.0f);
         launchParams.pointLightIntensity = 1.0f;
         launchParams.ambientTerm = 0.1f;  // Default ambient term
+        launchParams.surfaceScene = nullptr;
+        launchParams.surfHitBuffer = nullptr;
 
         // Default CDF: linear ramp (used until first valid histogram frame).
         for (int i = 0; i < 256; ++i) h_ray_budget_cdf[i] = (float)(i + 1) * (1.0f / 256.0f);
@@ -357,6 +364,14 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaFree(d_accumulation_buffer_back));
             d_accumulation_buffer_back = nullptr;
         }
+        if (d_surface_hit_buffer) {
+            CUDA_CHECK(cudaFree(d_surface_hit_buffer));
+            d_surface_hit_buffer = nullptr;
+        }
+        launchParams.surfHitBuffer = nullptr;
+        launchParams.surfaceScene = nullptr;
+        surfaceScene.reset();
+        surfaceMeshPath.clear();
         if (d_ray_budget_buffer) {
             CUDA_CHECK(cudaFree(d_ray_budget_buffer));
             d_ray_budget_buffer = nullptr;
@@ -787,6 +802,27 @@ struct Renderer::Impl {
     }
 #endif
     
+    void ensureSurfaceHitBuffer() {
+        const size_t pixel_count =
+            static_cast<size_t>(current_render_resolution.x) * current_render_resolution.y;
+
+        if (!launchParams.surfaceScene || pixel_count == 0) {
+            if (d_surface_hit_buffer) {
+                CUDA_CHECK(cudaFree(d_surface_hit_buffer));
+                d_surface_hit_buffer = nullptr;
+            }
+            launchParams.surfHitBuffer = nullptr;
+            return;
+        }
+
+        if (!d_surface_hit_buffer) {
+            const size_t bytes = pixel_count * sizeof(float4);
+            CUDA_CHECK(cudaMalloc(&d_surface_hit_buffer, bytes));
+            CUDA_CHECK(cudaMemset(d_surface_hit_buffer, 0xff, bytes));
+        }
+        launchParams.surfHitBuffer = d_surface_hit_buffer;
+    }
+
     // Allocate or reallocate framebuffers only if size changed
     void ensureFramebuffers(uint2 renderRes, uint2 displayRes) {
         {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
@@ -923,7 +959,13 @@ struct Renderer::Impl {
             CUDA_CHECK(cudaMalloc(&d_reproj_world_pos, npix * sizeof(float4)));
             CUDA_CHECK(cudaMemset(d_reproj_world_pos, 0, npix * sizeof(float4)));
             launchParams.reprojWorldPos = d_reproj_world_pos;
-            
+
+            if (d_surface_hit_buffer) {
+                CUDA_CHECK(cudaFree(d_surface_hit_buffer));
+                d_surface_hit_buffer = nullptr;
+            }
+            launchParams.surfHitBuffer = nullptr;
+
             // Reallocate wavefront tracking buffers
             if (wavefrontBuffers) {
                 delete wavefrontBuffers;
@@ -936,6 +978,7 @@ struct Renderer::Impl {
             // Note: Global cache is allocated once in constructor and reused across frames
             std::cout << "Allocated wavefront tracking buffers for " << num_pixels
                       << " pixels (capacity: " << wavefront_capacity << " samples)" << std::endl;
+            ensureSurfaceHitBuffer();
             {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
                 printf("[Mem probe] after wavefront+reproj alloc:    %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         }
@@ -2501,6 +2544,26 @@ void Renderer::loadINRModel(const std::string& weightsPath) {
     setINRModel(std::move(model));
     {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
         printf("[Mem probe] after loadINRModel:              %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
+}
+
+bool Renderer::loadSurfaceMesh(const std::string& objPath) {
+    auto scene = std::make_unique<SurfaceSceneHost>();
+    if (!scene->loadFromObj(objPath)) {
+        return false;
+    }
+    if (!scene->uploadToDevice()) {
+        return false;
+    }
+
+    pimpl_->surfaceScene = std::move(scene);
+    pimpl_->surfaceMeshPath = objPath;
+    pimpl_->launchParams.surfaceScene = pimpl_->surfaceScene->deviceScene();
+    pimpl_->ensureSurfaceHitBuffer();
+
+    std::cout << "[surface] enabled mesh clipping/shadows from: "
+              << objPath << std::endl;
+    forceFullFrameRender();
+    return true;
 }
 
 INR::ModelType Renderer::getModelType() const {

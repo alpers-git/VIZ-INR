@@ -228,6 +228,7 @@ set(VIEWER_SOURCES
     pipelines/standard/standard_kernels.cu
     core/render_pipeline_factory.cu
     accel/macrocell_grid.cu
+    surface/surface_scene.cu
     wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 
@@ -313,6 +314,7 @@ set(OFFLINE_SOURCES
     pipelines/standard/standard_kernels.cu
     core/render_pipeline_factory.cu
     accel/macrocell_grid.cu
+    surface/surface_scene.cu
     wavefront/wavefront_tracking_driver.cu
     viewer.cpp)
 

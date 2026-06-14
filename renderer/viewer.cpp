@@ -143,6 +143,7 @@ private:
     // Stored paths for command-line reconstruction
     std::string inrPath_;
     std::string tfPath_;
+    std::string objPath_;
 
     // Point light parameters
     bool enablePointLight = false;
@@ -222,6 +223,8 @@ void Viewer::AddArguments()
         .help("Camera parameters: pos_x pos_y pos_z gaze_x gaze_y gaze_z up_x up_y up_z fov_degrees");
     program->add_argument("-tf", "--transfer-function")
         .help("Path to transfer function state file to load");
+    program->add_argument("--obj")
+        .help("Optional OBJ surface mesh for wavefront-family volume clipping and shadows");
     program->add_argument("--cache")
         .nargs(argparse::nargs_pattern::at_least_one)
         .default_value(std::vector<std::string>{"lazy", "1024"})
@@ -430,6 +433,29 @@ void Viewer::Run()
     // Create renderer with strategy, window resolution and internal framebuffer resolution
     uint2 windowRes = {static_cast<unsigned int>(res[0]), static_cast<unsigned int>(res[1])};
     renderer = std::make_unique<Renderer>(strategy, windowRes, currentRenderScale);
+
+    if (auto objPath = program->present<std::string>("--obj"))
+    {
+        objPath_ = *objPath;
+        const bool surfaceCapable =
+            strategy == RenderStrategy::WAVEFRONT_TRACKER ||
+            strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
+            strategy == RenderStrategy::RT_WAVEFRONT_TRACKER;
+
+        if (!surfaceCapable)
+        {
+            std::cerr << "Warning: --obj is currently respected only by wavefront, "
+                      << "multiwave, and rt_wavefront modes; mesh will not be loaded."
+                      << std::endl;
+            objPath_.clear();
+        }
+        else if (!renderer->loadSurfaceMesh(objPath_))
+        {
+            std::cerr << "Error: failed to load OBJ surface mesh: "
+                      << objPath_ << std::endl;
+            exit(1);
+        }
+    }
 
     // Set the INR bounding box in the renderer
     renderer->setINRBounds(inrBoundingBox);
@@ -2077,6 +2103,10 @@ std::string Viewer::buildCommandLine()
     // Transfer function
     if (!tfPath_.empty()) {
         cmd << " -tf " << toLinuxPath(tfPath_);
+    }
+
+    if (!objPath_.empty()) {
+        cmd << " --obj " << toLinuxPath(objPath_);
     }
 
     // Cache strategy
