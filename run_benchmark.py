@@ -63,6 +63,25 @@ DATASETS = {
         "t": "0.147900",
         "light": "2.574702 -1.553158 2.274096 1.710000",
     },
+    "cylinder": {
+        "inr": "D:/Data/INR/cylinder/cylinder.bin",
+        "dt": "0.004165",
+        "camera": "-0.340456 0.123090 -0.214422 -0.129045 -0.069576 -0.439038 -0.421759 -0.845273 0.328074 60.000000",
+        "t": "0.4655",
+        "light": "0.888759 1.036931 2.177104 1.790000",
+        "bounds": "-0.350000 -0.300000 -0.500000 0.650000 0.300000 -0.300000",
+        "tf": "../assets/tfs/cylinder.tf",
+    },
+    "tangaroa": {
+        "inr": "D:/Data/INR/tangaroa/tangaroa.pt",
+        "dt": "0.003372",
+        "camera": "-0.199598 -0.128987 -0.369120 0.040872 0.157605 -0.621997 -0.380313 -0.411653 -0.828193 60.000000",
+        "t": "0.961200",
+        "light": "-0.934990 0.131406 0.297700 1.420000",
+        "bounds": "-0.350000 -0.300000 -0.500000 0.650000 0.300000 -0.300000",
+        "tf": "../assets/tfs/tangaroa.tf",
+        "obj": "D:/Data/obj/taga.obj",
+    },
 }
 
 # Shared across all datasets
@@ -93,13 +112,15 @@ def build_cmd(dataset_name, cfg, strategy, mc_size=None, shadows=False):
     """Assemble the full command-line list."""
     snap = snapshot_name(dataset_name, strategy, mc_size, shadows)
     snap_path = f"../../performance_bench/{snap}"
+    bounds = cfg.get("bounds", COMMON["bounds"])
+    tf = cfg.get("tf", COMMON["tf"])
 
     cmd = [
         str(EXECUTABLE),
         "-i",  cfg["inr"],
         "-r",  *COMMON["resolution"].split(),
         "-rs", COMMON["rs"],
-        "--bounds", *COMMON["bounds"].split(),
+        "--bounds", *bounds.split(),
         "-dt", cfg["dt"],
         "-m",  strategy,
         "-c",  *cfg["camera"].split(),
@@ -111,7 +132,9 @@ def build_cmd(dataset_name, cfg, strategy, mc_size=None, shadows=False):
     cmd += ["-tr", *COMMON["tr"].split()]
     cmd += ["-t",  cfg["t"]]
     cmd += ["-bg", *COMMON["bg"].split()]
-    cmd += ["-tf", COMMON["tf"]]
+    cmd += ["-tf", tf]
+    if "obj" in cfg:
+        cmd += ["--obj", cfg["obj"]]
     cmd += ["--cache", COMMON["cache"]]
 
     if strategy == "rt_wavefront" and shadows:
