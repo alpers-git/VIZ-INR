@@ -440,12 +440,13 @@ void Viewer::Run()
         const bool surfaceCapable =
             strategy == RenderStrategy::WAVEFRONT_TRACKER ||
             strategy == RenderStrategy::MULTI_WAVEFRONT_TRACKER ||
-            strategy == RenderStrategy::RT_WAVEFRONT_TRACKER;
+            strategy == RenderStrategy::RT_WAVEFRONT_TRACKER ||
+            strategy == RenderStrategy::RAY_MARCHER;
 
         if (!surfaceCapable)
         {
             std::cerr << "Warning: --obj is currently respected only by wavefront, "
-                      << "multiwave, and rt_wavefront modes; mesh will not be loaded."
+                      << "multiwave, rt_wavefront, and ray_march modes; mesh will not be loaded."
                       << std::endl;
             objPath_.clear();
         }

@@ -19,7 +19,7 @@ from pathlib import Path
 
 # ── Paths ──────────────────────────────────────────────────────────────────
 SCRIPT_DIR = Path(__file__).resolve().parent
-VIEWER     = SCRIPT_DIR / "renderer" / "build" / "offline_viewer.exe"
+VIEWER     = SCRIPT_DIR / "renderer" / "build" / "offline_viewer"
 WORK_DIR   = SCRIPT_DIR / "renderer" / "build"   # cwd for the viewer (relative paths)
 OUT_DIR    = SCRIPT_DIR / "homogeneity_bench"
 

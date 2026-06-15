@@ -132,7 +132,7 @@ extern "C" __global__ void __raygen__rt_traverse()
 
     if (!state.is_active()) return;
 
-    constexpr int MAX_INNER = 64;
+    constexpr int MAX_INNER = 1000;
 
     for (int inner = 0; inner < MAX_INNER; ++inner) {
 

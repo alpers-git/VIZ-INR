@@ -22,10 +22,12 @@
 #include "transferFunction.h"
 #include "core/launch_parameters.h"
 #include "inr/fcnn_model.cuh"   // scalar model only -------------------------------------- NO wmma_linear.cuh pulled in
+#include "inr/siren_model.cuh"  // scalar SIREN model (also WMMA-free) for SIREN dispatch
 #include "core/renderer.h"
 #include "accel/macrocell_grid.cuh"
 #include "dda.h"
 #include "sampler.cuh"
+#include "surface/surface_bvh.cuh"
 
 // launchParams is DEFINED in renderer.cu.  Declare it extern here so device
 // code in this TU can access the same constant-memory symbol.
@@ -36,6 +38,41 @@ extern __constant__ LaunchParameters launchParams;
 
 // kLightMarkerRadius, kLightMarkerColor*, and DefaultINRModel are defined in
 // renderer_device_helpers.cuh (already included above).
+
+// Surface helpers (mirrors the equivalent functions in wavefront_kernels.cu)
+constexpr float kSurfaceShadowEps = 1e-4f;
+
+static __device__ __forceinline__
+const surface::SurfaceScene* getSurfaceScene()
+{
+    return reinterpret_cast<const surface::SurfaceScene*>(launchParams.surfaceScene);
+}
+
+static __device__ __forceinline__
+float4 shadeSurfaceAt(const surface::SurfaceScene* scene, float3 hit_point, float3 normal)
+{
+    if (!scene) return make_float4(0.70f, 0.70f, 0.70f, 1.0f);
+    float3 base = scene->diffuse_color;
+    if (!launchParams.enablePointLight)
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    float3 to_light = launchParams.pointLightPosition - hit_point;
+    float  light_dist = length_f3(to_light);
+    if (light_dist <= kSurfaceShadowEps * 2.0f)
+        return make_float4(base.x, base.y, base.z, 1.0f);
+    float3 light_dir = to_light * (1.0f / light_dist);
+    float  NdotL     = fmaxf(dot(normal, light_dir), 0.0f);
+    bool occluded = surface::surface_any_hit(scene,
+        hit_point + light_dir * kSurfaceShadowEps, light_dir,
+        0.0f, light_dist - kSurfaceShadowEps);
+    float intensity     = launchParams.pointLightIntensity;
+    float ambient       = launchParams.ambientTerm;
+    float diffuse_term  = (occluded ? 0.0f : 1.0f) * NdotL * intensity * (1.0f - ambient);
+    float3 c = make_float3(
+        base.x * (ambient + diffuse_term),
+        base.y * (ambient + diffuse_term),
+        base.z * (ambient + diffuse_term));
+    return make_float4(c.x, c.y, c.z, 1.0f);
+}
 
 //=============================================================================
 // RENDERING STRATEGY IMPLEMENTATIONS
@@ -415,66 +452,127 @@ void render_kernel(unsigned char *framebuffer, int width, int height)
     bool light_hit = launchParams.enablePointLight &&
                      intersect_sphere(ray, launchParams.pointLightPosition, kLightMarkerRadius, t_light);
 
+    // Surface BVH intersection (marcher only; wavefront does this in wf_init_rays_kernel)
+    float surf_t = FLT_MAX;
+    float3 surf_n = make_float3(0.0f, 0.0f, 0.0f);
+    bool surface_hit = false;
+    if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+        if (launchParams.surfaceScene)
+            surface_hit = surface::surface_closest_hit(getSurfaceScene(),
+                ray.origin, ray.direction, 0.0f, FLT_MAX, surf_t, surf_n);
+        // Surface in front of the light sphere hides the light marker
+        if (surface_hit && light_hit && surf_t < t_light)
+            light_hit = false;
+    }
+
     float t_near, t_far;
     bool hit = intersect_box(ray, box_min, box_max, t_near, t_far);
 
     float4 finalColor = make_float4(bgColor.x, bgColor.y, bgColor.z, 1.0f);
     RayPayload payload;
+    payload.color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    payload.hit   = false;
+    payload.hitT  = 0.0f;
+    bool march_done = false;
     if (hit)
     {
         t_near = fmaxf(t_near, 0.0f);
-        if (light_hit) {
-            t_far = fminf(t_far, t_light);
-            if (t_far <= t_near) {
-                set_pixel(framebuffer, x, y, width,
-                    make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f));
-                return;
+        float primary_t_near = t_near;
+
+        // Marcher: surface entirely in front of the volume near plane → shade it, skip marching
+        if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+            if (surface_hit && surf_t <= t_near) {
+                float3 hp = ray.origin + surf_t * ray.direction;
+                finalColor = shadeSurfaceAt(getSurfaceScene(), hp, surf_n);
+                march_done = true;
             }
         }
 
-        if constexpr (Strategy == RenderStrategy::RAY_MARCHER)
-            ray_march<Cache, INRModel>(ray, dt, make_float2(t_near, t_far), seed, payload);
-        else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER)
-            delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far),
-                launchParams.macrocellGrid, seed, payload);
-        else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER)
-            visualize_macrocells(ray, dt, make_float2(t_near, t_far),
-                launchParams.macrocellGrid, seed, payload);
-
-        if (launchParams.enablePointLight && payload.color.w > 0.0f)
-        {
-            Ray shadow_ray;
-            shadow_ray.origin    = ray.origin + payload.hitT * ray.direction;
-            shadow_ray.direction = normalize(launchParams.pointLightPosition - shadow_ray.origin);
-            RayPayload shadow_payload;
-            intersect_box(shadow_ray, box_min, box_max, t_near, t_far);
-            t_near = fmaxf(t_near, 0.0f);
-
-            if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
-                ray_march<Cache, INRModel>(shadow_ray, dt, make_float2(t_near, t_far), seed, shadow_payload);
-                if (!shadow_payload.hit) {
-                    payload.color.x = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.x + 0.1f;
-                    payload.color.y = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.y + 0.1f;
-                    payload.color.z = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.z + 0.1f;
-                } else {
-                    payload.color.x *= 0.1f;
-                    payload.color.y *= 0.1f;
-                    payload.color.z *= 0.1f;
+        if (!march_done) {
+            if (light_hit) {
+                t_far = fminf(t_far, t_light);
+                if (t_far <= t_near) {
+                    set_pixel(framebuffer, x, y, width,
+                        make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f));
+                    return;
                 }
-            } else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
-                delta_tracking<Cache, INRModel>(shadow_ray, dt,
-                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
-                calculateAttenuation(payload.color, shadow_payload.hit);
-            } else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
-                visualize_macrocells(shadow_ray, dt,
-                    make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
             }
+
+            // Marcher: clamp far bound at surface so marching stops at the mesh
+            float march_far = t_far;
+            if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+                if (surface_hit) march_far = fminf(t_far, surf_t);
+            }
+
+            if constexpr (Strategy == RenderStrategy::RAY_MARCHER)
+                ray_march<Cache, INRModel>(ray, dt, make_float2(t_near, march_far), seed, payload);
+            else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER)
+                delta_tracking<Cache, INRModel>(ray, dt, make_float2(t_near, t_far),
+                    launchParams.macrocellGrid, seed, payload);
+            else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER)
+                visualize_macrocells(ray, dt, make_float2(t_near, t_far),
+                    launchParams.macrocellGrid, seed, payload);
+
+            if (launchParams.enablePointLight && payload.color.w > 0.0f)
+            {
+                Ray shadow_ray;
+                shadow_ray.origin    = ray.origin + payload.hitT * ray.direction;
+                shadow_ray.direction = normalize(launchParams.pointLightPosition - shadow_ray.origin);
+                RayPayload shadow_payload;
+                intersect_box(shadow_ray, box_min, box_max, t_near, t_far);
+                t_near = fmaxf(t_near, 0.0f);
+
+                if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+                    // Check if the surface mesh occludes the light from the volume hit point
+                    bool surf_shadow = false;
+                    if (launchParams.surfaceScene) {
+                        float light_dist = length_f3(launchParams.pointLightPosition - shadow_ray.origin);
+                        surf_shadow = surface::surface_any_hit(getSurfaceScene(),
+                            shadow_ray.origin, shadow_ray.direction,
+                            kSurfaceShadowEps, light_dist - kSurfaceShadowEps);
+                    }
+                    ray_march<Cache, INRModel>(shadow_ray, dt, make_float2(t_near, t_far), seed, shadow_payload);
+                    bool in_shadow = shadow_payload.hit || surf_shadow;
+                    if (!in_shadow) {
+                        payload.color.x = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.x + 0.1f;
+                        payload.color.y = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.y + 0.1f;
+                        payload.color.z = 0.9f * (1.0f - shadow_payload.color.w) * launchParams.pointLightIntensity * payload.color.z + 0.1f;
+                    } else {
+                        payload.color.x *= 0.1f;
+                        payload.color.y *= 0.1f;
+                        payload.color.z *= 0.1f;
+                    }
+                } else if constexpr (Strategy == RenderStrategy::DELTA_TRACKER) {
+                    delta_tracking<Cache, INRModel>(shadow_ray, dt,
+                        make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+                    calculateAttenuation(payload.color, shadow_payload.hit);
+                } else if constexpr (Strategy == RenderStrategy::MAJORANT_VISUALIZER) {
+                    visualize_macrocells(shadow_ray, dt,
+                        make_float2(t_near, t_far), launchParams.macrocellGrid, seed, shadow_payload);
+                }
+            }
+
+            // Marcher: surface within or behind the volume acts as the compositing background
+            float4 backColor = finalColor;
+            if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+                if (surface_hit && surf_t > primary_t_near) {
+                    float3 hp = ray.origin + surf_t * ray.direction;
+                    backColor = shadeSurfaceAt(getSurfaceScene(), hp, surf_n);
+                }
+            }
+            finalColor = over(payload.color, backColor);
         }
-        finalColor = over(payload.color, finalColor);
     }
     else if (light_hit)
     {
         finalColor = make_float4(kLightMarkerColorR, kLightMarkerColorG, kLightMarkerColorB, 1.0f);
+    }
+    else if constexpr (Strategy == RenderStrategy::RAY_MARCHER) {
+        // Volume AABB not hit but surface may still be visible
+        if (surface_hit) {
+            float3 hp = ray.origin + surf_t * ray.direction;
+            finalColor = shadeSurfaceAt(getSurfaceScene(), hp, surf_n);
+        }
     }
 
     // Store world-space hit position for temporal reprojection (rendered pixels only)
@@ -579,10 +677,23 @@ template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStra
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::ACCUMULATION,DefaultINRModel>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE,   DefaultINRModel>(unsigned char*, int, int);
 
+// SIREN scalar instantiations (selected at runtime when inrModelType is a SIREN
+// variant).  Mirrors the FCNN/DefaultINRModel set above.
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::NONE,        neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::LAZY,        neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::TSS,         neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::ACCUMULATION,neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::NONE,        neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::LAZY,        neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::TSS,         neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::ACCUMULATION,neural::SIRENModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE,   neural::SIRENModelDevice>(unsigned char*, int, int);
+
 //=============================================================================
 // HOST LAUNCH FUNCTIONS
 //=============================================================================
 
+template<typename INRModel>
 static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
                                unsigned char* fb, int w, int h,
                                dim3 grid, dim3 block, MacrocellGrid* /*mc*/)
@@ -591,36 +702,36 @@ static void launch_render_impl(RenderStrategy strategy, CacheStrategy cache,
         case RenderStrategy::RAY_MARCHER:
             switch (cache) {
                 case CacheStrategy::TSS:
-                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::TSS, INRModel><<<grid, block>>>(fb, w, h); break;
                 case CacheStrategy::LAZY:
-                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::LAZY, INRModel><<<grid, block>>>(fb, w, h); break;
                 case CacheStrategy::ACCUMULATION:
-                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::ACCUMULATION, INRModel><<<grid, block>>>(fb, w, h); break;
                 default:
-                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::RAY_MARCHER, CacheStrategy::NONE, INRModel><<<grid, block>>>(fb, w, h); break;
             }
             break;
         case RenderStrategy::DELTA_TRACKER:
             switch (cache) {
                 case CacheStrategy::TSS:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::TSS, INRModel><<<grid, block>>>(fb, w, h); break;
                 case CacheStrategy::LAZY:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::LAZY, INRModel><<<grid, block>>>(fb, w, h); break;
                 case CacheStrategy::ACCUMULATION:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::ACCUMULATION, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::ACCUMULATION, INRModel><<<grid, block>>>(fb, w, h); break;
                 default:
-                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h); break;
+                    render_kernel<RenderStrategy::DELTA_TRACKER, CacheStrategy::NONE, INRModel><<<grid, block>>>(fb, w, h); break;
             }
             break;
         case RenderStrategy::MAJORANT_VISUALIZER:
-            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, DefaultINRModel><<<grid, block>>>(fb, w, h);
+            render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE, INRModel><<<grid, block>>>(fb, w, h);
             break;
     }
 }
 
 void renderer::launch::standard::launch_render_2D(
     unsigned char *framebuffer, int width, int height,
-    int strategy, int /*modelType*/, int cacheStrategy, MacrocellGrid* macrocellGrid)
+    int strategy, int modelType, int cacheStrategy, MacrocellGrid* macrocellGrid)
 {
     dim3 block_size(16, 16);
     dim3 grid_size((width  + block_size.x - 1) / block_size.x,
@@ -631,9 +742,25 @@ void renderer::launch::standard::launch_render_2D(
         return;
     }
 
-    launch_render_impl(static_cast<RenderStrategy>(strategy),
-                       static_cast<CacheStrategy>(cacheStrategy),
-                       framebuffer, width, height, grid_size, block_size, macrocellGrid);
+    // The standard (scalar) kernels read launchParams.inrModel and reinterpret
+    // it as the chosen INRModel type, so we must pick the type matching the
+    // loaded model.  Both SIREN variants use the scalar SIRENModelDevice here
+    // (the batched pointer is only consumed by the wavefront pipeline).
+    const bool is_siren =
+        (modelType == (int)neural::INRModelType::SIREN_SCALAR ||
+         modelType == (int)neural::INRModelType::SIREN_BATCHED);
+
+    if (is_siren) {
+        launch_render_impl<neural::SIRENModelDevice>(
+            static_cast<RenderStrategy>(strategy),
+            static_cast<CacheStrategy>(cacheStrategy),
+            framebuffer, width, height, grid_size, block_size, macrocellGrid);
+    } else {
+        launch_render_impl<DefaultINRModel>(
+            static_cast<RenderStrategy>(strategy),
+            static_cast<CacheStrategy>(cacheStrategy),
+            framebuffer, width, height, grid_size, block_size, macrocellGrid);
+    }
 
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess)

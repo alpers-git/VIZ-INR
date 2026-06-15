@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Ray-budget benchmark for VIZ-INR offline renderer.
 
-Runs each ray-budgeting scheme over 500 frames, collecting per-interval
-(every 50 frames) FPS, estimated elapsed time, and heatmap min/max ray counts.
-Saves snapshots + heatmaps and writes a CSV with all interval data points.
+Procedurally generates configs for each budgeting mode across parameter sweeps,
+collects per-interval FPS, estimated elapsed time, and heatmap min/max ray counts.
 
 Usage:
     python3 run_raybudget_bench.py          # run from the start
     python3 run_raybudget_bench.py 4        # resume from 4th run (1-based)
+    python3 run_raybudget_bench.py --list   # list all runs without executing
 """
 
 import subprocess
@@ -15,6 +15,7 @@ import csv
 import re
 import sys
 from pathlib import Path
+from itertools import product
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -27,18 +28,43 @@ OUTPUT_DIR = SCRIPT_DIR / "ray_budget_bench"
 NUM_FRAMES = 600
 SNAPSHOT_INTERVAL = 50
 
-# Ray-budget configurations: (label, extra_args)
-BUDGET_CONFIGS = [
-    ("off",                  []),
-    ("var-thre_0.75_5",      ["-rbgt", "var-thre", "0.7500", "5"]),
-    ("var-thre_0.40_5",      ["-rbgt", "var-thre", "0.4000", "5"]),
-    ("stbn-thre_0.75",       ["-rbgt", "stbn-thre", "0.7500"]),
-    ("stbn-thre_0.40",       ["-rbgt", "stbn-thre", "0.4000"]),
-    ("var-stbn_0.75_0.50",   ["-rbgt", "var-stbn", "0.7500", "0.5000"]),
-    ("var-stbn_0.40_0.50",   ["-rbgt", "var-stbn", "0.4000", "0.5000"]),
-    ("quant-stbn_0.75_0.50", ["-rbgt", "quant-stbn", "0.7500", "0.5000"]),
-    ("quant-stbn_0.40_0.50", ["-rbgt", "quant-stbn", "0.4000", "0.5000"]),
-]
+# ---------------------------------------------------------------------------
+# Parameter sweeps
+# ---------------------------------------------------------------------------
+FRACTIONS = [0.75, 0.50, 0.25]
+MAX_SKIPS = [5, 10]
+ADAPTIVITIES = [0.75, 0.50]
+
+
+def generate_configs():
+    """Procedurally generate all (label, args) tuples."""
+    configs = []
+
+    # 1. Baseline: no budgeting
+    configs.append(("off", []))
+
+    # 2. var-thre: fraction x max_skip
+    for frac, skip in product(FRACTIONS, MAX_SKIPS):
+        label = f"var-thre_{frac:.2f}_{skip}"
+        configs.append((label, ["-rbgt", "var-thre", f"{frac:.4f}", str(skip)]))
+
+    # 3. stbn-thre: fraction only
+    for frac in FRACTIONS:
+        label = f"stbn-thre_{frac:.2f}"
+        configs.append((label, ["-rbgt", "stbn-thre", f"{frac:.4f}"]))
+
+    # 4. var-stbn: fraction x adaptivity
+    for frac, adapt in product(FRACTIONS, ADAPTIVITIES):
+        label = f"var-stbn_{frac:.2f}_{adapt:.2f}"
+        configs.append((label, ["-rbgt", "var-stbn", f"{frac:.4f}", f"{adapt:.4f}"]))
+
+    # 5. quant-stbn: fraction x adaptivity
+    for frac, adapt in product(FRACTIONS, ADAPTIVITIES):
+        label = f"quant-stbn_{frac:.2f}_{adapt:.2f}"
+        configs.append((label, ["-rbgt", "quant-stbn", f"{frac:.4f}", f"{adapt:.4f}"]))
+
+    return configs
+
 
 # Base rendering parameters
 BASE_ARGS = {
@@ -93,10 +119,7 @@ def build_cmd(label, budget_args, snapshot_base):
 
 
 def parse_interval_lines(text):
-    """Parse [INTERVAL] lines from renderer output.
-
-    Returns list of dicts with frame, avg_fps, avg_frame_time_ms.
-    """
+    """Parse [INTERVAL] lines from renderer output."""
     intervals = []
     for m in re.finditer(
         r"\[INTERVAL\]\s+frame=(\d+)\s+avg_fps=([\d.]+)\s+avg_frame_time=([\d.]+)",
@@ -111,10 +134,7 @@ def parse_interval_lines(text):
 
 
 def parse_heatmap_stats(text):
-    """Parse [HEATMAP_STATS] lines from renderer output.
-
-    Returns dict mapping frame -> (min_rays, max_rays).
-    """
+    """Parse [HEATMAP_STATS] lines. Returns dict: frame -> (min_rays, max_rays)."""
     stats = {}
     for m in re.finditer(
         r"\[HEATMAP_STATS\]\s+frame=(\d+)\s+min_rays=(\d+)\s+max_rays=(\d+)",
@@ -171,9 +191,18 @@ def append_rows(csv_path, fields, rows):
 # ---------------------------------------------------------------------------
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    configs = generate_configs()
+    total = len(configs)
 
-    total = len(BUDGET_CONFIGS)
+    # --list mode: print all runs and exit
+    if "--list" in sys.argv:
+        print(f"Total runs: {total}\n")
+        for i, (label, args) in enumerate(configs):
+            args_str = " ".join(args) if args else "(none)"
+            print(f"  {i+1:3d}. {label:30s}  {args_str}")
+        return
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     # Resumption mode
     start_idx = 0
@@ -199,7 +228,7 @@ def main():
     ]
     csv_path = OUTPUT_DIR / "ray_budget_benchmark.csv"
 
-    for idx, (label, budget_args) in enumerate(BUDGET_CONFIGS):
+    for idx, (label, budget_args) in enumerate(configs):
         if idx < start_idx:
             continue
 
@@ -217,7 +246,6 @@ def main():
             rows = []
             cumulative_s = 0.0
             for iv in intervals:
-                # Estimated elapsed = cumulative sum of avg_frame_time * interval_size
                 cumulative_s += iv["avg_frame_time_ms"] * SNAPSHOT_INTERVAL / 1000.0
                 min_rays, max_rays = heatmap_stats.get(iv["frame"], ("", ""))
                 rows.append({
@@ -231,13 +259,11 @@ def main():
                     "final_avg_fps": "",
                     "final_avg_frame_time_ms": "",
                 })
-            # Tag the last interval row with final stats
             rows[-1]["final_avg_fps"] = final_fps or ""
             rows[-1]["final_avg_frame_time_ms"] = final_ft or ""
             append_rows(csv_path, CSV_FIELDS, rows)
             print(f"  >> Appended {len(rows)} interval rows for '{label}'")
         else:
-            # No interval data parsed — write a single summary row
             row = {
                 "budget_method": label,
                 "frame": "final",

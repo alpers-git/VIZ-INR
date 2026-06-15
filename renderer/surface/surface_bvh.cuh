@@ -59,7 +59,7 @@ struct SurfaceScene {
 // ---------------------------------------------------------------------------
 //                          Ray / AABB intersection
 // ---------------------------------------------------------------------------
-__device__ __forceinline__
+static __device__ __forceinline__
 bool ray_aabb(float3 ro, float3 inv_d,
               float3 bmin, float3 bmax,
               float tmin, float tmax,
@@ -82,7 +82,7 @@ bool ray_aabb(float3 ro, float3 inv_d,
 // ---------------------------------------------------------------------------
 //                       Möller–Trumbore triangle intersect
 // ---------------------------------------------------------------------------
-__device__ __forceinline__
+static __device__ __forceinline__
 bool ray_tri(float3 ro, float3 rd,
              float3 v0, float3 v1, float3 v2,
              float tmin, float tmax,
@@ -110,7 +110,7 @@ bool ray_tri(float3 ro, float3 rd,
 // ---------------------------------------------------------------------------
 //                          BVH traversal — closest hit
 // ---------------------------------------------------------------------------
-__device__ __forceinline__
+static __device__ __forceinline__
 bool surface_closest_hit(const SurfaceScene* scene,
                          float3 ro, float3 rd,
                          float tmin, float tmax,
@@ -188,7 +188,7 @@ bool surface_closest_hit(const SurfaceScene* scene,
 // ---------------------------------------------------------------------------
 //                          BVH traversal — any hit
 // ---------------------------------------------------------------------------
-__device__ __forceinline__
+static __device__ __forceinline__
 bool surface_any_hit(const SurfaceScene* scene,
                      float3 ro, float3 rd,
                      float tmin, float tmax)
