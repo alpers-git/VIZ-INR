@@ -148,14 +148,16 @@ def plot_dataset(csv_path):
 
 
 def save_legend(handles, labels, bold_flags, out_dir):
-    """Save a standalone vertical legend (one entry per row) as a separate PDF."""
+    """Save a standalone horizontal legend (one long row) as a separate PDF."""
     n = len(labels)
-    fig_leg, ax_leg = plt.subplots(figsize=(7, 0.55 * n))
+    # Collapse multi-line labels to single lines so the strip reads lengthwise.
+    flat_labels = [lbl.replace("\n", " ") for lbl in labels]
+    fig_leg, ax_leg = plt.subplots(figsize=(4.5 * n, 1.0))
     ax_leg.axis("off")
-    leg = ax_leg.legend(handles, labels, fontsize=20, loc="center",
-                        ncol=1, handletextpad=0.4,
+    leg = ax_leg.legend(handles, flat_labels, fontsize=20, loc="center",
+                        ncol=n, columnspacing=1.8, handletextpad=0.4,
                         handlelength=2.5, frameon=True, edgecolor="black",
-                        fancybox=False, borderpad=0.3, labelspacing=0.4)
+                        fancybox=False, borderpad=0.4, labelspacing=0.4)
     leg.get_frame().set_linewidth(1.5)
     for text, bold in zip(leg.get_texts(), bold_flags):
         if bold:
