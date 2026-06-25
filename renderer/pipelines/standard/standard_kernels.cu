@@ -23,6 +23,7 @@
 #include "core/launch_parameters.h"
 #include "inr/fcnn_model.cuh"   // scalar model only -------------------------------------- NO wmma_linear.cuh pulled in
 #include "inr/siren_model.cuh"  // scalar SIREN model (also WMMA-free) for SIREN dispatch
+#include "inr/coordnet_model.cuh" // scalar CoordNet model (WMMA-free) for CoordNet dispatch
 #include "core/renderer.h"
 #include "accel/macrocell_grid.cuh"
 #include "dda.h"
@@ -689,6 +690,17 @@ template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStra
 template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::ACCUMULATION,neural::SIRENModelDevice>(unsigned char*, int, int);
 template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE,   neural::SIRENModelDevice>(unsigned char*, int, int);
 
+// CoordNet scalar instantiations (selected when inrModelType == COORDNET_SCALAR).
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::NONE,        neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::LAZY,        neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::TSS,         neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::RAY_MARCHER,    CacheStrategy::ACCUMULATION,neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::NONE,        neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::LAZY,        neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::TSS,         neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::DELTA_TRACKER,  CacheStrategy::ACCUMULATION,neural::CoordNetModelDevice>(unsigned char*, int, int);
+template __global__ void render_kernel<RenderStrategy::MAJORANT_VISUALIZER, CacheStrategy::NONE,   neural::CoordNetModelDevice>(unsigned char*, int, int);
+
 //=============================================================================
 // HOST LAUNCH FUNCTIONS
 //=============================================================================
@@ -749,8 +761,16 @@ void renderer::launch::standard::launch_render_2D(
     const bool is_siren =
         (modelType == (int)neural::INRModelType::SIREN_SCALAR ||
          modelType == (int)neural::INRModelType::SIREN_BATCHED);
+    const bool is_coordnet =
+        (modelType == (int)neural::INRModelType::COORDNET_SCALAR ||
+         modelType == (int)neural::INRModelType::COORDNET_BATCHED);
 
-    if (is_siren) {
+    if (is_coordnet) {
+        launch_render_impl<neural::CoordNetModelDevice>(
+            static_cast<RenderStrategy>(strategy),
+            static_cast<CacheStrategy>(cacheStrategy),
+            framebuffer, width, height, grid_size, block_size, macrocellGrid);
+    } else if (is_siren) {
         launch_render_impl<neural::SIRENModelDevice>(
             static_cast<RenderStrategy>(strategy),
             static_cast<CacheStrategy>(cacheStrategy),

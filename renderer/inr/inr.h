@@ -14,6 +14,7 @@ namespace INR {
 enum class ModelType {
     FCNN,           // Fully Connected Neural Network with Gaussian Fourier Features
     SIREN,          // Sinusoidal Representation Network (no encoding, sin activations)
+    COORDNET,       // CoordNet (TVCG'23) residual sine-MLP (scalar path only)
     // Future model types can be added here:
     // TRIPLANE,    // Triplane-based representation
     // HASHGRID,    // Hash grid encoding (InstantNGP style)
@@ -236,6 +237,66 @@ private:
     // The renderer's evaluate(world_coord) does:
     //     inr_coord = world_coord * input_scale_ + input_offset_
     // computed from min/max at initialize() time and uploaded with the model.
+    float4 input_min_ = make_float4(-1.f, -1.f, -1.f, -1.f);
+    float4 input_max_ = make_float4( 1.f,  1.f,  1.f,  1.f);
+};
+
+/**
+ * CoordNet (TVCG'23) INR implementation — residual sine-MLP, scalar path only.
+ *
+ * Architecture (sine variant CoordNet(4,1,init,num_res)):
+ *   ResBlock(4->64) ResBlock(64->128) ResBlock(128->256)
+ *   [ResBlock(256->256)] * num_res   ResBlock(256->1)
+ * Each ResBlock(in,out): y = 0.5*(sin(W1·sin(W0·x+b0)+b1) + skip), where skip is
+ * x (in==out) or sin(Wt·x+bt) (in!=out); omega_0 = 30 throughout.
+ *
+ * Inputs are (t,z,y,x) in [-1,1]^4 (same as SIREN); output denormalised by
+ * u = (out+1)*0.5*(u_max-u_min)+u_min.
+ *
+ * Binary file format (little-endian, packed):
+ *   [magic:uint32 = 'CORD' = 0x44524F43]
+ *   [version:int32 = 1]
+ *   [in_dim:int32][out_dim:int32]
+ *   [init_features:int32][num_res:int32]
+ *   [omega_0:float][u_min:float][u_max:float]
+ *   [T:int32, Z:int32, Y:int32, X:int32]
+ *   [num_blocks:int32]            (= 3 + num_res + 1)
+ *   For each block:
+ *     [in:int32, out:int32, has_transform:int32]
+ *     net.0     : [out, in]  weight[out*in] (row-major), bias[out]
+ *     net.1     : [out, out] weight[out*out],            bias[out]
+ *     if has_transform: [out, in] weight[out*in],        bias[out]
+ */
+class CoordNetModel : public INRModelBase {
+public:
+    explicit CoordNetModel(const std::string& binPath,
+        AABox<float3> bbox = AABox<float3>{make_float3(-1.0f, -1.0f, -1.0f), make_float3(1.0f, 1.0f, 1.0f)})
+        : INRModelBase(binPath), bounding_box_(bbox) {}
+    ~CoordNetModel() override;
+
+    ModelType getModelType() const override { return ModelType::COORDNET; }
+    bool initialize() override;
+    bool isReady() const override { return device_model_ != nullptr; }
+    AABox<float3> getBoundingBox() const override { return bounding_box_; }
+    std::string getModelInfo() const override {
+        return "CoordNetModel: 4D residual sine-MLP (CoordNet TVCG'23, scalar path)";
+    }
+
+    float evaluate(float4 coords) const override;
+    float* evaluate(const float4* d_coordinates, size_t count) const override;
+    void* getDeviceModel() const override { return device_model_; }
+    // Tensor-core batched variant: WMMA on the multiple-of-16 layers (the 256/128
+    // wide ResBlocks ~96% of FLOPs); front (4->64) / output (256->1) blocks stay
+    // per-lane scalar.  See coordnet_model_tc.cuh.
+    void* getDeviceModelBatched() const override { return device_model_batched_; }
+
+    /// World->INR [-1,1]^4 domain mapping; identity by default. See SIRENModel.
+    void setInputDomain(float4 min_xyzt, float4 max_xyzt) override;
+
+private:
+    AABox<float3> bounding_box_;
+    void* device_model_ = nullptr;          // neural::CoordNetModelDevice on GPU
+    void* device_model_batched_ = nullptr;  // neural::CoordNetModelDeviceBatched on GPU
     float4 input_min_ = make_float4(-1.f, -1.f, -1.f, -1.f);
     float4 input_max_ = make_float4( 1.f,  1.f,  1.f,  1.f);
 };

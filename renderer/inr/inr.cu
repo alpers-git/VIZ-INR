@@ -3,6 +3,8 @@
 #include "fcnn_model_tc.cuh"
 #include "siren_model.cuh"
 #include "siren_model_tc.cuh"
+#include "coordnet_model.cuh"
+#include "coordnet_model_tc.cuh"
 #include "inr.h"
 #include <algorithm>
 #include <cstdint>
@@ -353,6 +355,17 @@ static bool is_siren_binary(const std::string& path) {
     return magic == 0x4E524953u;  // 'SIRN'
 }
 
+// CoordNet magic 'CORD' little-endian = 0x44524F43.  Same unambiguous sniff as
+// SIREN: distinct from FCNN's leading small positive num_layers int.
+static bool is_coordnet_binary(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t magic = 0;
+    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    if (!f) return false;
+    return magic == 0x44524F43u;  // 'CORD'
+}
+
 // ----------------------------------------------------------------------------
 // Helper: also peek for SIREN magic at the (possibly converted) weights path.
 // PyTorch checkpoints (.pth / .pt) are rewritten to `<stem>_weights.bin`
@@ -393,6 +406,10 @@ std::unique_ptr<INRModelBase> createINRModel(const std::string& modelPath, AABox
     if (is_siren_binary(weights_path)) {
         std::cout << "Detected SIREN binary at: " << weights_path << std::endl;
         return std::make_unique<SIRENModel>(modelPath, bbox);
+    }
+    if (is_coordnet_binary(weights_path)) {
+        std::cout << "Detected CoordNet binary at: " << weights_path << std::endl;
+        return std::make_unique<CoordNetModel>(modelPath, bbox);
     }
     return std::make_unique<FCNNModel>(modelPath, bbox);
 }
@@ -668,6 +685,292 @@ float* SIRENModel::evaluate(const float4* d_coordinates, size_t count) const {
     const int num_blocks = (int)((count + block_size - 1) / block_size);
     siren_eval_batch_kernel<<<num_blocks, block_size>>>(
         static_cast<neural::SIRENModelDevice*>(device_model_), d_coordinates, d_out, (int)count);
+    cudaDeviceSynchronize();
+    return d_out;
+}
+
+} // namespace INR
+
+// ============================================================================
+// CoordNetModel Implementation
+// ============================================================================
+
+namespace INR {
+
+namespace {
+
+struct CoordNetHeader {
+    uint32_t magic;        // 'CORD' = 0x44524F43
+    int32_t  version;      // = 1
+    int32_t  in_dim, out_dim;
+    int32_t  init_features, num_res;
+    float    omega_0, u_min, u_max;
+    int32_t  T, Z, Y, X;
+    int32_t  num_blocks;
+};
+
+struct CoordNetLinear {
+    std::vector<float> weight; // row-major [out, in]
+    std::vector<float> bias;
+    int out_features = 0, in_features = 0;
+};
+
+struct CoordNetBlock {
+    int in_features = 0, out_features = 0;
+    int has_transform = 0;
+    CoordNetLinear net0, net1, transform;
+};
+
+struct CoordNetHostData {
+    CoordNetHeader header{};
+    std::vector<CoordNetBlock> blocks;
+    bool ok = false;
+};
+
+static bool read_cn_linear(std::ifstream& f, CoordNetLinear& L) {
+    f.read(reinterpret_cast<char*>(&L.out_features), sizeof(int));
+    f.read(reinterpret_cast<char*>(&L.in_features),  sizeof(int));
+    if (!f || L.out_features <= 0 || L.in_features <= 0) return false;
+    size_t wsz = size_t(L.out_features) * size_t(L.in_features);
+    L.weight.resize(wsz);
+    L.bias.resize(L.out_features);
+    f.read(reinterpret_cast<char*>(L.weight.data()), wsz * sizeof(float));
+    f.read(reinterpret_cast<char*>(L.bias.data()),   size_t(L.out_features) * sizeof(float));
+    return (bool)f;
+}
+
+static CoordNetHostData read_coordnet_binary(const std::string& path) {
+    CoordNetHostData data;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::cerr << "Failed to open CoordNet weights file: " << path << std::endl;
+        return data;
+    }
+    f.read(reinterpret_cast<char*>(&data.header), sizeof(CoordNetHeader));
+    if (!f || data.header.magic != 0x44524F43u) {
+        std::cerr << "Not a CoordNet binary (bad magic): " << path << std::endl;
+        return data;
+    }
+    if (data.header.version != 1) {
+        std::cerr << "Unsupported CoordNet binary version: " << data.header.version << std::endl;
+        return data;
+    }
+    int nb = data.header.num_blocks;
+    if (nb <= 0 || nb > neural::CoordNetModelDevice::MAX_BLOCKS) {
+        std::cerr << "CoordNet num_blocks out of range: " << nb << std::endl;
+        return data;
+    }
+    data.blocks.resize(nb);
+    for (int k = 0; k < nb; ++k) {
+        CoordNetBlock& B = data.blocks[k];
+        f.read(reinterpret_cast<char*>(&B.in_features),  sizeof(int));
+        f.read(reinterpret_cast<char*>(&B.out_features), sizeof(int));
+        f.read(reinterpret_cast<char*>(&B.has_transform), sizeof(int));
+        if (!f) { std::cerr << "CoordNet truncated at block " << k << std::endl; return data; }
+        if (!read_cn_linear(f, B.net0) || !read_cn_linear(f, B.net1)) {
+            std::cerr << "CoordNet block " << k << " linear read failed" << std::endl; return data;
+        }
+        if (B.has_transform && !read_cn_linear(f, B.transform)) {
+            std::cerr << "CoordNet block " << k << " transform read failed" << std::endl; return data;
+        }
+        if (B.out_features > neural::CoordNetModelDevice::MAX_WIDTH) {
+            std::cerr << "CoordNet block " << k << " width " << B.out_features
+                      << " exceeds MAX_WIDTH" << std::endl; return data;
+        }
+    }
+    data.ok = true;
+    return data;
+}
+
+static float* upload_floats(const std::vector<float>& v) {
+    float* d = nullptr;
+    cudaMalloc(&d, v.size() * sizeof(float));
+    cudaMemcpy(d, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice);
+    return d;
+}
+
+} // anonymous namespace
+
+static neural::CoordNetModelDevice* load_coordnet_weights_to_gpu(const CoordNetHostData& host,
+                                                                 float4 input_min,
+                                                                 float4 input_max) {
+    neural::CoordNetModelDevice h{};
+    h.omega_0 = host.header.omega_0;
+    h.u_min   = host.header.u_min;
+    h.u_max   = host.header.u_max;
+    h.nframes = host.header.T;
+    h.nslices = host.header.Z;
+    h.nrows   = host.header.Y;
+    h.ncols   = host.header.X;
+    compute_affine(input_min, input_max, h.input_scale, h.input_offset);
+
+    h.num_blocks = (int)host.blocks.size();
+    for (int k = 0; k < h.num_blocks; ++k) {
+        const CoordNetBlock& B = host.blocks[k];
+        h.blk_in[k]   = B.in_features;
+        h.blk_out[k]  = B.out_features;
+        h.blk_flag[k] = B.has_transform;
+        h.w0[k] = upload_floats(B.net0.weight);
+        h.b0[k] = upload_floats(B.net0.bias);
+        h.w1[k] = upload_floats(B.net1.weight);
+        h.b1[k] = upload_floats(B.net1.bias);
+        if (B.has_transform) {
+            h.wt[k] = upload_floats(B.transform.weight);
+            h.bt[k] = upload_floats(B.transform.bias);
+        } else {
+            h.wt[k] = nullptr;
+            h.bt[k] = nullptr;
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        std::cerr << "Failed to upload CoordNet weights to GPU" << std::endl;
+        return nullptr;
+    }
+    neural::CoordNetModelDevice* d_model = nullptr;
+    cudaMalloc(&d_model, sizeof(neural::CoordNetModelDevice));
+    cudaMemcpy(d_model, &h, sizeof(neural::CoordNetModelDevice), cudaMemcpyHostToDevice);
+    return d_model;
+}
+
+static __half* upload_halfs(const std::vector<float>& v) {
+    std::vector<__half> hh(v.size());
+    for (size_t i = 0; i < v.size(); ++i) hh[i] = __float2half_rn(v[i]);
+    __half* d = nullptr;
+    cudaMalloc(&d, hh.size() * sizeof(__half));
+    cudaMemcpy(d, hh.data(), hh.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    return d;
+}
+
+// Build the tensor-core batched CoordNet model: fp32 weights for every block
+// (scalar front/back + per-sample fallback) plus fp16 mirrors for the WMMA-
+// eligible blocks (both in & out multiples of 16).
+static neural::CoordNetModelDeviceBatched* load_coordnet_batched_weights_to_gpu(
+    const CoordNetHostData& host, float4 input_min, float4 input_max) {
+    neural::CoordNetModelDeviceBatched h{};
+    h.omega_0 = host.header.omega_0;
+    h.u_min   = host.header.u_min;
+    h.u_max   = host.header.u_max;
+    h.nframes = host.header.T;
+    h.nslices = host.header.Z;
+    h.nrows   = host.header.Y;
+    h.ncols   = host.header.X;
+    compute_affine(input_min, input_max, h.input_scale, h.input_offset);
+
+    h.num_blocks = (int)host.blocks.size();
+    for (int k = 0; k < h.num_blocks; ++k) {
+        const CoordNetBlock& B = host.blocks[k];
+        h.blk_in[k]   = B.in_features;
+        h.blk_out[k]  = B.out_features;
+        h.blk_flag[k] = B.has_transform;
+        h.w0[k] = upload_floats(B.net0.weight); h.b0[k] = upload_floats(B.net0.bias);
+        h.w1[k] = upload_floats(B.net1.weight); h.b1[k] = upload_floats(B.net1.bias);
+        if (B.has_transform) {
+            h.wt[k] = upload_floats(B.transform.weight); h.bt[k] = upload_floats(B.transform.bias);
+        } else { h.wt[k] = nullptr; h.bt[k] = nullptr; }
+
+        // WMMA-eligible iff both dims are multiples of 16 (so net0/net1/transform
+        // all tile cleanly).  Upload fp16 mirrors for those blocks only.
+        const bool wmma = (B.in_features % 16 == 0) && (B.out_features % 16 == 0);
+        h.blk_wmma[k] = wmma ? 1 : 0;
+        h.w0_h[k] = wmma ? upload_halfs(B.net0.weight) : nullptr;
+        h.w1_h[k] = wmma ? upload_halfs(B.net1.weight) : nullptr;
+        h.wt_h[k] = (wmma && B.has_transform) ? upload_halfs(B.transform.weight) : nullptr;
+    }
+    if (cudaGetLastError() != cudaSuccess) {
+        std::cerr << "Failed to upload CoordNet batched weights to GPU" << std::endl;
+        return nullptr;
+    }
+    neural::CoordNetModelDeviceBatched* d_model = nullptr;
+    cudaMalloc(&d_model, sizeof(neural::CoordNetModelDeviceBatched));
+    cudaMemcpy(d_model, &h, sizeof(neural::CoordNetModelDeviceBatched), cudaMemcpyHostToDevice);
+    return d_model;
+}
+
+CoordNetModel::~CoordNetModel() {
+    // GPU memory released on process exit; mirrors FCNN/SIREN behaviour.
+}
+
+void CoordNetModel::setInputDomain(float4 min_xyzt, float4 max_xyzt) {
+    input_min_ = min_xyzt;
+    input_max_ = max_xyzt;
+    if (isReady() && device_model_) {
+        float4 scale, offset;
+        compute_affine(input_min_, input_max_, scale, offset);
+        auto* dev = static_cast<neural::CoordNetModelDevice*>(device_model_);
+        cudaMemcpy(&dev->input_scale,  &scale,  sizeof(float4), cudaMemcpyHostToDevice);
+        cudaMemcpy(&dev->input_offset, &offset, sizeof(float4), cudaMemcpyHostToDevice);
+        if (device_model_batched_) {
+            auto* devb = static_cast<neural::CoordNetModelDeviceBatched*>(device_model_batched_);
+            cudaMemcpy(&devb->input_scale,  &scale,  sizeof(float4), cudaMemcpyHostToDevice);
+            cudaMemcpy(&devb->input_offset, &offset, sizeof(float4), cudaMemcpyHostToDevice);
+        }
+    }
+}
+
+bool CoordNetModel::initialize() {
+    if (isReady()) return true;
+
+    std::string weights_path = resolve_weights_path(model_path_);
+    if (weights_path != model_path_)
+        std::cout << "Resolved checkpoint path to CoordNet weights binary: " << weights_path << std::endl;
+
+    CoordNetHostData host = read_coordnet_binary(weights_path);
+    if (!host.ok) return false;
+
+    std::cout << "Loaded CoordNet binary: init_features=" << host.header.init_features
+              << " num_res=" << host.header.num_res
+              << " num_blocks=" << host.header.num_blocks
+              << " omega_0=" << host.header.omega_0
+              << " u=[" << host.header.u_min << ", " << host.header.u_max << "]"
+              << " shape=(T=" << host.header.T << ", Z=" << host.header.Z
+              << ", Y=" << host.header.Y << ", X=" << host.header.X << ")" << std::endl;
+    std::cout << "CoordNet input domain: "
+              << "x[" << input_min_.x << ", " << input_max_.x << "]  "
+              << "y[" << input_min_.y << ", " << input_max_.y << "]  "
+              << "z[" << input_min_.z << ", " << input_max_.z << "]  "
+              << "t[" << input_min_.w << ", " << input_max_.w << "]" << std::endl;
+
+    device_model_ = load_coordnet_weights_to_gpu(host, input_min_, input_max_);
+    if (!device_model_) return false;
+
+    // Tensor-core batched model (WMMA on the multiple-of-16 ResBlocks). Optional:
+    // if it fails the scalar path still renders, just slower.
+    device_model_batched_ = load_coordnet_batched_weights_to_gpu(host, input_min_, input_max_);
+    if (!device_model_batched_)
+        std::cerr << "Warning: CoordNet batched (tensor-core) model upload failed, scalar path only" << std::endl;
+
+    std::cout << "CoordNet model weights uploaded to GPU successfully." << std::endl;
+    return true;
+}
+
+__global__ static void coordnet_eval_single_kernel(neural::CoordNetModelDevice* m, float4 c, float* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = m->evaluate(c);
+}
+__global__ static void coordnet_eval_batch_kernel(neural::CoordNetModelDevice* m, const float4* c, float* o, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = m->evaluate(c[i]);
+}
+
+float CoordNetModel::evaluate(float4 coords) const {
+    if (!device_model_) return 0.0f;
+    float* d_out;
+    cudaMalloc(&d_out, sizeof(float));
+    coordnet_eval_single_kernel<<<1, 1>>>(static_cast<neural::CoordNetModelDevice*>(device_model_), coords, d_out);
+    cudaDeviceSynchronize();
+    float result;
+    cudaMemcpy(&result, d_out, sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_out);
+    return result;
+}
+
+float* CoordNetModel::evaluate(const float4* d_coordinates, size_t count) const {
+    if (!device_model_ || count == 0) return nullptr;
+    float* d_out;
+    cudaMalloc(&d_out, count * sizeof(float));
+    const int block_size = 256;
+    const int num_blocks = (int)((count + block_size - 1) / block_size);
+    coordnet_eval_batch_kernel<<<num_blocks, block_size>>>(
+        static_cast<neural::CoordNetModelDevice*>(device_model_), d_coordinates, d_out, (int)count);
     cudaDeviceSynchronize();
     return d_out;
 }

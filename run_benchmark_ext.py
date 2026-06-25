@@ -80,6 +80,14 @@ DATASETS = {
         "tf": "../assets/tfs/tangaroa.tf",
         "obj": "D:/Data/obj/taga.obj",
     },
+    "vorts": {
+        "inr": "D:/Data/INR/vorts/coordnet/coordnet_best.pth",
+        "dt": "0.081000",
+        "camera": "-1.161209 -1.317510 1.581413 0.000000 0.000000 0.000000 -0.368677 0.829205 0.420114 60.000000",
+        "t": "-0.047400",
+        "light": "1.924620 -3.544701 2.852110 1.000000",
+        "tf": "../assets/tfs/vortex.tf",
+    },
 }
 
 COMMON = {

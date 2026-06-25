@@ -2,6 +2,7 @@
 #include "inr/inr.h"
 #include "inr/fcnn_model.cuh"
 #include "inr/siren_model.cuh"
+#include "inr/coordnet_model.cuh"
 #include "wavefront/wavefront_tracking_api.h"
 #include "launch/standard_launch.h"
 #include "launch/wavefront_launch.h"
@@ -114,6 +115,16 @@ template class MultiWavefrontTrackerPipeline<neural::SIRENModelDevice>;
 template class RTWavefrontTrackerPipeline<neural::SIRENModelDevice>;
 #endif
 
+// Explicit template instantiations for CoordNet model (scalar-only tag).
+template class RayMarchPipeline<neural::CoordNetModelDevice>;
+template class DeltaTrackingPipeline<neural::CoordNetModelDevice>;
+template class MajorantVisPipeline<neural::CoordNetModelDevice>;
+template class WavefrontTrackerPipeline<neural::CoordNetModelDevice>;
+template class MultiWavefrontTrackerPipeline<neural::CoordNetModelDevice>;
+#ifdef ENABLE_OPTIX
+template class RTWavefrontTrackerPipeline<neural::CoordNetModelDevice>;
+#endif
+
 } // namespace renderer
 
 //=============================================================================
@@ -134,6 +145,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::RayMarchPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::RayMarchPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::RayMarchPipeline<neural::CoordNetModelDevice>>();
             break;
 
         case RenderStrategy::DELTA_TRACKER:
@@ -141,6 +154,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::DeltaTrackingPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::DeltaTrackingPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::DeltaTrackingPipeline<neural::CoordNetModelDevice>>();
             break;
 
         case RenderStrategy::MAJORANT_VISUALIZER:
@@ -148,6 +163,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::MajorantVisPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::MajorantVisPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::MajorantVisPipeline<neural::CoordNetModelDevice>>();
             break;
 
         case RenderStrategy::WAVEFRONT_TRACKER:
@@ -155,6 +172,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::WavefrontTrackerPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::WavefrontTrackerPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::WavefrontTrackerPipeline<neural::CoordNetModelDevice>>();
             break;
 
         case RenderStrategy::MULTI_WAVEFRONT_TRACKER:
@@ -162,6 +181,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::MultiWavefrontTrackerPipeline<neural::CoordNetModelDevice>>();
             break;
 
 #ifdef ENABLE_OPTIX
@@ -170,6 +191,8 @@ std::unique_ptr<renderer::pipeline::RenderPipelineBase> createRenderPipeline(
                 return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::FCNNModelDevice>>();
             if (modelType == INR::ModelType::SIREN)
                 return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::SIRENModelDevice>>();
+            if (modelType == INR::ModelType::COORDNET)
+                return std::make_unique<renderer::RTWavefrontTrackerPipeline<neural::CoordNetModelDevice>>();
             break;
 #endif
     }

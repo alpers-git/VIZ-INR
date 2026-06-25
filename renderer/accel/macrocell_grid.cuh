@@ -205,7 +205,8 @@ struct MacrocellGrid {
      */
     __host__ void computeGridForTime(float2* output, float* evOutput, void* model,
                                       bool useBatchedModel, float time = 0.0f,
-                                      bool isSirenModel = false);
+                                      bool isSirenModel = false,
+                                      bool isCoordNetModel = false);
 
     /**
      * @brief Compute all grids based on configuration
@@ -217,7 +218,8 @@ struct MacrocellGrid {
      * @param useBatchedModel True when model points to FCNNModelDeviceBatched
      * @param isSirenModel    True when model is a SIREN model (FCNN otherwise)
      */
-    __host__ void computeGrids(void* model, bool useBatchedModel, bool isSirenModel = false);
+    __host__ void computeGrids(void* model, bool useBatchedModel, bool isSirenModel = false,
+                               bool isCoordNetModel = false);
     
     /**
      * @brief Reset current grid to interpolated state at given time

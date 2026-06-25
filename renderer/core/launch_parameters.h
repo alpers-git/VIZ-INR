@@ -13,13 +13,17 @@ namespace neural {
     struct FCNNModelDeviceBatched;
     struct SIRENModelDevice;
     struct SIRENModelDeviceBatched;
+    struct CoordNetModelDevice;
+    struct CoordNetModelDeviceBatched;
 
     // INR Model type enum for runtime dispatch
     enum class INRModelType : int {
         FCNN_SCALAR  = 0,   // Per-sample FCNN evaluation (default)
         FCNN_BATCHED = 1,   // Tensor-core batched FCNN evaluation
         SIREN_SCALAR  = 2,  // Per-sample SIREN evaluation
-        SIREN_BATCHED = 3   // Tensor-core batched SIREN evaluation
+        SIREN_BATCHED = 3,  // Tensor-core batched SIREN evaluation
+        COORDNET_SCALAR = 4, // Per-sample CoordNet evaluation
+        COORDNET_BATCHED = 5 // Tensor-core batched CoordNet (WMMA on 16-mult layers)
     };
 }
 

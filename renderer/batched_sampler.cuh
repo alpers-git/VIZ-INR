@@ -7,6 +7,8 @@
 #include "inr/fcnn_model_tc.cuh"
 #include "inr/siren_model.cuh"
 #include "inr/siren_model_tc.cuh"
+#include "inr/coordnet_model.cuh"
+#include "inr/coordnet_model_tc.cuh"
 
 /**
  * @file batched_sampler.cuh
@@ -113,9 +115,19 @@ struct BatchEvalWorkspace {
     float4 miss_coords[TC_BATCH_SIZE];
     float miss_values[TC_BATCH_SIZE];
     int miss_indices[TC_BATCH_SIZE];  // Original lane index of each miss
-    
+
     // TC shared memory (reused from fcnn_model_tc.cuh)
     TCSharedMemory tc_smem;
+};
+
+// CoordNet variant: same miss-compaction header but a larger TC workspace
+// (CoordNetTCSharedMemory ~34 KB vs TCSharedMemory ~22 KB).  Launch sites that
+// dispatch CoordNet on tensor cores must size dynamic shared memory to this.
+struct CoordNetBatchEvalWorkspace {
+    float4 miss_coords[TC_BATCH_SIZE];
+    float miss_values[TC_BATCH_SIZE];
+    int miss_indices[TC_BATCH_SIZE];
+    CoordNetTCSharedMemory tc_smem;
 };
 
 // ============================================================================
@@ -422,6 +434,30 @@ __device__ __noinline__ static float do_evaluate_scalar_siren(
     return model->evaluate(coord);
 }
 
+// --- CoordNet parallels (scalar + WMMA batched) ---------------------------
+__device__ __noinline__ static float do_evaluate_scalar_coordnet(
+    const CoordNetModelDevice* __restrict__ model,
+    float4 coord)
+{
+    return model->evaluate(coord);
+}
+
+__device__ __noinline__ static void do_evaluate_batch_coordnet(
+    const CoordNetModelDeviceBatched* __restrict__ model,
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    CoordNetTCSharedMemory& tc_smem,
+    int batch_size,
+    int lane)
+{
+    // evaluate_batch's CRTP signature takes TCSharedMemory&; the backing storage
+    // is actually CoordNetTCSharedMemory (larger), and evaluate_batch_impl
+    // reinterprets it back, so this cast is the inverse and safe.
+    model->evaluate_batch(coords, values,
+                          reinterpret_cast<TCSharedMemory&>(tc_smem),
+                          batch_size, lane);
+}
+
 // ============================================================================
 // BATCHED SAMPLE FUNCTION (Warp-Cooperative)
 // ============================================================================
@@ -671,6 +707,97 @@ __device__ void sample_batch_scalar_siren(
     }
 }
 
+// CoordNet WMMA warp sampler (parallel to sample_batch_warp_siren; the only
+// differences are the model type, the larger workspace, and the do_evaluate
+// dispatch).
+template<typename CacheTagType>
+__device__ void sample_batch_warp_coordnet(
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    int batch_size,
+    const CoordNetModelDeviceBatched* __restrict__ model,
+    void* cache_ptr,
+    CoordNetBatchEvalWorkspace& workspace,
+    int lane,
+    unsigned int seed)
+{
+    float cached_value = 0.0f;
+    bool has_sample = (lane < batch_size);
+    bool cache_hit = false;
+    float4 my_coord;
+
+    if (has_sample) {
+        my_coord = coords[lane];
+        unsigned int lane_seed = seed ^ (lane * 0x9E3779B9u);
+        cache_hit = cache_lookup(CacheTagType{}, my_coord, cached_value, cache_ptr, lane_seed);
+    }
+
+    unsigned int active_mask = __ballot_sync(0xFFFFFFFF, has_sample);
+    unsigned int hit_mask    = __ballot_sync(0xFFFFFFFF, cache_hit);
+    unsigned int miss_mask   = active_mask & (~hit_mask);
+    int num_misses = popc_warp(miss_mask);
+
+    if (num_misses == 0) {
+        if (has_sample) values[lane] = cached_value;
+        return;
+    }
+
+    int compact_idx;
+    int total_misses = compact_misses(miss_mask, lane, compact_idx);
+
+    bool is_miss = has_sample && !cache_hit;
+    if (is_miss) {
+        workspace.miss_coords[compact_idx]  = my_coord;
+        workspace.miss_indices[compact_idx] = lane;
+    }
+    __syncwarp();
+
+    do_evaluate_batch_coordnet(
+        model,
+        workspace.miss_coords,
+        workspace.miss_values,
+        workspace.tc_smem,
+        total_misses,
+        lane);
+
+    __syncwarp();
+
+    if (has_sample && cache_hit) values[lane] = cached_value;
+    if (is_miss) {
+        float evaluated = workspace.miss_values[compact_idx];
+        values[lane] = evaluated;
+        cache_update(CacheTagType{}, my_coord, evaluated, cache_ptr);
+    }
+    __syncwarp();
+}
+
+// CoordNet scalar batch sampler (parallel to the SIREN/FCNN scalar versions).
+template<typename CacheTagType>
+__device__ void sample_batch_scalar_coordnet(
+    const float4* __restrict__ coords,
+    float* __restrict__ values,
+    int batch_size,
+    const CoordNetModelDevice* __restrict__ model,
+    void* cache_ptr,
+    int lane,
+    unsigned int seed)
+{
+    bool has_sample = (lane < batch_size);
+    if (has_sample) {
+        float4 coord = coords[lane];
+        float cached_value;
+        unsigned int lane_seed = seed ^ (lane * 0x9E3779B9u);
+        bool cache_hit = cache_lookup(CacheTagType{}, coord, cached_value, cache_ptr, lane_seed);
+        if (cache_hit) {
+            values[lane] = cached_value;
+        } else {
+            float evaluated = do_evaluate_scalar_coordnet(model, coord);
+            values[lane] = evaluated;
+            cache_update(CacheTagType{}, coord, evaluated, cache_ptr);
+        }
+    }
+}
+
 // ============================================================================
 // UNIFIED BATCH EVALUATION KERNEL (single instantiation, runtime cache dispatch)
 // ============================================================================
@@ -740,8 +867,36 @@ void batched_inr_evaluate_kernel(
     const int model_type = launchParams.inrModelType;
     const bool is_siren = (model_type == (int)INRModelType::SIREN_BATCHED
                         || model_type == (int)INRModelType::SIREN_SCALAR);
+    const bool is_coordnet = (model_type == (int)INRModelType::COORDNET_SCALAR
+                           || model_type == (int)INRModelType::COORDNET_BATCHED);
 
-    if (use_tc && !is_siren) {
+    if (is_coordnet && use_tc) {
+        // CoordNet on tensor cores (WMMA on the 16-multiple ResBlocks).
+        CoordNetBatchEvalWorkspace* workspace =
+            reinterpret_cast<CoordNetBatchEvalWorkspace*>(shared_mem) + warp_id;
+        const CoordNetModelDeviceBatched* model =
+            reinterpret_cast<const CoordNetModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
+    } else if (is_coordnet) {
+        // CoordNet scalar fallback (no batched model loaded).
+        const CoordNetModelDevice* model =
+            reinterpret_cast<const CoordNetModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
+    } else if (use_tc && !is_siren) {
         // Tensor core path with batched evaluation (FCNN)
         BatchEvalWorkspace* workspace = reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
         const FCNNModelDeviceBatched* model =
@@ -817,7 +972,8 @@ __host__ inline void launch_batched_inr_evaluate(
     float* sample_values,
     int sample_count,
     int cache_strategy,
-    bool use_tensor_cores)
+    bool use_tensor_cores,
+    bool is_coordnet = false)
 {
     if (sample_count <= 0) return;
 
@@ -837,21 +993,22 @@ __host__ inline void launch_batched_inr_evaluate(
     // Shared memory: allocate per-warp workspace only when TC path is active.
     // Scalar path uses 0 shared memory; avoids over-reservation that would
     // reduce occupancy on non-TC launches.
+    // CoordNet's TC workspace is larger (CoordNetTCSharedMemory ~34 KB/warp).
     size_t shared_mem_size = use_tensor_cores
-        ? WARPS_PER_BLOCK * sizeof(BatchEvalWorkspace)
+        ? WARPS_PER_BLOCK * (is_coordnet ? sizeof(CoordNetBatchEvalWorkspace)
+                                         : sizeof(BatchEvalWorkspace))
         : 0u;
 
-    // On SM 8.0+, blocks using >48 KB dynamic shared memory require an
-    // explicit opt-in.  ~45 KB is close to the 48 KB default, so we
-    // unconditionally raise the limit to avoid silent launch failures.
-    // This is a no-op on boards where the limit is already sufficient.
-    static bool smem_configured = false;
-    if (!smem_configured && shared_mem_size > 0) {
+    // On SM 8.0+, blocks using >48 KB dynamic shared memory require an explicit
+    // opt-in.  Raise the per-kernel max on demand (grows if a larger model type
+    // is launched later in the process).
+    static size_t configured_smem = 0;
+    if (shared_mem_size > configured_smem) {
         cudaFuncSetAttribute(
             batched_inr_evaluate_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(shared_mem_size));
-        smem_configured = true;
+        configured_smem = shared_mem_size;
     }
 
     batched_inr_evaluate_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(

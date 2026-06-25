@@ -1011,7 +1011,8 @@ struct Renderer::Impl {
             printf("[Mem probe] ensureFramebuffers exit:         %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
     }
 
-    void initializeMacrocellGrid(void* d_model, bool useBatchedModel, bool isSirenModel = false) {
+    void initializeMacrocellGrid(void* d_model, bool useBatchedModel, bool isSirenModel = false,
+                                 bool isCoordNetModel = false) {
         {   size_t f=0,t=0; cudaMemGetInfo(&f,&t);
             printf("[Mem probe] before macrocellGrid init:       %.1f MiB\n",(t-f)/(1024.f*1024.f)); }
         // Get bounds from device
@@ -1037,7 +1038,7 @@ struct Renderer::Impl {
 
         // Compute grids (temporal or single based on numTemporalGrids)
         renderer::launch::macrocell::launch_compute_macrocells(
-            launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f, isSirenModel);
+            launchParams.macrocellGrid, d_model, useBatchedModel, 0.0f, isSirenModel, isCoordNetModel);
 
         lastTimeStep = temporalRange.x;
 
@@ -2499,11 +2500,15 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
     // The wavefront kernels use this to pick the right __noinline__ wrapper
     // and reinterpret the inrModel / inrModelBatched pointer accordingly.
     {
-        const bool is_siren = (pimpl_->inrModel->getModelType() == INR::ModelType::SIREN);
-        if (is_siren) {
+        const INR::ModelType mt = pimpl_->inrModel->getModelType();
+        if (mt == INR::ModelType::SIREN) {
             pimpl_->launchParams.inrModelType = (d_model_batched != nullptr)
                 ? (int)neural::INRModelType::SIREN_BATCHED
                 : (int)neural::INRModelType::SIREN_SCALAR;
+        } else if (mt == INR::ModelType::COORDNET) {
+            pimpl_->launchParams.inrModelType = (d_model_batched != nullptr)
+                ? (int)neural::INRModelType::COORDNET_BATCHED
+                : (int)neural::INRModelType::COORDNET_SCALAR;
         } else {
             pimpl_->launchParams.inrModelType = (d_model_batched != nullptr)
                 ? (int)neural::INRModelType::FCNN_BATCHED
@@ -2517,12 +2522,17 @@ void Renderer::setINRModel(std::unique_ptr<INR::INRModelBase> model) {
     }
     
     // Prefer the batched/tensor-core model for macrocell construction when available.
-    void* d_model_for_macrocell = d_model_batched ? d_model_batched : d_model;
-    bool use_batched_macrocell_model = (d_model_batched != nullptr);
     bool is_siren_macrocell_model    = (pimpl_->inrModel->getModelType() == INR::ModelType::SIREN);
+    bool is_coordnet_macrocell_model = (pimpl_->inrModel->getModelType() == INR::ModelType::COORDNET);
+    // CoordNet's batched model needs a larger shared-memory workspace than the
+    // macrocell kernel provisions, so build the (one-shot) macrocell grid with
+    // the scalar CoordNet model instead.  Per-frame rendering still uses the TC path.
+    void* d_model_for_macrocell = (d_model_batched && !is_coordnet_macrocell_model) ? d_model_batched : d_model;
+    bool use_batched_macrocell_model = (d_model_batched != nullptr) && !is_coordnet_macrocell_model;
 
     // Initialize macrocell grid with the loaded model
-    pimpl_->initializeMacrocellGrid(d_model_for_macrocell, use_batched_macrocell_model, is_siren_macrocell_model);
+    pimpl_->initializeMacrocellGrid(d_model_for_macrocell, use_batched_macrocell_model,
+                                    is_siren_macrocell_model, is_coordnet_macrocell_model);
 }
 
 void Renderer::loadINRModel(const std::string& weightsPath) {

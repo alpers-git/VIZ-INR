@@ -91,8 +91,34 @@ void batched_inr_eval_fused_kernel(
     const int model_type = launchParams.inrModelType;
     const bool is_siren = (model_type == (int)neural::INRModelType::SIREN_BATCHED
                         || model_type == (int)neural::INRModelType::SIREN_SCALAR);
+    const bool is_coordnet = (model_type == (int)neural::INRModelType::COORDNET_SCALAR
+                           || model_type == (int)neural::INRModelType::COORDNET_BATCHED);
 
-    if (use_tc && !is_siren) {
+    if (is_coordnet && use_tc) {
+        CoordNetBatchEvalWorkspace* workspace =
+            reinterpret_cast<CoordNetBatchEvalWorkspace*>(shared_mem) + warp_id;
+        const CoordNetModelDeviceBatched* model =
+            reinterpret_cast<const CoordNetModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
+    } else if (is_coordnet) {
+        const CoordNetModelDevice* model =
+            reinterpret_cast<const CoordNetModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
+    } else if (use_tc && !is_siren) {
         BatchEvalWorkspace* workspace =
             reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
         const FCNNModelDeviceBatched* model =
@@ -166,8 +192,10 @@ void renderer::launch::wavefront::launch_wavefront_inr_evaluate(
     if (sample_count <= 0) return;
 
     // Determine if tensor cores should be used based on model type
+    const bool is_coordnet = (modelType == static_cast<int>(neural::INRModelType::COORDNET_BATCHED));
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED))
-               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED));
+               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED))
+               || is_coordnet;
 
 #if 0  // DISABLED: sample-level Morton sort ---------------------------------------------------------------------------------- measuring overhead vs benefit
     // Sort samples by 3D Morton code so consecutive TC batches of 16 are spatially
@@ -194,16 +222,17 @@ void renderer::launch::wavefront::launch_wavefront_inr_evaluate(
     int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
 
     size_t shared_mem_size = use_tc
-        ? WARPS_PER_BLOCK * sizeof(batched_sampler::BatchEvalWorkspace)
+        ? WARPS_PER_BLOCK * (is_coordnet ? sizeof(batched_sampler::CoordNetBatchEvalWorkspace)
+                                         : sizeof(batched_sampler::BatchEvalWorkspace))
         : 0u;
 
-    static bool smem_configured_fused = false;
-    if (!smem_configured_fused && shared_mem_size > 0) {
+    static size_t configured_smem_fused = 0;
+    if (shared_mem_size > configured_smem_fused) {
         cudaFuncSetAttribute(
             batched_inr_eval_fused_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(shared_mem_size));
-        smem_configured_fused = true;
+        configured_smem_fused = shared_mem_size;
     }
 
     batched_inr_eval_fused_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
@@ -221,13 +250,15 @@ void renderer::launch::wavefront::launch_multiwave_inr_evaluate(
     if (sample_count <= 0) return;
 
     // Determine if tensor cores should be used based on model type
+    const bool is_coordnet = (modelType == static_cast<int>(neural::INRModelType::COORDNET_BATCHED));
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED))
-               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED));
+               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED))
+               || is_coordnet;
 
     // Direct dispatch ---------------------------------------------------------------------------------- all pointers read from launchParams constant memory
     batched_sampler::launch_batched_inr_evaluate(
         sample_coords, sample_values, sample_count,
-        cacheStrategy, use_tc
+        cacheStrategy, use_tc, is_coordnet
     );
 }
 
@@ -280,8 +311,34 @@ void batched_inr_eval_fused_rt_kernel(
     const int model_type = launchParams.inrModelType;
     const bool is_siren = (model_type == (int)neural::INRModelType::SIREN_BATCHED
                         || model_type == (int)neural::INRModelType::SIREN_SCALAR);
+    const bool is_coordnet = (model_type == (int)neural::INRModelType::COORDNET_SCALAR
+                           || model_type == (int)neural::INRModelType::COORDNET_BATCHED);
 
-    if (use_tc && !is_siren) {
+    if (is_coordnet && use_tc) {
+        CoordNetBatchEvalWorkspace* workspace =
+            reinterpret_cast<CoordNetBatchEvalWorkspace*>(shared_mem) + warp_id;
+        const CoordNetModelDeviceBatched* model =
+            reinterpret_cast<const CoordNetModelDeviceBatched*>(launchParams.inrModelBatched);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_warp_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 1:  sample_batch_warp_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 2:  sample_batch_warp_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            case 3:  sample_batch_warp_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+            default: sample_batch_warp_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, *workspace, lane, warp_seed); break;
+        }
+    } else if (is_coordnet) {
+        const CoordNetModelDevice* model =
+            reinterpret_cast<const CoordNetModelDevice*>(launchParams.inrModel);
+
+        switch (cache_strategy) {
+            case 0:  sample_batch_scalar_coordnet<NoCacheTag>          (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 1:  sample_batch_scalar_coordnet<LazyCacheTag>        (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 2:  sample_batch_scalar_coordnet<TSSCacheTag>         (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            case 3:  sample_batch_scalar_coordnet<AccumulationCacheTag>(batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+            default: sample_batch_scalar_coordnet<ReservoirCacheTag>   (batch_coords, batch_values, batch_size, model, cache_ptr, lane, warp_seed); break;
+        }
+    } else if (use_tc && !is_siren) {
         BatchEvalWorkspace* workspace =
             reinterpret_cast<BatchEvalWorkspace*>(shared_mem) + warp_id;
         const FCNNModelDeviceBatched* model =
@@ -349,8 +406,10 @@ void renderer::launch::wavefront::launch_rt_inr_evaluate(
 {
     if (sample_count <= 0) return;
 
+    const bool is_coordnet = (modelType == static_cast<int>(neural::INRModelType::COORDNET_BATCHED));
     bool use_tc = (modelType == static_cast<int>(neural::INRModelType::FCNN_BATCHED))
-               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED));
+               || (modelType == static_cast<int>(neural::INRModelType::SIREN_BATCHED))
+               || is_coordnet;
 
     float4* eval_coords      = sample_coords;
     int*    eval_ray_indices  = sample_ray_indices;
@@ -362,16 +421,17 @@ void renderer::launch::wavefront::launch_rt_inr_evaluate(
     int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
 
     size_t shared_mem_size = use_tc
-        ? WARPS_PER_BLOCK * sizeof(batched_sampler::BatchEvalWorkspace)
+        ? WARPS_PER_BLOCK * (is_coordnet ? sizeof(batched_sampler::CoordNetBatchEvalWorkspace)
+                                         : sizeof(batched_sampler::BatchEvalWorkspace))
         : 0u;
 
-    static bool smem_configured_rt = false;
-    if (!smem_configured_rt && shared_mem_size > 0) {
+    static size_t configured_smem_rt = 0;
+    if (shared_mem_size > configured_smem_rt) {
         cudaFuncSetAttribute(
             batched_inr_eval_fused_rt_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(shared_mem_size));
-        smem_configured_rt = true;
+        configured_smem_rt = shared_mem_size;
     }
 
     batched_inr_eval_fused_rt_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(

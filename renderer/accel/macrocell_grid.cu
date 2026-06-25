@@ -10,6 +10,7 @@
 #include "inr/fcnn_model_tc.cuh"
 #include "inr/siren_model.cuh"
 #include "inr/siren_model_tc.cuh"
+#include "inr/coordnet_model.cuh"
 
 // ─── Macrocell Construction Mode ─────────────────────────────────────
 // MACROCELL_CONSTRUCTION_MODE selects the min/max builder strategy:
@@ -915,7 +916,8 @@ void MacrocellGrid::allocate(uint3 gridDims, const AABox<float3>& worldBounds,
  * @brief Compute a single grid slice at the specified time
  */
 void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* model,
-                                       bool useBatchedModel, float time, bool isSirenModel) {
+                                       bool useBatchedModel, float time, bool isSirenModel,
+                                       bool isCoordNetModel) {
     if (!output || !model) {
         printf("ERROR: Output buffer or model is null\n");
         return;
@@ -961,7 +963,12 @@ void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* 
             );
         }
     } else {
-        if (isSirenModel) {
+        if (isCoordNetModel) {
+            computeMacrocellGridKernel<<<grid_size, block_size>>>(
+                output, meanOutput, dims, bounds, cellSize,
+                reinterpret_cast<neural::CoordNetModelDevice*>(model), time
+            );
+        } else if (isSirenModel) {
             computeMacrocellGridKernel<<<grid_size, block_size>>>(
                 output, meanOutput, dims, bounds, cellSize,
                 reinterpret_cast<neural::SIRENModelDevice*>(model), time
@@ -985,7 +992,8 @@ void MacrocellGrid::computeGridForTime(float2* output, float* meanOutput, void* 
 /**
  * @brief Compute all grids based on configuration
  */
-void MacrocellGrid::computeGrids(void* model, bool useBatchedModel, bool isSirenModel) {
+void MacrocellGrid::computeGrids(void* model, bool useBatchedModel, bool isSirenModel,
+                                 bool isCoordNetModel) {
     if (!d_minmax || !model) {
         printf("ERROR: Grid not allocated or model is null\n");
         return;
@@ -1009,7 +1017,7 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel, bool isSiren
 
             float2* d_slice = d_temporal_minmax + t * spatialCells;
 
-            computeGridForTime(d_slice, nullptr, model, useBatchedModel, timestamp, isSirenModel);
+            computeGridForTime(d_slice, nullptr, model, useBatchedModel, timestamp, isSirenModel, isCoordNetModel);
 
             printf("  Grid %u/%u at t=%.4f complete\n", t + 1, numTemporalGrids, timestamp);
         }
@@ -1066,7 +1074,7 @@ void MacrocellGrid::computeGrids(void* model, bool useBatchedModel, bool isSiren
         printf("  Construction mode: CONSERVATIVE (lattice + curvature padding, 27 samples/cell)\n");
 #endif
 
-        computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f, isSirenModel);
+        computeGridForTime(d_minmax, d_ev, model, useBatchedModel, 0.0f, isSirenModel, isCoordNetModel);
 
         printf("Macrocell grid computation complete!\n");
     }
@@ -1262,7 +1270,8 @@ void renderer::launch::macrocell::launch_compute_macrocells(
     void* d_model,
     bool use_batched_model,
     float time,
-    bool is_siren_model) {
+    bool is_siren_model,
+    bool is_coordnet_model) {
     if (!d_grid) return;
     (void)time;
 
@@ -1271,7 +1280,7 @@ void renderer::launch::macrocell::launch_compute_macrocells(
     CUDA_CHECK(cudaMemcpy(&h_grid, d_grid, sizeof(MacrocellGrid), cudaMemcpyDeviceToHost));
 
     // Compute grids (time parameter is used internally based on temporal config)
-    h_grid.computeGrids(d_model, use_batched_model, is_siren_model);
+    h_grid.computeGrids(d_model, use_batched_model, is_siren_model, is_coordnet_model);
 
     // Copy back to device
     CUDA_CHECK(cudaMemcpy(d_grid, &h_grid, sizeof(MacrocellGrid), cudaMemcpyHostToDevice));
