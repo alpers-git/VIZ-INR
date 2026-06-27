@@ -414,14 +414,18 @@ void renderer::launch::wavefront::launch_rt_inr_evaluate(
     float4* eval_coords      = sample_coords;
     int*    eval_ray_indices  = sample_ray_indices;
 
-    constexpr int WARPS_PER_BLOCK = 2;
-    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * batched_sampler::WARP_SIZE;
-    constexpr int SAMPLES_PER_BLOCK = WARPS_PER_BLOCK * batched_sampler::TC_BATCH_SIZE;
+    // CoordNet's per-warp workspace (~26 KB) is larger than FCNN/SIREN's (~22 KB).
+    // Using 1 warp/block for CoordNet lets 3 blocks stay resident per SM (3 warps)
+    // instead of 1 block / 2 warps at 2 warps/block — the dominant occupancy win
+    // for the CoordNet TC path, which is latency-bound on dependent matmuls.
+    const int warps_per_block = is_coordnet ? 1 : 2;
+    const int threads_per_block = warps_per_block * batched_sampler::WARP_SIZE;
+    const int samples_per_block = warps_per_block * batched_sampler::TC_BATCH_SIZE;
 
-    int num_blocks = (sample_count + SAMPLES_PER_BLOCK - 1) / SAMPLES_PER_BLOCK;
+    int num_blocks = (sample_count + samples_per_block - 1) / samples_per_block;
 
     size_t shared_mem_size = use_tc
-        ? WARPS_PER_BLOCK * (is_coordnet ? sizeof(batched_sampler::CoordNetBatchEvalWorkspace)
+        ? warps_per_block * (is_coordnet ? sizeof(batched_sampler::CoordNetBatchEvalWorkspace)
                                          : sizeof(batched_sampler::BatchEvalWorkspace))
         : 0u;
 
@@ -434,7 +438,7 @@ void renderer::launch::wavefront::launch_rt_inr_evaluate(
         configured_smem_rt = shared_mem_size;
     }
 
-    batched_inr_eval_fused_rt_kernel<<<num_blocks, THREADS_PER_BLOCK, shared_mem_size>>>(
+    batched_inr_eval_fused_rt_kernel<<<num_blocks, threads_per_block, shared_mem_size>>>(
         eval_coords, sample_values, eval_ray_indices, ray_states,
         sample_count, cacheStrategy & 0x7);
 }

@@ -288,6 +288,16 @@ struct WMMALinear {
      * @param batch_size Actual number of samples in batch (for boundary handling)
      * @param lane Lane ID within warp [0-31]
      */
+    //
+    // @tparam ColMajorInput  When true, smem_input is a plain padded col-major
+    //         buffer [batch][feature] with leading dim ACCUM_STRIDE (the same
+    //         layout store_matrix_sync produces), so element (k,n) lives at
+    //         smem_input[n*ACCUM_STRIDE + k].  This lets a producer's accumulator
+    //         output feed directly into the next matmul without re-tiling into the
+    //         B_TILE_STRIDE layout — used by CoordNet to drop a 12KB tiled buffer.
+    //         When false (default), smem_input is the tiled col-major layout
+    //         [NUM_K_TILES][WMMA_N][B_TILE_STRIDE] (FCNN / SIREN path, unchanged).
+    template<bool ColMajorInput = false>
     __device__ void forward_batch(
         const half* __restrict__ smem_input,
         half* __restrict__ smem_output,
@@ -338,9 +348,15 @@ struct WMMALinear {
                 
                 // Load WMMA fragments directly from pre-tiled shared memory
                 load_matrix_sync(frag_a, cur_wt, WMMA_K);
-                // Input is tiled col-major with padding: tile k at smem_input + k*(B_TILE_STRIDE*N)
-                // B_TILE_STRIDE=18 breaks the 4-way bank conflict of stride-16 loads.
-                load_matrix_sync(frag_b, smem_input + k_tile * (B_TILE_STRIDE * WMMA_N), B_TILE_STRIDE);
+                if constexpr (ColMajorInput) {
+                    // Plain padded col-major [batch][feature]: B(k,n) at n*ACCUM_STRIDE+k.
+                    // Tile k starts at column feature k_tile*WMMA_K; ldm = ACCUM_STRIDE.
+                    load_matrix_sync(frag_b, smem_input + k_tile * WMMA_K, ACCUM_STRIDE);
+                } else {
+                    // Input is tiled col-major with padding: tile k at smem_input + k*(B_TILE_STRIDE*N)
+                    // B_TILE_STRIDE breaks the 4-way bank conflict of stride-16 loads.
+                    load_matrix_sync(frag_b, smem_input + k_tile * (B_TILE_STRIDE * WMMA_N), B_TILE_STRIDE);
+                }
                 
                 // Issue async prefetch for tile k_tile + STAGES into freed buffer.
                 // (k_tile + STAGES) % STAGES == k_tile % STAGES, so we reuse the

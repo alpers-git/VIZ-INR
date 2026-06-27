@@ -86,11 +86,18 @@ __device__ void ray_march_impl(const Ray &ray, float dt, float2 range,
     float t = range.x;
     float4 accumulated_color = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     constexpr float EARLY_TERMINATION_ALPHA = 0.98f;
-    constexpr int MAX_STEPS = 50;
+    // Derive the step budget from the actual marching interval so fine-dt
+    // models (e.g. SIREN, dt ~ 0.003) still cross the whole volume instead of
+    // dying after a fixed 50 steps and dropping the far side of the volume.
+    // Capped to bound worst-case cost; early alpha termination usually stops
+    // well before the cap in dense regions.
+    constexpr int kMaxMarchSteps = 2048;
+    const int max_steps = max(1, min(kMaxMarchSteps,
+                                     (int)ceilf((range.y - range.x) / dt)));
     const float timeStep = launchParams.timeStep;
 
     int step_count = 0;
-    while (t < range.y && step_count < MAX_STEPS)
+    while (t < range.y && step_count < max_steps)
     {
         float3 sample_pos = ray.origin + t * ray.direction;
         float value = sampler.sample(make_float4(sample_pos.x, sample_pos.y, sample_pos.z, timeStep));
@@ -119,6 +126,12 @@ __device__ void ray_march(const Ray &ray, float dt, float2 range,
     unsigned int &seed, RayPayload &payload)
 {
     const INRModel* __restrict__ model = reinterpret_cast<INRModel*>(launchParams.inrModel);
+
+    // Stochastic sub-step entry offset: breaks up the fixed depth grid that
+    // otherwise produces ringing/banding on high-frequency INRs.  The TEA seed
+    // includes frameID, so the offset decorrelates per frame and temporal
+    // accumulation averages the resulting noise into a smooth result.
+    range.x += randf(seed) * dt;
 
     if constexpr (Cache == CacheStrategy::TSS) {
         TemporalCacheMem* d_cache = reinterpret_cast<TemporalCacheMem*>(launchParams.temporalCache);

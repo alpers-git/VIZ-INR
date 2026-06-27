@@ -36,25 +36,33 @@ namespace neural {
 
 using namespace wmma_impl;
 
-// Shared-memory workspace for one warp's CoordNet TC inference (~34 KB).
-// Only two tiled activation buffers are needed: `buffer_a` holds the residual
-// `cur`; `buffer_h0` holds the first SineLayer output and is then reused to
-// hold `h1` (so the transform-skip can reuse `accum`).  No third buffer.
+// Shared-memory workspace for one warp's CoordNet TC inference (~26.3 KB).
+// All three activation buffers share the padded col-major layout that
+// store_matrix_sync produces ([batch][feature], leading dim ACCUM_STRIDE), so
+// WMMALinear::forward_batch<ColMajorInput=true> reads them directly without a
+// re-tiling pass.  This shrinks each input buffer from 12 KB (tiled B_TILE_STRIDE)
+// to 8.25 KB, letting a 3rd block stay resident per SM (occupancy 2 -> 3 warps).
+//   buffer_a : residual `cur` (net0 input + skip)
+//   buffer_h0: first SineLayer output h0 (net1 input), then h1 for transform skip
+//   accum    : WMMA output
 struct CoordNetTCSharedMemory {
-    half buffer_a   [NUM_HIDDEN_TILES * WMMA_N * B_TILE_STRIDE];  // 12 KB (cur)
-    half buffer_h0  [NUM_HIDDEN_TILES * WMMA_N * B_TILE_STRIDE];  // 12 KB (h0 then h1)
-    half accum      [TC_BATCH_SIZE * ACCUM_STRIDE];               // ~8.25 KB (WMMA output)
-    half weight_tile[3 * WMMA_M * WMMA_K];                        // 1.5 KB (triple-buffered)
-    float outputs   [TC_BATCH_SIZE];                              // 64 B
+    half buffer_a   [TC_BATCH_SIZE * ACCUM_STRIDE];  // 8.25 KB (cur)
+    half buffer_h0  [TC_BATCH_SIZE * ACCUM_STRIDE];  // 8.25 KB (h0 then h1)
+    half accum      [TC_BATCH_SIZE * ACCUM_STRIDE];  // 8.25 KB (WMMA output)
+    half weight_tile[3 * WMMA_M * WMMA_K];           // 1.5 KB (triple-buffered)
+    float outputs   [TC_BATCH_SIZE];                 // 64 B
 };
 
 namespace coordnet_tc {
 
-__device__ __forceinline__ int tiled_idx(int o, int s) {
-    return (o >> 4) * (B_TILE_STRIDE * WMMA_N) + s * B_TILE_STRIDE + (o & 0xF);
+// Padded col-major index: sample s, feature o.  Matches store_matrix_sync output
+// and WMMALinear<ColMajorInput=true>'s input expectation, so producer accum and
+// consumer buffer use one identical addressing scheme.
+__device__ __forceinline__ int col_idx(int o, int s) {
+    return s * ACCUM_STRIDE + o;
 }
 
-// sin(omega*(accum + bias)) -> dst (tiled col-major).  out_f-wide, `batch` samples.
+// sin(omega*(accum + bias)) -> dst (col-major).  out_f-wide, `batch` samples.
 __device__ __forceinline__ void sin_writeback(
     half* __restrict__ dst, const half* __restrict__ accum,
     const float* __restrict__ bias, float omega, int out_f, int batch, int lane)
@@ -62,22 +70,28 @@ __device__ __forceinline__ void sin_writeback(
     int total = batch * out_f;
     for (int i = lane; i < total; i += 32) {
         int s = i / out_f, o = i % out_f;
-        float x = __half2float(accum[s * ACCUM_STRIDE + o]) + __ldg(&bias[o]);
-        dst[tiled_idx(o, s)] = __float2half(__sinf(omega * x));
+        int t = s * ACCUM_STRIDE + o;
+        float x = __half2float(accum[t]) + __ldg(&bias[o]);
+        dst[t] = __float2half(__sinf(omega * x));
     }
     __syncwarp();
 }
 
-// buffer_a = 0.5*(buf_h0[h1] + buffer_a[cur])   [identity skip]
-__device__ __forceinline__ void combine_identity(
-    half* __restrict__ buf_a, const half* __restrict__ buf_h0,
-    int out_f, int batch, int lane)
+// Fused net1-activation + identity combine:
+//   buffer_a = 0.5*(sin(omega*(accum + bias_1)) + buffer_a[cur])
+// Used for identity-skip blocks, where no transform matmul follows net1, so h1
+// never needs to be materialised in buffer_h0 — saves one full smem pass and one
+// __syncwarp per block (10 inner blocks dominate CoordNet's cost).
+__device__ __forceinline__ void combine_identity_fused(
+    half* __restrict__ buf_a, const half* __restrict__ accum,
+    const float* __restrict__ bias_1, float omega, int out_f, int batch, int lane)
 {
     int total = batch * out_f;
     for (int i = lane; i < total; i += 32) {
         int s = i / out_f, o = i % out_f;
-        int t = tiled_idx(o, s);
-        buf_a[t] = __float2half(0.5f * (__half2float(buf_h0[t]) + __half2float(buf_a[t])));
+        int t = s * ACCUM_STRIDE + o;
+        float h1 = __sinf(omega * (__half2float(accum[t]) + __ldg(&bias_1[o])));
+        buf_a[t] = __float2half(0.5f * (h1 + __half2float(buf_a[t])));
     }
     __syncwarp();
 }
@@ -90,8 +104,8 @@ __device__ __forceinline__ void combine_transform(
     int total = batch * out_f;
     for (int i = lane; i < total; i += 32) {
         int s = i / out_f, o = i % out_f;
-        int t = tiled_idx(o, s);
-        float skip = __sinf(omega * (__half2float(accum[s * ACCUM_STRIDE + o]) + __ldg(&bias_t[o])));
+        int t = s * ACCUM_STRIDE + o;
+        float skip = __sinf(omega * (__half2float(accum[t]) + __ldg(&bias_t[o])));
         buf_a[t] = __float2half(0.5f * (__half2float(buf_h0[t]) + skip));
     }
     __syncwarp();
@@ -239,10 +253,10 @@ struct CoordNetModelDeviceBatched : public BatchedINRModelBase<CoordNetModelDevi
                 scalar_block_sample(k, cur, nxt);
                 float* tmp = cur; cur = nxt; nxt = tmp;
             }
-            // cur now has width blk_out[first_wmma-1]; scatter to buffer_a tiled.
+            // cur now has width blk_out[first_wmma-1]; scatter to buffer_a (col-major).
             int wpre = (first_wmma > 0) ? blk_out[first_wmma - 1] : 4;
             for (int o = 0; o < wpre; ++o)
-                smem.buffer_a[tiled_idx(o, lane)] = __float2half(cur[o]);
+                smem.buffer_a[col_idx(o, lane)] = __float2half(cur[o]);
         }
         __syncwarp();
 
@@ -255,17 +269,19 @@ struct CoordNetModelDeviceBatched : public BatchedINRModelBase<CoordNetModelDevi
             wmma_forward(w0_h[k], in, out, smem.buffer_a, smem.accum, smem.weight_tile, batch_size, lane);
             sin_writeback(smem.buffer_h0, smem.accum, b0[k], omega_0, out, batch_size, lane);
 
-            // net1: WMMA(buffer_h0[out] -> accum) ; sin+b1 -> buffer_h0 (now holds h1)
-            wmma_forward(w1_h[k], out, out, smem.buffer_h0, smem.accum, smem.weight_tile, batch_size, lane);
-            sin_writeback(smem.buffer_h0, smem.accum, b1[k], omega_0, out, batch_size, lane);
-
             if (blk_flag[k]) {
+                // net1: WMMA(buffer_h0[out] -> accum) ; sin+b1 -> buffer_h0 (now holds h1).
+                // h1 must be materialised because the transform matmul below reuses accum.
+                wmma_forward(w1_h[k], out, out, smem.buffer_h0, smem.accum, smem.weight_tile, batch_size, lane);
+                sin_writeback(smem.buffer_h0, smem.accum, b1[k], omega_0, out, batch_size, lane);
                 // transform: WMMA(buffer_a[in] -> accum) ; combine 0.5*(h1 + sin(accum+bt)) -> buffer_a
                 wmma_forward(wt_h[k], in, out, smem.buffer_a, smem.accum, smem.weight_tile, batch_size, lane);
                 combine_transform(smem.buffer_a, smem.buffer_h0, smem.accum, bt[k], omega_0, out, batch_size, lane);
             } else {
-                // identity skip: cur still resident in buffer_a -> combine 0.5*(h1 + cur)
-                combine_identity(smem.buffer_a, smem.buffer_h0, out, batch_size, lane);
+                // identity skip: cur still resident in buffer_a. Fuse net1's sin into the
+                // combine (no transform follows) -> one pass instead of two.
+                wmma_forward(w1_h[k], out, out, smem.buffer_h0, smem.accum, smem.weight_tile, batch_size, lane);
+                combine_identity_fused(smem.buffer_a, smem.accum, b1[k], omega_0, out, batch_size, lane);
             }
         }
 
@@ -278,7 +294,7 @@ struct CoordNetModelDeviceBatched : public BatchedINRModelBase<CoordNetModelDevi
             float cur[MAX_WIDTH], nxt[MAX_WIDTH];
             int wpre = blk_out[last_wmma];   // 256
             for (int o = 0; o < wpre; ++o)
-                cur[o] = __half2float(smem.buffer_a[tiled_idx(o, lane)]);
+                cur[o] = __half2float(smem.buffer_a[col_idx(o, lane)]);
             float* c = cur; float* n = nxt;
             for (int k = first_tail; k < num_blocks; ++k) {
                 scalar_block_sample(k, c, n);
@@ -291,24 +307,40 @@ struct CoordNetModelDeviceBatched : public BatchedINRModelBase<CoordNetModelDevi
     }
 
 private:
-    // Dispatch WMMALinear over the (in,out) combos CoordNet actually uses.
+    // Dispatch a runtime (in,out) onto the compile-time WMMALinear<In,Out> template.
+    //
+    // CoordNet(4,1,init,R) hidden widths are init, 2*init, 4*init, so every
+    // WMMA-eligible block uses one of the combos (init->2init), (2init->2init),
+    // (2init->4init), (4init->4init).  We enumerate these for the tensor-core-clean
+    // inits {32,48,64} (hidden widths {128,192,256}); each init contributes at most
+    // four combos and several are shared.  To support another init, add its combos.
+    //
+    // All activation buffers are padded col-major (ACCUM_STRIDE), so we use the
+    // ColMajorInput=true overload (reads them without a re-tiling pass).  Bias is
+    // applied by the caller, so weight bias is nullptr.  Unmatched (in,out) is a
+    // no-op — the host only sets blk_wmma for ÷16 blocks, so keep this list in sync
+    // with the supported inits or the block silently produces garbage.
     __device__ __forceinline__ void wmma_forward(
         const half* weight, int in_f, int out_f,
         const half* smem_input, half* smem_accum, half* smem_wt,
         int batch_size, int lane) const
     {
-        // CoordNet(4,1,64,R) uses exactly these four (in,out) combos across all
-        // WMMA-eligible blocks: block1 {64->128,128->128}, block2 {128->256,256->256},
-        // blocks 3..R+2 {256->256}.  (bias is applied by the caller, so pass nullptr.)
-        if (in_f == 256 && out_f == 256) {
-            WMMALinear<256, 256>(weight, nullptr).forward_batch(smem_input, smem_accum, smem_wt, batch_size, lane);
-        } else if (in_f == 128 && out_f == 256) {
-            WMMALinear<128, 256>(weight, nullptr).forward_batch(smem_input, smem_accum, smem_wt, batch_size, lane);
-        } else if (in_f == 128 && out_f == 128) {
-            WMMALinear<128, 128>(weight, nullptr).forward_batch(smem_input, smem_accum, smem_wt, batch_size, lane);
-        } else if (in_f == 64 && out_f == 128) {
-            WMMALinear<64, 128>(weight, nullptr).forward_batch(smem_input, smem_accum, smem_wt, batch_size, lane);
-        }
+        #define COORDNET_WMMA(IN, OUT)                                                 \
+            if (in_f == (IN) && out_f == (OUT)) {                                      \
+                WMMALinear<IN, OUT>(weight, nullptr)                                   \
+                    .forward_batch<true>(smem_input, smem_accum, smem_wt,             \
+                                         batch_size, lane);                            \
+                return;                                                                \
+            }
+        // init = 64  (hidden 256)
+        COORDNET_WMMA(256, 256) COORDNET_WMMA(128, 256)
+        COORDNET_WMMA(128, 128) COORDNET_WMMA(64, 128)
+        // init = 48  (hidden 192)
+        COORDNET_WMMA(192, 192) COORDNET_WMMA(96, 192)
+        COORDNET_WMMA(96,  96)  COORDNET_WMMA(48, 96)
+        // init = 32  (hidden 128) — adds two combos beyond the init=64 set
+        COORDNET_WMMA(64,  64)  COORDNET_WMMA(32, 64)
+        #undef COORDNET_WMMA
     }
 };
 
