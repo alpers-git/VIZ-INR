@@ -289,12 +289,6 @@ set_target_properties(viewer PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
 
-# Enable OpenMP if available
-find_package(OpenMP)
-if (OpenMP_CXX_FOUND)
-    target_link_libraries(viewer PRIVATE OpenMP::OpenMP_CXX)
-endif()
-
 #=============================================================================
 # OFFLINE VIEWER -------- same sources as viewer, compiled with OFFLINE_VIEWER=1.
 # Renders --num-frames frames headlessly and saves a PNG; no GLFW window or
@@ -355,9 +349,6 @@ set_target_properties(offline_viewer PROPERTIES
 )
 if(ENABLE_OPTIX)
     add_dependencies(offline_viewer optix_ptx)
-endif()
-if (OpenMP_CXX_FOUND)
-    target_link_libraries(offline_viewer PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
 # Test executable for batching correctness and performance
