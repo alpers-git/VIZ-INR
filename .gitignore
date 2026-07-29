@@ -81,6 +81,10 @@ Thumbs.db
 *.png
 *.jpg
 *.jpeg
+# but keep the README teaser images
+!teasers/*.png
+!teasers/*.jpg
+!teasers/*.jpeg
 volumes/
 output/
 results/
