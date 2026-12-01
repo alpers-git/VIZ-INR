@@ -1,0 +1,20 @@
+Converting .pth path to weights path: ../../S03_008/launch_sigt0_1_sigs0_3/ckpt_latest_weights.bin
+Loading INR weights: 6 layers, Gaussian 4x128
+INR model weights uploaded to GPU successfully!
+Loading batched INR weights: 6 layers, Gaussian 4x128
+Batched INR model weights uploaded to GPU successfully!
+GPU: NVIDIA GeForce RTX 4070 Laptop GPU (SM 8.9, 36 SMs, L2 32 MB)
+Model: FCNNModel: 4D Fourier-encoded FCNN (128 features, 5 hidden layers, 256 dim)
+Presampling INR into 512^3 volume (512 MB) at t=-1.0000 ...
+Presampling took 19038.2 ms
+Sanity: |scalar_inr - tc_inr       | mean 5.043e-06  max 1.482e-02
+Sanity: |scalar_inr - texture_fetch| mean 1.107e-04  max 1.614e-01
+
+Samples/trial: 1048576   Trials: 1000   Volume: 512^3 float, trilinear filtering
+method            mean_ms    std_ms  median_ms      p5_ms     p95_ms    ns/sample    Msamples/s    speedup
+scalar_inr       646.5620  112.5141   613.2941   581.8972  1010.9214     616.6096           1.6       1.0x
+tc_inr           150.9640   10.4763   147.6127   145.0168   180.2680     143.9704           6.9       4.3x
+texture_fetch      1.1933    0.2000     1.1274     1.0742     1.6097       1.1380         878.7     541.8x
+
+texture_fetch vs tc_inr: 126.5x faster
+Raw per-trial timings written to ../../inr_query_bench/S03_008_raw.csv

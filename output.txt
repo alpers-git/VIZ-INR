@@ -1,0 +1,139 @@
+All temporal grids computed successfully!
+[MacrocellGrid:lerp] t=-1.0000 | grid 0 (t=-1.0000): 100%                                  Macrocell grid initialized successfully! (178091 ms)
+Camera initialized from command line: 
+Camera parameters: -c 0.234606 -0.738857 0.270651 0.006421 -0.136377 0.082667 -0.938453 -0.343159 0.039336 60.000000
+Transferfunction read from file ../assets/tfs/mc_size/perf.tf
+Transfer function loaded from: ../assets/tfs/mc_size/perf.tf
+Initial timestep set to: -0.085200
+Cache disabled
+Point light enabled at position (2.111273, -0.861594, -2.202063) with intensity 1.710000
+Ghost passes enabled: 16 spikes, 2 frames/spike
+[MacrocellGrid:lerp] t=-0.0852 | grid 8 (t=-0.1579): 30.9%, grid 9 (t=-0.0526): 69.1%       [Timing] Grid reset-to-time (t=-0.085200): 0.533683 ms
+Created CRTP pipeline for strategy RT Wavefront Tracker
+[Timing] Majorant update: 0.286886 ms
+[OptiXRTTracker] Sparse BVH: 699742 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.63 MB (compacted from 24.97 MB)
+[Timing] OptiX BVH build: 57.907181 ms
+[Timing] Majorant update: 0.427068 ms
+[OptiXRTTracker] Sparse BVH: 702666 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.69 MB (compacted from 25.07 MB)
+[Timing] OptiX BVH build: 57.614277 ms
+[MacrocellGrid:lerp] t=-0.0949 | grid 8 (t=-0.1579): 40.2%, grid 9 (t=-0.0526): 59.8%       [Timing] Grid reset-to-time (t=-0.094900): 0.563171 ms
+[Timing] Majorant update: 0.290815 ms
+[OptiXRTTracker] Sparse BVH: 698160 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.61 MB (compacted from 24.91 MB)
+[Timing] OptiX BVH build: 60.122375 ms
+[MacrocellGrid:lerp] t=-0.3948 | grid 5 (t=-0.4737): 25.1%, grid 6 (t=-0.3684): 74.9%       [Timing] Grid reset-to-time (t=-0.394800): 0.537720 ms
+[Timing] Majorant update: 0.268952 ms
+[OptiXRTTracker] Sparse BVH: 701626 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.69 MB (compacted from 25.04 MB)
+[Timing] OptiX BVH build: 54.830662 ms
+[MacrocellGrid:lerp] t=-0.6947 | grid 2 (t=-0.7895): 10.0%, grid 3 (t=-0.6842): 90.0%       [Timing] Grid reset-to-time (t=-0.694700): 0.567941 ms
+[Timing] Majorant update: 0.823860 ms
+[OptiXRTTracker] Sparse BVH: 704706 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.79 MB (compacted from 25.15 MB)
+[Timing] OptiX BVH build: 51.103832 ms
+[MacrocellGrid:lerp] t=-0.8350 | grid 1 (t=-0.8947): 43.2%, grid 2 (t=-0.7895): 56.8%       [Timing] Grid reset-to-time (t=-0.835000): 0.540957 ms
+[Timing] Majorant update: 0.764642 ms
+[OptiXRTTracker] Sparse BVH: 699432 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.78 MB (compacted from 24.96 MB)
+[Timing] OptiX BVH build: 54.731953 ms
+[MacrocellGrid:lerp] t=-0.9888 | grid 0 (t=-1.0000): 89.4%, grid 1 (t=-0.8947): 10.6%       [Timing] Grid reset-to-time (t=-0.988800): 0.534627 ms
+[Timing] Majorant update: 0.266203 ms
+[OptiXRTTracker] Sparse BVH: 712546 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 16.06 MB (compacted from 25.43 MB)
+[Timing] OptiX BVH build: 51.701546 ms
+[MacrocellGrid:lerp] t=-1.0000 | grid 0 (t=-1.0000): 100%                                  [Timing] Grid reset-to-time (t=-1.000000): 0.378929 ms
+[Timing] Majorant update: 0.273844 ms
+[OptiXRTTracker] Sparse BVH: 712923 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 16.08 MB (compacted from 25.44 MB)
+[Timing] OptiX BVH build: 49.083561 ms
+[Timing] Majorant update: 0.451062 ms
+[OptiXRTTracker] Sparse BVH: 712937 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 16.08 MB (compacted from 25.44 MB)
+[Timing] OptiX BVH build: 52.109612 ms
+[MacrocellGrid:lerp] t=-0.8169 | grid 1 (t=-0.8947): 26.1%, grid 2 (t=-0.7895): 73.9%       [Timing] Grid reset-to-time (t=-0.816900): 0.580921 ms
+[Timing] Majorant update: 0.299622 ms
+[OptiXRTTracker] Sparse BVH: 703685 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.87 MB (compacted from 25.11 MB)
+[Timing] OptiX BVH build: 52.868881 ms
+[Timing] Majorant update: 0.413695 ms
+[OptiXRTTracker] Sparse BVH: 705808 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.93 MB (compacted from 25.19 MB)
+[Timing] OptiX BVH build: 54.361664 ms
+[MacrocellGrid:lerp] t=-0.6222 | grid 3 (t=-0.6842): 41.1%, grid 4 (t=-0.5789): 58.9%       [Timing] Grid reset-to-time (t=-0.622200): 0.619696 ms
+[Timing] Majorant update: 0.449315 ms
+[OptiXRTTracker] Sparse BVH: 698906 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.68 MB (compacted from 24.94 MB)
+[Timing] OptiX BVH build: 54.873474 ms
+[Timing] Majorant update: 0.282391 ms
+[OptiXRTTracker] Sparse BVH: 702849 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.71 MB (compacted from 25.08 MB)
+[Timing] OptiX BVH build: 51.865341 ms
+[Timing] Majorant update: 0.289472 ms
+[OptiXRTTracker] Sparse BVH: 702851 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.71 MB (compacted from 25.08 MB)
+[Timing] OptiX BVH build: 60.094105 ms
+[MacrocellGrid:lerp] t=-0.3574 | grid 6 (t=-0.3684): 89.5%, grid 7 (t=-0.2632): 10.5%       [Timing] Grid reset-to-time (t=-0.357400): 0.564089 ms
+[Timing] Majorant update: 0.292813 ms
+[OptiXRTTracker] Sparse BVH: 704971 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.78 MB (compacted from 25.16 MB)
+[Timing] OptiX BVH build: 58.772594 ms
+[Timing] Majorant update: 0.291935 ms
+[OptiXRTTracker] Sparse BVH: 705072 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.80 MB (compacted from 25.16 MB)
+[Timing] OptiX BVH build: 49.122189 ms
+[MacrocellGrid:lerp] t=-0.0302 | grid 9 (t=-0.0526): 78.7%, grid 10 (t=0.0526): 21.3%       [Timing] Grid reset-to-time (t=-0.030200): 0.573833 ms
+[Timing] Majorant update: 0.297266 ms
+[OptiXRTTracker] Sparse BVH: 705028 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.74 MB (compacted from 25.16 MB)
+[Timing] OptiX BVH build: 67.512299 ms
+[Timing] Majorant update: 0.389745 ms
+[OptiXRTTracker] Sparse BVH: 705541 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.76 MB (compacted from 25.18 MB)
+[Timing] OptiX BVH build: 63.266022 ms
+[MacrocellGrid:lerp] t=0.2502 | grid 11 (t=0.1579): 12.3%, grid 12 (t=0.2632): 87.7%       [Timing] Grid reset-to-time (t=0.250200): 0.562011 ms
+[Timing] Majorant update: 0.291217 ms
+[OptiXRTTracker] Sparse BVH: 705557 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.79 MB (compacted from 25.18 MB)
+[Timing] OptiX BVH build: 57.560539 ms
+[Timing] Majorant update: 0.257284 ms
+[OptiXRTTracker] Sparse BVH: 705789 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.75 MB (compacted from 25.19 MB)
+[Timing] OptiX BVH build: 52.229481 ms
+[MacrocellGrid:lerp] t=0.5054 | grid 14 (t=0.4737): 69.9%, grid 15 (t=0.5789): 30.1%       [Timing] Grid reset-to-time (t=0.505400): 0.586858 ms
+[Timing] Majorant update: 0.293099 ms
+[OptiXRTTracker] Sparse BVH: 698161 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.83 MB (compacted from 24.91 MB)
+[Timing] OptiX BVH build: 63.118362 ms
+[Timing] Majorant update: 0.260988 ms
+[OptiXRTTracker] Sparse BVH: 701208 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.92 MB (compacted from 25.02 MB)
+[Timing] OptiX BVH build: 54.252792 ms
+[MacrocellGrid:lerp] t=0.7274 | grid 16 (t=0.6842): 59.0%, grid 17 (t=0.7895): 41.0%       [Timing] Grid reset-to-time (t=0.727400): 0.564676 ms
+[Timing] Majorant update: 0.288582 ms
+[OptiXRTTracker] Sparse BVH: 691440 / 16777216 cells (95.9% culled)
+[OptiXRTTracker] BVH: 15.61 MB (compacted from 24.67 MB)
+[Timing] OptiX BVH build: 59.866013 ms
+[Timing] Majorant update: 0.593620 ms
+[OptiXRTTracker] Sparse BVH: 696987 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.72 MB (compacted from 24.87 MB)
+[Timing] OptiX BVH build: 47.884457 ms
+[MacrocellGrid:lerp] t=0.2016 | grid 11 (t=0.1579): 58.5%, grid 12 (t=0.2632): 41.5%       [Timing] Grid reset-to-time (t=0.201600): 0.573987 ms
+[Timing] Majorant update: 0.294612 ms
+[OptiXRTTracker] Sparse BVH: 695152 / 16777216 cells (95.9% culled)
+[OptiXRTTracker] BVH: 15.59 MB (compacted from 24.81 MB)
+[Timing] OptiX BVH build: 62.009052 ms
+[Timing] Majorant update: 0.462750 ms
+[OptiXRTTracker] Sparse BVH: 701609 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.72 MB (compacted from 25.04 MB)
+[Timing] OptiX BVH build: 54.013100 ms
+[MacrocellGrid:lerp] t=1.0000 | grid 19 (t=1.0000): 100%                                  [Timing] Grid reset-to-time (t=1.000000): 0.421059 ms
+[Timing] Majorant update: 0.308301 ms
+[OptiXRTTracker] Sparse BVH: 701586 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.83 MB (compacted from 25.04 MB)
+[Timing] OptiX BVH build: 57.438923 ms
+[Timing] Majorant update: 0.655866 ms
+[OptiXRTTracker] Sparse BVH: 701587 / 16777216 cells (95.8% culled)
+[OptiXRTTracker] BVH: 15.83 MB (compacted from 25.04 MB)
+[Timing] OptiX BVH build: 53.254871 ms

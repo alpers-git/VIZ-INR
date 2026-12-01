@@ -373,3 +373,17 @@ endif()
 # if (OpenMP_CXX_FOUND)
 #     target_link_libraries(test_batching PRIVATE OpenMP::OpenMP_CXX)
 # endif()
+
+# Micro-benchmark: INR query (scalar / WMMA batched) vs. presampled-volume texture fetch.
+# Build with: cmake --build . --target inr_query_bench
+add_executable(inr_query_bench
+    inr/inr.cu
+    bench/inr_query_bench.cu)
+target_include_directories(inr_query_bench PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_link_libraries(inr_query_bench PRIVATE CUDA::cudart)
+set_target_properties(inr_query_bench PROPERTIES
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+)

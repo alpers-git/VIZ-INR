@@ -1,0 +1,50 @@
+Grid res, metric,count,average,min,max
+1, Grid reset-to-time (ms),14,0.0934,0.0313,0.2766
+1, Majorant update (ms),27,0.1021,0.0407,0.3055
+1, OptiX BVH build (ms),27,0.4724,0.1709,1.9945
+1, Sparse BVH cells,27,1978.5,1,13367
+1, Culling %,27,14.1,0.0,94.9
+1, BVH compacted (MB),27,0.0444,0.0000,0.3000
+1, BVH uncompacted (MB),27,0.0711,0.0000,0.4800
+4,Grid reset-to-time (ms),23,0.0677,0.0278,0.0931
+4,Majorant update (ms),38,0.0890,0.0561,0.2782
+4,OptiX BVH build (ms),38,0.3988,0.2649,0.8987
+4,Sparse BVH cells,38,8.9,8,9
+4,Culling %,38,86.1,85.9,87.5
+4,BVH compacted (MB),38,0.0000,0.0000,0.0000
+4,BVH uncompacted (MB),38,0.0000,0.0000,0.0000
+16,Grid reset-to-time (ms),19,0.0699,0.0417,0.0846
+16,Majorant update (ms),44,0.1271,0.0516,0.6080
+16,OptiX BVH build (ms),44,0.4745,0.3017,0.8135
+16,Sparse BVH cells,44,294.0,266,343
+16,Culling %,44,92.8,91.6,93.5
+16,BVH compacted (MB),44,0.0100,0.0100,0.0100
+16,BVH uncompacted (MB),44,0.0100,0.0100,0.0100
+32,Grid reset-to-time (ms),14,0.0743,0.0346,0.1856
+32,Majorant update (ms),45,0.1058,0.0546,0.3023
+32,OptiX BVH build (ms),45,0.6881,0.4288,1.0686
+32,Sparse BVH cells,45,1944.0,1865,2022
+32,Culling %,45,94.1,93.8,94.3
+32,BVH compacted (MB),45,0.0451,0.0400,0.0500
+32,BVH uncompacted (MB),45,0.0700,0.0700,0.0700
+64,Grid reset-to-time (ms),17,0.0675,0.0353,0.1066
+64,Majorant update (ms),44,0.1042,0.0413,0.3818
+64,OptiX BVH build (ms),44,1.8328,0.8837,2.9017
+64,Sparse BVH cells,44,13372.6,13117,13693
+64,Culling %,44,94.9,94.8,95.0
+64,BVH compacted (MB),44,0.3057,0.3000,0.3100
+64,BVH uncompacted (MB),44,0.4786,0.4700,0.4900
+128,Grid reset-to-time (ms),18,0.1025,0.0533,0.1357
+128,Majorant update (ms),37,0.1264,0.0509,0.3885
+128,OptiX BVH build (ms),37,6.5237,4.2728,10.2497
+128,Sparse BVH cells,37,94030.4,92469,96119
+128,Culling %,37,95.5,95.4,95.6
+128,BVH compacted (MB),37,2.1327,2.0900,2.1800
+128,BVH uncompacted (MB),37,3.3578,3.3000,3.4300
+256,Grid reset-to-time (ms),16,0.5440,0.3789,0.6197
+256,Majorant update (ms),28,0.3774,0.2573,0.8239
+256,OptiX BVH build (ms),28,55.8418,47.8845,67.5123
+256,Sparse BVH cells,28,702804.5,691440,712937
+256,Culling %,28,95.8,95.8,95.9
+256,BVH compacted (MB),28,15.7850,15.5900,16.0800
+256,BVH uncompacted (MB),28,25.0800,24.6700,25.4400
